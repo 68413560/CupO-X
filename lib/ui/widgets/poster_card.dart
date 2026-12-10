@@ -8,6 +8,7 @@ import '../../core/models/vod_item.dart';
 import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
+import 'tv_focusable.dart';
 
 /// Standard 2:3 cinema poster card supporting mouse hover (macOS/Windows),
 /// keyboard/D-pad focus (Android TV / desktop), and tap (iOS/Android).
@@ -29,6 +30,7 @@ class PosterCard extends StatefulWidget {
     this.onHighlight,
     this.onLongPress,
     this.onPosterInvalid,
+    this.onKeyEvent,
     this.width,
     this.focusNode,
     @visibleForTesting this.debugImageProvider,
@@ -47,6 +49,7 @@ class PosterCard extends StatefulWidget {
   final VoidCallback? onHighlight;
   final VoidCallback? onLongPress;
   final ValueChanged<String>? onPosterInvalid;
+  final FocusOnKeyEventCallback? onKeyEvent;
   final double? width;
   final FocusNode? focusNode;
   final ImageProvider? debugImageProvider;
@@ -170,7 +173,12 @@ class _PosterCardState extends State<PosterCard> {
       canRequestFocus: true,
       skipTraversal: false,
       onFocusChange: _setFocused,
-      onKeyEvent: (_, event) {
+      onKeyEvent: (node, event) {
+        CupoFocusNavigationTracker.recordKeyEvent(event);
+        final custom = widget.onKeyEvent?.call(node, event);
+        if (custom == KeyEventResult.handled) {
+          return KeyEventResult.handled;
+        }
         if (event is KeyDownEvent &&
             (event.logicalKey == LogicalKeyboardKey.select ||
                 event.logicalKey == LogicalKeyboardKey.enter ||

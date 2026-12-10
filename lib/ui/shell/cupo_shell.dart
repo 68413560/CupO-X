@@ -101,6 +101,8 @@ class _CupoShellState extends State<CupoShell> {
 
   final GlobalKey<BrowsePageState> _browsePageKey =
       GlobalKey<BrowsePageState>();
+  final GlobalKey<SearchPageState> _searchPageKey =
+      GlobalKey<SearchPageState>();
   int _selectedIndex = 0;
   int? _searchReturnTab;
   bool _railHovered = false;
@@ -213,6 +215,13 @@ class _CupoShellState extends State<CupoShell> {
           preferredNode.context != null &&
           _isDescendantOf(preferredNode, _contentScopeNode)) {
         preferredNode.requestFocus();
+        return;
+      }
+
+      if (preferredNode == null &&
+          _selectedIndex == 2 &&
+          (_searchPageKey.currentState?.focusInitialTvTarget() ?? false)) {
+        _initialContentFocused = true;
         return;
       }
 
@@ -478,6 +487,12 @@ class _CupoShellState extends State<CupoShell> {
     // Layer 1.5: In BrowsePage with filter drawer open, Back closes drawer & focuses poster #1.
     if (_selectedIndex == 1 &&
         (_browsePageKey.currentState?.handleBackPressed() ?? false)) {
+      return;
+    }
+
+    // Layer 1.6: In TV SearchPage with optional system keyboard open, Back returns to built-in keyboard.
+    if (_selectedIndex == 2 &&
+        (_searchPageKey.currentState?.handleBackPressed() ?? false)) {
       return;
     }
 
@@ -784,6 +799,7 @@ class _CupoShellState extends State<CupoShell> {
         onOpenDetail: _openDetail,
       ),
       SearchPage(
+        key: _searchPageKey,
         sourceManager: widget.sourceManager,
         onOpenDetail: _openDetail,
         externalQuery: _pendingSearchQuery,

@@ -15,6 +15,7 @@ import 'package:cupo_x/core/sources/pan_site_engine.dart';
 import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/utils/device_profile.dart';
 import 'package:cupo_x/core/utils/http_client.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
 import 'package:cupo_x/main.dart';
@@ -27,6 +28,7 @@ import 'package:cupo_x/ui/shell/cupo_shell.dart';
 import 'package:cupo_x/ui/theme/cupo_theme.dart';
 import 'package:cupo_x/ui/widgets/poster_card.dart';
 import 'package:cupo_x/ui/widgets/tv_focusable.dart';
+import 'package:cupo_x/ui/widgets/tv_search_keyboard.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -160,7 +162,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.17 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.18 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -1737,6 +1739,296 @@ void main() {
     expect(cards[2].posterUrl, 'https://img9.doubanio.com/douban_fallback.jpg');
     expect(env.metaService.queriedTitles, ['无图新剧']);
   });
+
+  testWidgets(
+      'TV SearchPage built-in keyboard handles A-Z/backspace/clear, 350ms debounced auto-search without stealing focus, and suggestion select',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_tv_kb_test_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final cms = _MockTvAutoSearchCmsEngine();
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    await storage.setDoubanScrapeEnabled(false);
+    await storage.saveSites(const [
+      SiteConfig(
+        key: 'mock_cms',
+        name: '极速影院',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://example.invalid/api.php/provide/vod/',
+      ),
+    ]);
+
+    final manager = SourceManager(
+      storage: storage,
+      cmsEngine: cms,
+      pinyinSuggestService: _MockTvPinyinSuggestService(),
+    );
+    await manager.init();
+
+    // Compact 960x540 Hisense Android 9 TV logical viewport.
+    tester.view.physicalSize = const Size(960, 540);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: SearchPage(
+            sourceManager: manager,
+            forceTvMode: true,
+            onOpenDetail: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Built-in keyboard is shown with ZERO TextField (never pops system IME).
+    expect(find.byType(TvSearchKeyboard), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(find.byKey(const ValueKey('tv_search_display')), findsOneWidget);
+
+    // Focus key X and type X -> C -> L -> F via taps, keeping focus on key F.
+    final keyF = find.byKey(const ValueKey('tv_kb_key_F'));
+    await tester.tap(find.byKey(const ValueKey('tv_kb_key_X')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('tv_kb_key_C')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('tv_kb_key_L')));
+    await tester.pump();
+
+    // Put explicit keyboard focus on key F before triggering it so we verify
+    // arriving auto-search results NEVER steal focus away from the keyboard!
+    final keyFFocus = tester
+        .widget<Focus>(
+          find.descendant(of: keyF, matching: find.byType(Focus)).first,
+        )
+        .focusNode!;
+    keyFFocus.requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('tv_search_display')),
+        matching: find.text('XCLF'),
+      ),
+      findsOneWidget,
+    );
+    // Before 350ms debounce fires, no auto-search should have run yet.
+    expect(cms.queriedKeywords, isEmpty);
+
+    // Advance past 350ms debounce -> triggers BOTH Pinyin suggestions AND live auto-search!
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+
+    expect(cms.queriedKeywords, ['XCLF']);
+    expect(find.byKey(const ValueKey('search_suggest_小城良方')), findsOneWidget);
+    expect(find.byType(PosterCard), findsAtLeastNWidgets(1));
+    // Crucial: focus MUST remain on key F on the virtual keyboard!
+    expect(keyFFocus.hasFocus, isTrue);
+
+    // Test Backspace (`XCLF` -> `XCL`) and Clear (`XCL` -> ``).
+    await tester.tap(find.byKey(const ValueKey('tv_kb_backspace')));
+    await tester.pump();
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('tv_search_display')),
+        matching: find.text('XCL'),
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('tv_kb_clear')));
+    await tester.pump();
+    expect(find.byKey(const ValueKey('search_suggest_小城良方')), findsNothing);
+    expect(find.byType(PosterCard), findsNothing);
+
+    // Retype XCLF, let debounce fetch suggestion, then tap Chinese suggestion ->
+    // runs Chinese search & automatically focuses the first result PosterCard!
+    for (final ch in const ['X', 'C', 'L', 'F']) {
+      await tester.tap(find.byKey(ValueKey('tv_kb_key_$ch')));
+      await tester.pump();
+    }
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('search_suggest_小城良方')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(cms.queriedKeywords.last, '小城良方');
+    final firstPoster = find.byType(PosterCard).first;
+    expect(firstPoster, findsOneWidget);
+    expect(Focus.of(tester.element(firstPoster), scopeOk: true).hasFocus, isTrue);
+
+    // Optional system keyboard toggle works & returns cleanly to built-in keyboard.
+    await tester.tap(find.byKey(const ValueKey('tv_kb_system_toggle')));
+    await tester.pump();
+    expect(find.byType(CupoTvTextField), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('tv_kb_back_builtin')));
+    await tester.pump();
+    expect(find.byType(TvSearchKeyboard), findsOneWidget);
+    expect(find.byType(TextField), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'TV CupoShell D-Pad keeps focus inside Search keyboard on ArrowUp/Search and smoothly traverses Right<->Left with results',
+      (WidgetTester tester) async {
+    CupoDeviceProfile.debugOverrideIsTv = true;
+    addTearDown(CupoDeviceProfile.resetForTesting);
+
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_tv_shell_kb_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final cms = _MockTvAutoSearchCmsEngine();
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    await storage.setDoubanScrapeEnabled(false);
+    await storage.saveSites(const [
+      SiteConfig(
+        key: 'mock_cms',
+        name: '极速影院',
+        type: SiteType.cmsJson,
+        apiUrl: 'https://example.invalid/api.php/provide/vod/',
+      ),
+    ]);
+    final manager = SourceManager(
+      storage: storage,
+      cmsEngine: cms,
+      pinyinSuggestService: _MockTvPinyinSuggestService(),
+    );
+    await manager.init();
+
+    tester.view.physicalSize = const Size(960, 540);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    // Open left rail -> navigate down twice to Search tab (index 2) -> Enter.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 120));
+
+    // Should be on SearchPage in TV mode with focus directly on key `A`!
+    FocusNode nodeOf(Finder finder) => tester
+        .widget<Focus>(
+          find.descendant(of: finder, matching: find.byType(Focus)).first,
+        )
+        .focusNode!;
+
+    expect(find.byType(TvSearchKeyboard), findsOneWidget);
+    final keyA = find.byKey(const ValueKey('tv_kb_key_A'));
+    expect(nodeOf(keyA).hasFocus, isTrue);
+
+    // ArrowUp from A -> Backspace; ArrowUp AGAIN -> stays clamped on Backspace
+    // (must NOT jump to Browse tab or open navigation rail!).
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    final keyBksp = find.byKey(const ValueKey('tv_kb_backspace'));
+    expect(nodeOf(keyBksp).hasFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pump();
+    expect(nodeOf(keyBksp).hasFocus, isTrue);
+    expect(find.byType(TvSearchKeyboard), findsOneWidget);
+
+    // Move right across action row: Backspace -> Clear -> Search, then press Enter.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    final keySearch = find.byKey(const ValueKey('tv_kb_search'));
+    expect(nodeOf(keySearch).hasFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    // Pressing Search stays on SearchPage & keeps keyboard visible.
+    expect(find.byType(TvSearchKeyboard), findsOneWidget);
+    expect(nodeOf(keySearch).hasFocus, isTrue);
+
+    // Populate suggestions via tapping XCLF and waiting 400ms, then press
+    // ArrowRight from `搜索` -> smoothly lands on first suggestion pill;
+    // pressing ArrowLeft from that pill -> returns right back to keyboard (NOT left rail)!
+    for (final ch in const ['X', 'C', 'L', 'F']) {
+      await tester.tap(find.byKey(ValueKey('tv_kb_key_$ch')));
+      await tester.pump();
+    }
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump();
+
+    nodeOf(keySearch).requestFocus();
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pump();
+    final suggestPill = find.byKey(const ValueKey('search_suggest_小城良方'));
+    expect(nodeOf(suggestPill).hasFocus, isTrue);
+
+    // ArrowLeft from first suggestion returns cleanly to keyboard (rail stays collapsed!).
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    expect(nodeOf(keySearch).hasFocus, isTrue);
+    expect(_railWidth(tester), lessThan(90));
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _MockTvAutoSearchCmsEngine extends CmsSourceEngine {
+  _MockTvAutoSearchCmsEngine() : super(httpClient: HttpClient());
+
+  final List<String> queriedKeywords = [];
+
+  @override
+  Future<List<VodItem>> search(
+    SiteConfig site,
+    String keyword, {
+    int page = 1,
+  }) async {
+    queriedKeywords.add(keyword);
+    if (keyword == 'XCLF' || keyword == '小城良方') {
+      return [
+        VodItem(
+          id: 'tv_1',
+          siteKey: site.key,
+          siteName: site.name,
+          title: '小城良方',
+          remarks: '4K HDR',
+          score: '8.8',
+        ),
+      ];
+    }
+    return const [];
+  }
+}
+
+class _MockTvPinyinSuggestService extends PinyinSuggestService {
+  @override
+  Future<List<String>> suggest(
+    String query, {
+    Iterable<String> localTitles = const [],
+    int limit = 8,
+  }) async {
+    if (query.trim().toLowerCase() == 'xclf') {
+      return const ['小城良方', '小城良方幕后'];
+    }
+    return const [];
+  }
 }
 
 class _MockMissingPosterPanEngine extends PanSiteEngine {

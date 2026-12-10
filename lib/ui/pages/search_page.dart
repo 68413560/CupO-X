@@ -1,22 +1,29 @@
 import 'dart:async';
 import 'dart:collection';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/playback_models.dart';
 import '../../core/models/vod_item.dart';
 import '../../core/sources/pinyin_suggest_service.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/utils/device_profile.dart';
 import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
+import '../widgets/tv_search_keyboard.dart';
 
 /// Single-shell multi-source live aggregate search page.
-/// Uses a `CustomScrollView` (Slivers) so search input, Pinyin suggestions,
-/// history, and status collapse cleanly on scroll while keeping the compact
-/// 44px site-filter strip pinned at the top for maximum poster viewport.
+/// - On Android TV (`CupoDeviceProfile.isTvMode`): renders a Netflix-style
+///   two-pane layout with a built-in D-Pad virtual keyboard (A–Z, 0–9,
+///   backspace, clear, search) on the left and live Pinyin suggestions +
+///   poster results wall on the right, with ~350ms debounced real-time auto
+///   search that never pops up the system IME or steals keyboard focus.
+/// - On mobile & macOS/Windows desktop: keeps the native `CustomScrollView`
+///   with system keyboard input and pinned 44px site-filter strip untouched.
 class SearchPage extends StatefulWidget {
   const SearchPage({
     super.key,
@@ -25,6 +32,7 @@ class SearchPage extends StatefulWidget {
     this.externalQuery,
     this.externalQueryNonce = 0,
     this.scrollController,
+    this.forceTvMode,
   });
 
   final SourceManager sourceManager;
@@ -32,23 +40,36 @@ class SearchPage extends StatefulWidget {
   final String? externalQuery;
   final int externalQueryNonce;
   final ScrollController? scrollController;
+  final bool? forceTvMode;
 
   @override
-  State<SearchPage> createState() => _SearchPageState();
+  State<SearchPage> createState() => SearchPageState();
 }
 
-class _SearchPageState extends State<SearchPage> {
+class SearchPageState extends State<SearchPage> {
+  static const int _maxDoubanBackfillsPerSearch = 8;
+  static const int _maxDoubanBackfillConcurrency = 2;
+  static const Duration _tvAutoSearchDebounceDuration =
+      Duration(milliseconds: 350);
+  static final RegExp _cjkPattern = RegExp(r'[\u4e00-\u9fff]');
+
   late final ScrollController _scrollController;
   late final bool _ownsScrollController;
   final TextEditingController _controller = TextEditingController();
+  final GlobalKey<TvSearchKeyboardState> _tvKeyboardKey =
+      GlobalKey<TvSearchKeyboardState>();
   final FocusNode _firstResultFocusNode =
       FocusNode(debugLabel: 'SearchFirstResult');
-
-  static const int _maxDoubanBackfillsPerSearch = 8;
-  static const int _maxDoubanBackfillConcurrency = 2;
+  final FocusNode _firstSuggestionFocusNode =
+      FocusNode(debugLabel: 'SearchFirstSuggestion');
+  final FocusNode _firstHistoryFocusNode =
+      FocusNode(debugLabel: 'SearchFirstHistory');
+  final FocusNode _firstSiteFilterFocusNode =
+      FocusNode(debugLabel: 'SearchFirstSiteFilter');
 
   StreamSubscription<SearchChunk>? _searchSub;
   Timer? _suggestDebounce;
+  Timer? _tvAutoSearchDebounce;
   final List<SearchChunk> _chunks = [];
   final Set<String> _brokenPosterUrls = {};
   final Map<String, String> _doubanBackfilledPosters = {};
@@ -61,10 +82,41 @@ class _SearchPageState extends State<SearchPage> {
   bool _isSearching = false;
   bool _isSuggesting = false;
   bool _pendingFocusFirstResult = false;
+  bool _useSystemKeyboardInTv = false;
   int _suggestSeq = 0;
   String _lastSuggestQuery = '';
   String _activeKeyword = '';
   String _selectedSiteFilter = ''; // '' = all sites
+
+  bool _isTvMode(BuildContext context) =>
+      widget.forceTvMode ?? CupoDeviceProfile.isTvMode(context);
+
+  /// Called by `CupoShell._focusContentFirst` when entering Search tab on TV
+  /// so focus lands straight on letter `A` (or the last active keyboard key)
+  /// instead of a non-editable text box or top bar.
+  bool focusInitialTvTarget() {
+    if (!mounted || !_isTvMode(context) || _useSystemKeyboardInTv) {
+      return false;
+    }
+    final kbState = _tvKeyboardKey.currentState;
+    if (kbState == null) return false;
+    kbState.focusPrimaryKey();
+    return true;
+  }
+
+  /// Called by `CupoShell._handleBackAction`: if the TV user toggled into the
+  /// optional system keyboard mode, Back returns cleanly to the built-in remote
+  /// keyboard instead of leaving SearchPage.
+  bool handleBackPressed() {
+    if (!mounted || !_isTvMode(context) || !_useSystemKeyboardInTv) {
+      return false;
+    }
+    setState(() => _useSystemKeyboardInTv = false);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _tvKeyboardKey.currentState?.focusPrimaryKey();
+    });
+    return true;
+  }
 
   @override
   void initState() {
@@ -96,13 +148,144 @@ class _SearchPageState extends State<SearchPage> {
   @override
   void dispose() {
     _suggestDebounce?.cancel();
+    _tvAutoSearchDebounce?.cancel();
     _searchSub?.cancel();
     _firstResultFocusNode.dispose();
+    _firstSuggestionFocusNode.dispose();
+    _firstHistoryFocusNode.dispose();
+    _firstSiteFilterFocusNode.dispose();
     _controller.dispose();
     if (_ownsScrollController) {
       _scrollController.dispose();
     }
     super.dispose();
+  }
+
+  void _onTvCharTap(String ch) {
+    final next = '${_controller.text}$ch';
+    _controller.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _scheduleTvDebouncedSearch(next);
+  }
+
+  void _onTvBackspace() {
+    final cur = _controller.text;
+    if (cur.isEmpty) return;
+    final runes = cur.runes.toList();
+    final next = String.fromCharCodes(runes.take(runes.length - 1));
+    _controller.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _scheduleTvDebouncedSearch(next);
+  }
+
+  void _onTvClear() {
+    _tvAutoSearchDebounce?.cancel();
+    _suggestDebounce?.cancel();
+    _searchSub?.cancel();
+    _searchSeq++;
+    _suggestSeq++;
+    _controller.clear();
+    setState(() {
+      _activeKeyword = '';
+      _isSearching = false;
+      _isSuggesting = false;
+      _suggestions = const [];
+      _lastSuggestQuery = '';
+      _selectedSiteFilter = '';
+      _chunks.clear();
+      _brokenPosterUrls.clear();
+      _doubanBackfilledPosters.clear();
+      _doubanAttemptedKeys.clear();
+      _doubanQueue.clear();
+      _doubanInFlight = 0;
+      _pendingFocusFirstResult = false;
+    });
+  }
+
+  void _onTvSearchPressed() {
+    _tvAutoSearchDebounce?.cancel();
+    _suggestDebounce?.cancel();
+    final kw = _controller.text.trim();
+    if (kw.isEmpty) return;
+    _startSearch(
+      kw,
+      focusFirstResultOnArrive: false,
+      recordHistory: true,
+    );
+  }
+
+  void _scheduleTvDebouncedSearch(String raw) {
+    _tvAutoSearchDebounce?.cancel();
+    _suggestDebounce?.cancel();
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) {
+      _searchSub?.cancel();
+      _searchSeq++;
+      _suggestSeq++;
+      setState(() {
+        _activeKeyword = '';
+        _isSearching = false;
+        _isSuggesting = false;
+        _suggestions = const [];
+        _lastSuggestQuery = '';
+        _selectedSiteFilter = '';
+        _chunks.clear();
+      });
+      return;
+    }
+
+    final isInitials = PinyinSuggestService.isPinyinInitialQuery(trimmed);
+    if (!isInitials) {
+      _suggestSeq++;
+      setState(() {
+        _suggestions = const [];
+        _isSuggesting = false;
+        _lastSuggestQuery = '';
+      });
+    } else {
+      setState(() {});
+    }
+
+    _tvAutoSearchDebounce = Timer(_tvAutoSearchDebounceDuration, () {
+      if (!mounted) return;
+      final latest = _controller.text.trim();
+      if (latest != trimmed || latest.isEmpty) return;
+      if (PinyinSuggestService.isPinyinInitialQuery(latest)) {
+        _fetchSuggestions(latest);
+      }
+      if (latest.length >= 2 || _cjkPattern.hasMatch(latest)) {
+        _startSearch(
+          latest,
+          focusFirstResultOnArrive: false,
+          recordHistory: false,
+        );
+      }
+    });
+  }
+
+  void _focusTvKeyboard() {
+    CupoFocusNavigationTracker.markDirectionalNavigation();
+    _tvKeyboardKey.currentState?.focusPrimaryKey();
+  }
+
+  bool _focusRightPanelFromKeyboard() {
+    CupoFocusNavigationTracker.markDirectionalNavigation();
+    for (final node in [
+      _firstSuggestionFocusNode,
+      _firstHistoryFocusNode,
+      _firstSiteFilterFocusNode,
+      _firstResultFocusNode,
+    ]) {
+      if (node.canRequestFocus && node.context != null) {
+        node.requestFocus();
+        return true;
+      }
+    }
+    return false;
   }
 
   void _onSearchTextChanged(String raw) {
@@ -155,6 +338,7 @@ class _SearchPageState extends State<SearchPage> {
     final clean = title.trim();
     if (clean.isEmpty) return;
     _suggestDebounce?.cancel();
+    _tvAutoSearchDebounce?.cancel();
     _suggestSeq++;
     _controller.value = TextEditingValue(
       text: clean,
@@ -165,19 +349,22 @@ class _SearchPageState extends State<SearchPage> {
       _isSuggesting = false;
       _lastSuggestQuery = '';
     });
-    _startSearch(clean, focusFirstResultOnArrive: true);
+    _startSearch(clean, focusFirstResultOnArrive: true, recordHistory: true);
   }
 
   void _startSearch(
     String rawKeyword, {
     bool focusFirstResultOnArrive = false,
+    bool recordHistory = true,
   }) {
     final kw = rawKeyword.trim();
     if (kw.isEmpty) return;
 
     _searchSub?.cancel();
     _searchSeq++;
-    widget.sourceManager.storage.addSearchHistory(kw);
+    if (recordHistory) {
+      widget.sourceManager.storage.addSearchHistory(kw);
+    }
 
     final isInitials = PinyinSuggestService.isPinyinInitialQuery(kw);
     setState(() {
@@ -342,6 +529,535 @@ class _SearchPageState extends State<SearchPage> {
 
   @override
   Widget build(BuildContext context) {
+    if (_isTvMode(context)) {
+      return _buildTvSearchLayout(context);
+    }
+    return _buildStandardSearchLayout(context);
+  }
+
+  Widget _buildTvSearchLayout(BuildContext context) {
+    final mediaSize = MediaQuery.sizeOf(context);
+    final viewPadding = MediaQuery.paddingOf(context);
+    final compactTv = mediaSize.height < 640 || mediaSize.width < 1060;
+    final leftPanelWidth = compactTv ? 306.0 : 340.0;
+    final rightWidth =
+        (mediaSize.width - leftPanelWidth - 96).clamp(360.0, 1400.0);
+    final columns = rightWidth >= 780 ? 4 : 3;
+
+    final history = widget.sourceManager.storage.isInitialized
+        ? widget.sourceManager.storage.getSearchHistory()
+        : const <String>[];
+    final results = _filteredItems;
+    final showSuggestions = _isSuggesting || _suggestions.isNotEmpty;
+    final showHistory = history.isNotEmpty &&
+        _controller.text.trim().isEmpty &&
+        _chunks.isEmpty &&
+        !_isSearching;
+
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        compactTv ? 18 : 24,
+        viewPadding.top + (compactTv ? 12 : 18),
+        (compactTv ? 18 : 24) + viewPadding.right,
+        viewPadding.bottom,
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Left pane: Read-only obsidian query box + Netflix-style built-in remote keyboard
+          SizedBox(
+            width: leftPanelWidth,
+            child: SingleChildScrollView(
+              physics: const ClampingScrollPhysics(),
+              child: Container(
+                padding: EdgeInsets.all(compactTv ? 12 : 14),
+                decoration: BoxDecoration(
+                  color: const Color(0xE611141C),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(color: CupoColors.hairline, width: 1.0),
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (!_useSystemKeyboardInTv) ...[
+                      // Non-focusable read-only input display — prevents Android TV IME pop-up.
+                      ExcludeFocus(
+                        child: Container(
+                          key: const ValueKey('tv_search_display'),
+                          height: compactTv ? 42 : 46,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF0A0C12),
+                            borderRadius: BorderRadius.circular(11),
+                            border: Border.all(
+                              color: _controller.text.isNotEmpty
+                                  ? CupoColors.red.withValues(alpha: 0.72)
+                                  : CupoColors.hairlineStrong,
+                              width: 1.2,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.search_rounded,
+                                size: 18,
+                                color: CupoColors.textSecondary,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  _controller.text.isEmpty
+                                      ? '遥控器输入首字母（如 XCLF）'
+                                      : _controller.text,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    color: _controller.text.isEmpty
+                                        ? CupoColors.textMuted
+                                        : CupoColors.textPrimary,
+                                    fontSize: _controller.text.isEmpty
+                                        ? (compactTv ? 12.0 : 13.0)
+                                        : (compactTv ? 15.5 : 17.0),
+                                    fontWeight: _controller.text.isEmpty
+                                        ? FontWeight.w500
+                                        : FontWeight.w700,
+                                    letterSpacing:
+                                        _controller.text.isEmpty ? 0 : 1.0,
+                                  ),
+                                ),
+                              ),
+                              Container(
+                                width: 2,
+                                height: 18,
+                                decoration: BoxDecoration(
+                                  color: CupoColors.red,
+                                  borderRadius: BorderRadius.circular(1),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      SizedBox(height: compactTv ? 10 : 12),
+                      TvSearchKeyboard(
+                        key: _tvKeyboardKey,
+                        compact: compactTv,
+                        onCharTap: _onTvCharTap,
+                        onBackspace: _onTvBackspace,
+                        onClear: _onTvClear,
+                        onSearch: _onTvSearchPressed,
+                        onMoveRight: _focusRightPanelFromKeyboard,
+                        onSwitchSystemKeyboard: () {
+                          setState(() => _useSystemKeyboardInTv = true);
+                        },
+                      ),
+                    ] else ...[
+                      // Optional fallback for occasional manual Chinese IME input
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.keyboard_alt_outlined,
+                            size: 15,
+                            color: CupoColors.gold,
+                          ),
+                          const SizedBox(width: 6),
+                          const Expanded(
+                            child: Text(
+                              '系统键盘输入模式',
+                              style: TextStyle(
+                                color: CupoColors.textSecondary,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 10),
+                      CupoTvTextField(
+                        controller: _controller,
+                        textInputAction: TextInputAction.search,
+                        onSubmitted: (v) => _startSearch(
+                          v,
+                          focusFirstResultOnArrive: false,
+                          recordHistory: true,
+                        ),
+                        onChanged: _onSearchTextChanged,
+                        style: const TextStyle(color: CupoColors.textPrimary),
+                        decoration: const InputDecoration(
+                          hintText: '按确认键唤起系统键盘输入中文',
+                          prefixIcon: Icon(
+                            Icons.search_rounded,
+                            color: CupoColors.textSecondary,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: CupoFocusPill(
+                              key: const ValueKey('tv_sys_kb_search'),
+                              label: '搜索',
+                              selected: true,
+                              onSelect: _onTvSearchPressed,
+                              onKeyEvent: (_, e) {
+                                if (e is KeyDownEvent &&
+                                    e.logicalKey ==
+                                        LogicalKeyboardKey.arrowRight) {
+                                  _focusRightPanelFromKeyboard();
+                                  return KeyEventResult.handled;
+                                }
+                                return KeyEventResult.ignored;
+                              },
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: CupoFocusPill(
+                              key: const ValueKey('tv_kb_back_builtin'),
+                              label: '返回内置键盘',
+                              selected: false,
+                              onSelect: () {
+                                setState(() => _useSystemKeyboardInTv = false);
+                                WidgetsBinding.instance.addPostFrameCallback(
+                                  (_) {
+                                    if (mounted) {
+                                      _tvKeyboardKey.currentState
+                                          ?.focusPrimaryKey();
+                                    }
+                                  },
+                                );
+                              },
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+
+          SizedBox(width: compactTv ? 16 : 22),
+
+          // Right pane: Live Pinyin suggestions + site filter + cinema poster wall
+          Expanded(
+            child: CustomScrollView(
+              key: const PageStorageKey('cupo_tv_search_results_scroll'),
+              controller: _scrollController,
+              physics: const AlwaysScrollableScrollPhysics(),
+              slivers: [
+                SliverToBoxAdapter(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (showSuggestions) ...[
+                        Row(
+                          children: [
+                            const Icon(
+                              Icons.auto_awesome_rounded,
+                              size: 14,
+                              color: CupoColors.gold,
+                            ),
+                            const SizedBox(width: 6),
+                            const Text(
+                              '猜你想搜 · 遥控器点选中文片名直搜',
+                              style: TextStyle(
+                                color: CupoColors.textSecondary,
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            if (_isSuggesting) ...[
+                              const SizedBox(width: 8),
+                              const SizedBox(
+                                width: 11,
+                                height: 11,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 1.6,
+                                  color: CupoColors.gold,
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                        if (_suggestions.isNotEmpty) ...[
+                          const SizedBox(height: 8),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (var i = 0; i < _suggestions.length; i++)
+                                CupoFocusPill(
+                                  key: ValueKey(
+                                    'search_suggest_${_suggestions[i]}',
+                                  ),
+                                  focusNode: i == 0
+                                      ? _firstSuggestionFocusNode
+                                      : null,
+                                  label: _suggestions[i],
+                                  selected: false,
+                                  autoSelectOnFocus: false,
+                                  fontSize: 13,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 13,
+                                    vertical: 7,
+                                  ),
+                                  borderRadius: 10,
+                                  backgroundColor: CupoColors.surfaceElevated,
+                                  leading: const Icon(
+                                    Icons.movie_filter_rounded,
+                                    size: 13,
+                                    color: CupoColors.gold,
+                                  ),
+                                  onKeyEvent: (_, event) {
+                                    if (event is! KeyDownEvent) {
+                                      return KeyEventResult.ignored;
+                                    }
+                                    if (event.logicalKey ==
+                                        LogicalKeyboardKey.arrowUp) {
+                                      return KeyEventResult.handled;
+                                    }
+                                    if (i == 0 &&
+                                        event.logicalKey ==
+                                            LogicalKeyboardKey.arrowLeft) {
+                                      _focusTvKeyboard();
+                                      return KeyEventResult.handled;
+                                    }
+                                    return KeyEventResult.ignored;
+                                  },
+                                  onSelect: () =>
+                                      _selectSuggestion(_suggestions[i]),
+                                ),
+                            ],
+                          ),
+                        ],
+                        const SizedBox(height: 12),
+                      ],
+
+                      if (showHistory) ...[
+                        const Text(
+                          '历史搜索',
+                          style: TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (var i = 0;
+                                i < history.take(12).length;
+                                i++) ...[
+                              () {
+                                final kw = history[i];
+                                return CupoFocusPill(
+                                  key: ValueKey('search_hist_$kw'),
+                                  focusNode:
+                                      i == 0 ? _firstHistoryFocusNode : null,
+                                  label: kw,
+                                  selected: false,
+                                  autoSelectOnFocus: false,
+                                  fontSize: 12.5,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 7,
+                                  ),
+                                  borderRadius: 10,
+                                  onKeyEvent: (_, event) {
+                                    if (event is! KeyDownEvent) {
+                                      return KeyEventResult.ignored;
+                                    }
+                                    if (!showSuggestions &&
+                                        event.logicalKey ==
+                                            LogicalKeyboardKey.arrowUp) {
+                                      return KeyEventResult.handled;
+                                    }
+                                    if (i == 0 &&
+                                        event.logicalKey ==
+                                            LogicalKeyboardKey.arrowLeft) {
+                                      _focusTvKeyboard();
+                                      return KeyEventResult.handled;
+                                    }
+                                    return KeyEventResult.ignored;
+                                  },
+                                  onSelect: () {
+                                    _controller.text = kw;
+                                    _startSearch(
+                                      kw,
+                                      focusFirstResultOnArrive: true,
+                                      recordHistory: true,
+                                    );
+                                  },
+                                );
+                              }(),
+                            ],
+                          ],
+                        ),
+                        const SizedBox(height: 12),
+                      ],
+
+                      if (_activeKeyword.isNotEmpty) ...[
+                        Row(
+                          children: [
+                            if (_isSearching) ...[
+                              const SizedBox(
+                                width: 14,
+                                height: 14,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: CupoColors.red,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
+                            Text(
+                              '「$_activeKeyword」· 已聚合 $_totalResultCount 条 · ${_chunks.length} 站',
+                              style: const TextStyle(
+                                color: CupoColors.textSecondary,
+                                fontSize: 13,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                      ],
+                    ],
+                  ),
+                ),
+
+                if (_activeKeyword.isNotEmpty && _chunks.isNotEmpty)
+                  SliverPersistentHeader(
+                    pinned: true,
+                    delegate: _SiteFilterHeaderDelegate(
+                      chunks: List<SearchChunk>.unmodifiable(_chunks),
+                      selectedSiteFilter: _selectedSiteFilter,
+                      totalResultCount: _totalResultCount,
+                      horizontalPadding: 0,
+                      rightInset: 0,
+                      firstPillFocusNode: _firstSiteFilterFocusNode,
+                      onLeftEdge: _focusTvKeyboard,
+                      clampTopEdge: !showSuggestions && !showHistory,
+                      onSelectFilter: (siteKey) =>
+                          setState(() => _selectedSiteFilter = siteKey),
+                    ),
+                  ),
+
+                if (_activeKeyword.isEmpty && !showSuggestions)
+                  const SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.tv_rounded,
+                            size: 46,
+                            color: CupoColors.textMuted,
+                          ),
+                          SizedBox(height: 12),
+                          Text(
+                            '左侧遥控器点按片名首字母，自动联想并实时搜片',
+                            style: TextStyle(
+                              color: CupoColors.textSecondary,
+                              fontSize: 14,
+                            ),
+                          ),
+                          SizedBox(height: 6),
+                          Text(
+                            '例：XCLF → 小城良方 · QYN → 庆余年',
+                            style: TextStyle(
+                              color: CupoColors.textMuted,
+                              fontSize: 12.5,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                else if (results.isEmpty && !_isSearching)
+                  const SliverFillRemaining(
+                    hasScrollBody: false,
+                    child: Center(
+                      child: Text(
+                        '暂无直出片源，可按右键点选上方中文联想片名精准搜索',
+                        style: TextStyle(color: CupoColors.textSecondary),
+                      ),
+                    ),
+                  )
+                else
+                  SliverPadding(
+                    padding: const EdgeInsets.only(top: 12, bottom: 28),
+                    sliver: SliverGrid(
+                      gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: columns,
+                        mainAxisSpacing: 16,
+                        crossAxisSpacing: 14,
+                        childAspectRatio: 0.56,
+                      ),
+                      delegate: SliverChildBuilderDelegate(
+                        (_, idx) {
+                          final item = results[idx];
+                          final chunk = _chunks.cast<SearchChunk?>().firstWhere(
+                                (c) => c?.siteKey == item.siteKey,
+                                orElse: () => null,
+                              );
+                          final isLeftCol = idx % columns == 0;
+                          final isTopRowWithoutHeader = idx < columns &&
+                              !showSuggestions &&
+                              !showHistory &&
+                              _chunks.isEmpty;
+                          return PosterCard(
+                            focusNode: idx == 0 ? _firstResultFocusNode : null,
+                            title: item.title,
+                            posterUrl: item.posterUrl,
+                            remarks: item.remarks,
+                            score: item.score,
+                            siteBadge: item.siteName,
+                            playSources: item.playSources,
+                            isPanSource: chunk?.isPanSite ??
+                                widget.sourceManager.isPanSiteKey(item.siteKey),
+                            onPosterInvalid: _handlePosterInvalid,
+                            onKeyEvent: (_, event) {
+                              if (event is! KeyDownEvent) {
+                                return KeyEventResult.ignored;
+                              }
+                              if (isLeftCol &&
+                                  event.logicalKey ==
+                                      LogicalKeyboardKey.arrowLeft) {
+                                _focusTvKeyboard();
+                                return KeyEventResult.handled;
+                              }
+                              if (isTopRowWithoutHeader &&
+                                  event.logicalKey ==
+                                      LogicalKeyboardKey.arrowUp) {
+                                return KeyEventResult.handled;
+                              }
+                              return KeyEventResult.ignored;
+                            },
+                            onTap: () => widget.onOpenDetail(item),
+                          );
+                        },
+                        childCount: results.length,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStandardSearchLayout(BuildContext context) {
     final isWide = CupoBreakpoints.isWide(context);
     final history = widget.sourceManager.storage.isInitialized
         ? widget.sourceManager.storage.getSearchHistory()
@@ -713,6 +1429,9 @@ class _SiteFilterHeaderDelegate extends SliverPersistentHeaderDelegate {
     required this.horizontalPadding,
     required this.rightInset,
     required this.onSelectFilter,
+    this.firstPillFocusNode,
+    this.onLeftEdge,
+    this.clampTopEdge = false,
   }) : _signature = chunks
             .map((c) => '${c.siteKey}:${c.items.length}:${c.isPanSite}')
             .join('|');
@@ -723,6 +1442,9 @@ class _SiteFilterHeaderDelegate extends SliverPersistentHeaderDelegate {
   final double horizontalPadding;
   final double rightInset;
   final ValueChanged<String> onSelectFilter;
+  final FocusNode? firstPillFocusNode;
+  final VoidCallback? onLeftEdge;
+  final bool clampTopEdge;
   final String _signature;
 
   static const double _barHeight = 44.0;
@@ -758,11 +1480,25 @@ class _SiteFilterHeaderDelegate extends SliverPersistentHeaderDelegate {
         children: [
           CupoFocusPill(
             key: const ValueKey('search_site_all'),
+            focusNode: firstPillFocusNode,
             label: '全部 ($totalResultCount)',
             selected: selectedSiteFilter.isEmpty,
             autoSelectOnFocus: true,
             fontSize: 12.5,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+            onKeyEvent: (_, event) {
+              if (event is! KeyDownEvent) return KeyEventResult.ignored;
+              if (clampTopEdge &&
+                  event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                return KeyEventResult.handled;
+              }
+              if (onLeftEdge != null &&
+                  event.logicalKey == LogicalKeyboardKey.arrowLeft) {
+                onLeftEdge!();
+                return KeyEventResult.handled;
+              }
+              return KeyEventResult.ignored;
+            },
             onSelect: () => onSelectFilter(''),
           ),
           for (final chunk in chunks) ...[
@@ -781,6 +1517,14 @@ class _SiteFilterHeaderDelegate extends SliverPersistentHeaderDelegate {
               autoSelectOnFocus: true,
               fontSize: 12.5,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+              onKeyEvent: (_, event) {
+                if (clampTopEdge &&
+                    event is KeyDownEvent &&
+                    event.logicalKey == LogicalKeyboardKey.arrowUp) {
+                  return KeyEventResult.handled;
+                }
+                return KeyEventResult.ignored;
+              },
               onSelect: () => onSelectFilter(chunk.siteKey),
             ),
           ],
@@ -795,6 +1539,7 @@ class _SiteFilterHeaderDelegate extends SliverPersistentHeaderDelegate {
         oldDelegate.totalResultCount != totalResultCount ||
         oldDelegate.horizontalPadding != horizontalPadding ||
         oldDelegate.rightInset != rightInset ||
+        oldDelegate.clampTopEdge != clampTopEdge ||
         oldDelegate._signature != _signature;
   }
 }

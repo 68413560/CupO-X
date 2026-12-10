@@ -13,6 +13,7 @@ import 'core/metadata/media_meta_service.dart';
 import 'core/sources/default_subscription_bootstrap.dart';
 import 'core/sources/source_manager.dart';
 import 'core/storage/storage_service.dart';
+import 'core/utils/device_profile.dart';
 import 'core/utils/http_client.dart';
 import 'ui/shell/cupo_shell.dart';
 import 'ui/theme/cupo_theme.dart';
@@ -20,6 +21,7 @@ import 'ui/theme/cupo_theme.dart';
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   MediaKit.ensureInitialized();
+  await CupoDeviceProfile.init();
 
   // Configure obsidian system chrome on mobile & desktop window on macOS/Windows.
   SystemChrome.setSystemUIOverlayStyle(
