@@ -9,8 +9,10 @@ import 'package:cupo_x/core/models/media_meta.dart';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
+import 'package:cupo_x/core/player/player_device_controls.dart';
 import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
+import 'package:cupo_x/core/sources/lan_push_server.dart';
 import 'package:cupo_x/core/sources/pan_site_engine.dart';
 import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
@@ -22,10 +24,12 @@ import 'package:cupo_x/main.dart';
 import 'package:cupo_x/ui/pages/browse_page.dart';
 import 'package:cupo_x/ui/pages/detail_page.dart';
 import 'package:cupo_x/ui/pages/home_page.dart';
+import 'package:cupo_x/ui/pages/live_page.dart';
 import 'package:cupo_x/ui/pages/search_page.dart';
 import 'package:cupo_x/ui/pages/settings_page.dart';
 import 'package:cupo_x/ui/shell/cupo_shell.dart';
 import 'package:cupo_x/ui/theme/cupo_theme.dart';
+import 'package:cupo_x/ui/widgets/player_touch_gesture_layer.dart';
 import 'package:cupo_x/ui/widgets/poster_card.dart';
 import 'package:cupo_x/ui/widgets/tv_focusable.dart';
 import 'package:cupo_x/ui/widgets/tv_search_keyboard.dart';
@@ -1985,6 +1989,320 @@ void main() {
     await tester.pump();
     expect(nodeOf(keySearch).hasFocus, isTrue);
     expect(_railWidth(tester), lessThan(90));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'PlayerTouchGestureLayer: left drag adjusts brightness & restores on exit, right drag adjusts volume & fades HUD after 700ms',
+      (WidgetTester tester) async {
+    CupoDeviceProfile.debugOverrideIsMobileTouch = true;
+    addTearDown(CupoDeviceProfile.resetForTesting);
+
+    final calls = <MethodCall>[];
+    const channel = MethodChannel(PlayerDeviceControls.channelName);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'getBrightness':
+          return 0.40;
+        case 'getVolume':
+          return 0.30;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var tapCount = 0;
+    var doubleTapCount = 0;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: PlayerTouchGestureLayer(
+            onTap: () => tapCount++,
+            onDoubleTapDown: (_) => doubleTapCount++,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+
+    // Left-half upward vertical drag (x=180 < 422, y=260 -> y=140, ~120px up)
+    await tester.dragFrom(const Offset(180, 260), const Offset(0, -120));
+    await tester.pump();
+
+    final brightnessCalls =
+        calls.where((c) => c.method == 'setBrightness').toList();
+    expect(brightnessCalls, isNotEmpty);
+    final lastBrightness =
+        ((brightnessCalls.last.arguments as Map)['brightness'] as num)
+            .toDouble();
+    expect(lastBrightness, greaterThan(0.70));
+    expect(
+      find.byKey(const ValueKey('player_gesture_hud_brightness')),
+      findsOneWidget,
+    );
+    final hudOpacityActive = tester.widget<AnimatedOpacity>(
+      find.byKey(const ValueKey('player_gesture_hud_opacity')),
+    );
+    expect(hudOpacityActive.opacity, 1.0);
+
+    // Wait 700ms post-release -> HUD fades out smoothly to opacity 0.0
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(
+      tester
+          .widget<AnimatedOpacity>(
+            find.byKey(const ValueKey('player_gesture_hud_opacity')),
+          )
+          .opacity,
+      1.0,
+    );
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(
+      tester
+          .widget<AnimatedOpacity>(
+            find.byKey(const ValueKey('player_gesture_hud_opacity')),
+          )
+          .opacity,
+      0.0,
+    );
+
+    // Right-half upward vertical drag (x=660 > 422, y=260 -> y=140)
+    await tester.dragFrom(const Offset(660, 260), const Offset(0, -120));
+    await tester.pump();
+
+    final volumeCalls = calls.where((c) => c.method == 'setVolume').toList();
+    expect(volumeCalls, isNotEmpty);
+    final lastVolume =
+        ((volumeCalls.last.arguments as Map)['volume'] as num).toDouble();
+    expect(lastVolume, greaterThan(0.60));
+    expect(
+      find.byKey(const ValueKey('player_gesture_hud_volume')),
+      findsOneWidget,
+    );
+    expect(tapCount, 0);
+    expect(doubleTapCount, 0);
+
+    // Exiting player restores pre-entry brightness (0.40) and ends native session
+    await tester.pump(const Duration(milliseconds: 800));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final resetCalls =
+        calls.where((c) => c.method == 'resetBrightness').toList();
+    expect(resetCalls, hasLength(1));
+    expect(
+      ((resetCalls.single.arguments as Map)['brightness'] as num).toDouble(),
+      closeTo(0.40, 0.001),
+    );
+    expect(calls.where((c) => c.method == 'endSession'), hasLength(1));
+  });
+
+  testWidgets(
+      'PlayerTouchGestureLayer: blocks top/bottom edge zones, locks horizontal drag without brightness/volume clash, preserves tap & double-tap, and disables on TV/desktop',
+      (WidgetTester tester) async {
+    CupoDeviceProfile.debugOverrideIsMobileTouch = true;
+    addTearDown(CupoDeviceProfile.resetForTesting);
+
+    final calls = <MethodCall>[];
+    const channel = MethodChannel(PlayerDeviceControls.channelName);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'getBrightness') return 0.50;
+      if (call.method == 'getVolume') return 0.50;
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    var tapCount = 0;
+    var doubleTapCount = 0;
+    Duration? committedSeek;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: PlayerTouchGestureLayer(
+            onTap: () => tapCount++,
+            onDoubleTapDown: (_) => doubleTapCount++,
+            allowHorizontalSeek: true,
+            currentPosition: const Duration(seconds: 60),
+            totalDuration: const Duration(minutes: 10),
+            onHorizontalSeekCommit: (d) => committedSeek = d,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+
+    // 1. Top edge zone (< 44pt) drag must be ignored completely
+    await tester.dragFrom(const Offset(160, 20), const Offset(0, 140));
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'setBrightness'), isEmpty);
+    expect(calls.where((c) => c.method == 'setVolume'), isEmpty);
+
+    // 2. Bottom edge zone (> height - 36pt = 354pt) drag must be ignored completely
+    await tester.dragFrom(const Offset(660, 372), const Offset(0, -140));
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'setBrightness'), isEmpty);
+    expect(calls.where((c) => c.method == 'setVolume'), isEmpty);
+
+    // 3. Horizontal drag (with slight vertical drift) locks horizontal and never touches brightness/volume
+    await tester.dragFrom(const Offset(200, 200), const Offset(220, -24));
+    await tester.pump();
+    expect(calls.where((c) => c.method == 'setBrightness'), isEmpty);
+    expect(calls.where((c) => c.method == 'setVolume'), isEmpty);
+    expect(committedSeek, isNotNull);
+    expect(committedSeek!.inSeconds, greaterThan(60));
+
+    // 4. Single tap toggles OSD cleanly
+    await tester.tapAt(const Offset(420, 200));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(tapCount, 1);
+
+    // 5. Double tap triggers double-tap handler cleanly
+    await tester.tapAt(const Offset(420, 200));
+    await tester.pump(const Duration(milliseconds: 60));
+    await tester.tapAt(const Offset(420, 200));
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(doubleTapCount, 1);
+
+    // 6. TV mode disables mobile touch brightness/volume gestures completely
+    calls.clear();
+    CupoDeviceProfile.debugOverrideIsMobileTouch = null;
+    CupoDeviceProfile.debugOverrideIsTv = true;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: PlayerTouchGestureLayer(
+            onTap: () => tapCount++,
+            onDoubleTapDown: (_) => doubleTapCount++,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.dragFrom(const Offset(180, 240), const Offset(0, -120));
+    await tester.dragFrom(const Offset(660, 240), const Offset(0, -120));
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(calls.where((c) => c.method == 'beginSession'), isEmpty);
+    expect(calls.where((c) => c.method == 'setBrightness'), isEmpty);
+    expect(calls.where((c) => c.method == 'setVolume'), isEmpty);
+    expect(
+      find.byKey(const ValueKey('player_gesture_hud_opacity')),
+      findsNothing,
+    );
+  });
+
+  testWidgets(
+      'LivePage displays QR push entry copy and hot-refreshes channel grid when LAN push imports M3U / TXT live sources',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_live_page_qr_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    final manager = SourceManager(storage: storage);
+    await manager.init();
+
+    tester.view.physicalSize = const Size(1024, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: LivePage(
+            sourceManager: manager,
+            onGoSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    // Empty state explicitly promotes LAN QR live source push
+    expect(find.text('手机扫码推送直播源'), findsOneWidget);
+
+    // Push M3U live source via LanPushServer helper -> LivePage hot-refreshes immediately
+    const sampleM3u = '''
+#EXTM3U
+#EXTINF:-1 group-title="央视",CCTV-1
+http://127.0.0.1/live/cctv1.m3u8
+#EXTINF:-1 group-title="央视",CCTV-6
+http://127.0.0.1/live/cctv6.m3u8
+''';
+    await tester.runAsync(() async {
+      final res = await LanPushServer.applyPayloadToSourceManager(
+        manager,
+        const LanPushPayload(
+          type: LanPushType.liveText,
+          name: '扫码M3U频道',
+          value: sampleM3u,
+        ),
+      );
+      expect(res.ok, isTrue);
+      expect(res.channelCount, 2);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('扫码M3U频道'), findsOneWidget);
+    expect(find.text('央视 (2)'), findsOneWidget);
+    expect(find.text('CCTV-1'), findsOneWidget);
+    expect(find.text('CCTV-6'), findsOneWidget);
+    expect(find.byKey(const ValueKey('live_lan_push_btn')), findsOneWidget);
+
+    // Push a second TVBox TXT live source -> auto-switches and renders new channels
+    const sampleTxt = '''
+精选卫视,#genre#
+湖南卫视,http://127.0.0.1/live/hn.m3u8
+''';
+    await tester.runAsync(() async {
+      final res = await LanPushServer.applyPayloadToSourceManager(
+        manager,
+        const LanPushPayload(
+          type: LanPushType.liveText,
+          name: '扫码TXT频道',
+          value: sampleTxt,
+        ),
+      );
+      expect(res.ok, isTrue);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+
+    expect(find.text('扫码TXT频道'), findsOneWidget);
+    expect(find.text('精选卫视 (1)'), findsOneWidget);
+    expect(find.text('湖南卫视'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

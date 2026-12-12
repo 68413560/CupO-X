@@ -8,6 +8,8 @@ import 'source_manager.dart';
 enum LanPushType {
   subscriptionUrl,
   subscriptionJson,
+  liveUrl,
+  liveText,
   quarkCookie,
   ucCookie,
   baiduCookie,
@@ -16,6 +18,8 @@ enum LanPushType {
   String get wireName => switch (this) {
         LanPushType.subscriptionUrl => 'subscription_url',
         LanPushType.subscriptionJson => 'subscription_json',
+        LanPushType.liveUrl => 'live_url',
+        LanPushType.liveText => 'live_text',
         LanPushType.quarkCookie => 'quark_cookie',
         LanPushType.ucCookie => 'uc_cookie',
         LanPushType.baiduCookie => 'baidu_cookie',
@@ -28,6 +32,8 @@ enum LanPushType {
       'subscription_url' || 'url' || 'sub_url' => LanPushType.subscriptionUrl,
       'subscription_json' || 'json' || 'sub_json' =>
         LanPushType.subscriptionJson,
+      'live_url' => LanPushType.liveUrl,
+      'live_text' || 'live_m3u' || 'live_txt' => LanPushType.liveText,
       'quark_cookie' || 'quark' => LanPushType.quarkCookie,
       'uc_cookie' || 'uc' => LanPushType.ucCookie,
       'baidu_cookie' || 'baidu' => LanPushType.baiduCookie,
@@ -42,11 +48,13 @@ class LanPushPayload {
     required this.type,
     required this.value,
     this.fileName = '',
+    this.name = '',
   });
 
   final LanPushType type;
   final String value;
   final String fileName;
+  final String name;
 }
 
 class LanPushResult {
@@ -55,6 +63,9 @@ class LanPushResult {
     required this.message,
     this.siteCount = 0,
     this.liveCount = 0,
+    this.importedName = '',
+    this.groupCount = 0,
+    this.channelCount = 0,
     this.statusCode,
   });
 
@@ -62,6 +73,9 @@ class LanPushResult {
   final String message;
   final int siteCount;
   final int liveCount;
+  final String importedName;
+  final int groupCount;
+  final int channelCount;
   final int? statusCode;
 }
 
@@ -223,6 +237,70 @@ class LanPushServer {
           );
         }
 
+      case LanPushType.liveUrl:
+        try {
+          final hintName = payload.name.trim().isNotEmpty
+              ? payload.name.trim()
+              : _nameFromFileName(payload.fileName);
+          final res = await manager.importLivePlaylistUrl(
+            value,
+            name: hintName,
+          );
+          return LanPushResult(
+            ok: true,
+            message:
+                '已导入直播源「${res.source.name}」（共 ${res.groups.length} 个分组、${res.channelCount} 个频道）',
+            liveCount: manager.liveSources.length,
+            importedName: res.source.name,
+            groupCount: res.groups.length,
+            channelCount: res.channelCount,
+          );
+        } on FormatException catch (e) {
+          return LanPushResult(
+            ok: false,
+            message: e.message,
+            statusCode: HttpStatus.badRequest,
+          );
+        } catch (e) {
+          return LanPushResult(
+            ok: false,
+            message: '直播源链接拉取或解析失败：$e',
+            statusCode: HttpStatus.badRequest,
+          );
+        }
+
+      case LanPushType.liveText:
+        try {
+          final hintName = payload.name.trim().isNotEmpty
+              ? payload.name.trim()
+              : _nameFromFileName(payload.fileName);
+          final res = await manager.importLivePlaylistText(
+            value,
+            name: hintName,
+          );
+          return LanPushResult(
+            ok: true,
+            message:
+                '已导入直播源「${res.source.name}」（共 ${res.groups.length} 个分组、${res.channelCount} 个频道）',
+            liveCount: manager.liveSources.length,
+            importedName: res.source.name,
+            groupCount: res.groups.length,
+            channelCount: res.channelCount,
+          );
+        } on FormatException catch (e) {
+          return LanPushResult(
+            ok: false,
+            message: e.message,
+            statusCode: HttpStatus.badRequest,
+          );
+        } catch (e) {
+          return LanPushResult(
+            ok: false,
+            message: '直播源文本解析失败：$e',
+            statusCode: HttpStatus.badRequest,
+          );
+        }
+
       case LanPushType.quarkCookie:
         await manager.storage.setQuarkCookie(value);
         return const LanPushResult(
@@ -368,6 +446,11 @@ class LanPushServer {
         return;
       }
 
+      if (method == 'POST' && path == '/api/push/live') {
+        await _handleLivePushApi(request);
+        return;
+      }
+
       await _writeJson(
         response,
         HttpStatus.notFound,
@@ -386,7 +469,7 @@ class LanPushServer {
     }
   }
 
-  Future<void> _handlePushApi(HttpRequest request) async {
+  Future<Map<dynamic, dynamic>?> _readJsonObjectBody(HttpRequest request) async {
     final response = request.response;
 
     if (request.contentLength > maxBodyBytes) {
@@ -395,7 +478,7 @@ class LanPushServer {
         HttpStatus.requestEntityTooLarge,
         const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
       );
-      return;
+      return null;
     }
 
     final bytes = <int>[];
@@ -406,7 +489,7 @@ class LanPushServer {
           HttpStatus.requestEntityTooLarge,
           const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
         );
-        return;
+        return null;
       }
       bytes.addAll(chunk);
     }
@@ -420,7 +503,7 @@ class LanPushServer {
         HttpStatus.badRequest,
         const {'ok': false, 'message': '请求体不是有效的 UTF-8 文本'},
       );
-      return;
+      return null;
     }
 
     final dynamic decoded;
@@ -432,7 +515,7 @@ class LanPushServer {
         HttpStatus.badRequest,
         const {'ok': false, 'message': '请求体不是合法的 JSON 格式'},
       );
-      return;
+      return null;
     }
 
     if (decoded is! Map) {
@@ -441,34 +524,147 @@ class LanPushServer {
         HttpStatus.badRequest,
         const {'ok': false, 'message': '请求体必须为 JSON 对象'},
       );
-      return;
+      return null;
     }
 
-    final payload = _extractPayload(decoded);
-    if (payload == null) {
-      await _writeJson(
-        response,
-        HttpStatus.badRequest,
-        const {'ok': false, 'message': '缺少有效的推送类型 (type) 或内容 (value)'},
-      );
-      return;
-    }
+    return decoded;
+  }
 
+  Future<void> _dispatchPayload(
+    HttpResponse response,
+    LanPushPayload payload,
+  ) async {
     final result = await onPush(payload);
     final status =
         result.statusCode ?? (result.ok ? HttpStatus.ok : HttpStatus.badRequest);
     await _writeJson(response, status, {
       'ok': result.ok,
       'message': result.message,
+      'name': result.importedName,
       'siteCount': result.siteCount,
       'liveCount': result.liveCount,
+      'groupCount': result.groupCount,
+      'channelCount': result.channelCount,
     });
+  }
+
+  Future<void> _handlePushApi(HttpRequest request) async {
+    final decoded = await _readJsonObjectBody(request);
+    if (decoded == null) return;
+
+    final payload = _extractPayload(decoded);
+    if (payload == null) {
+      await _writeJson(
+        request.response,
+        HttpStatus.badRequest,
+        const {'ok': false, 'message': '缺少有效的推送类型 (type) 或内容 (value)'},
+      );
+      return;
+    }
+
+    await _dispatchPayload(request.response, payload);
+  }
+
+  Future<void> _handleLivePushApi(HttpRequest request) async {
+    final decoded = await _readJsonObjectBody(request);
+    if (decoded == null) return;
+
+    final payload = _extractLivePayload(decoded);
+    if (payload == null) {
+      await _writeJson(
+        request.response,
+        HttpStatus.badRequest,
+        const {'ok': false, 'message': '请提供有效的直播源链接 (url) 或 M3U / TXT 文本内容 (content)'},
+      );
+      return;
+    }
+
+    await _dispatchPayload(request.response, payload);
+  }
+
+  static String _nameFromFileName(String fileName) {
+    final trimmed = fileName.trim();
+    if (trimmed.isEmpty) return '';
+    return trimmed
+        .replaceFirst(RegExp(r'\.(m3u8?|txt|json)$', caseSensitive: false), '')
+        .trim();
+  }
+
+  static LanPushPayload? _extractLivePayload(Map<dynamic, dynamic> body) {
+    final name = (body['name'] ?? '').toString().trim();
+    final fileName = (body['fileName'] ?? '').toString().trim();
+    final mode = (body['mode'] ?? '').toString().trim().toLowerCase();
+    final typeRaw = (body['type'] ?? '').toString().trim().toLowerCase();
+
+    if (mode == 'url' || typeRaw == 'live_url') {
+      final raw = (body['url'] ?? body['value'] ?? '').toString().trim();
+      if (raw.isEmpty) return null;
+      return LanPushPayload(
+        type: LanPushType.liveUrl,
+        value: raw,
+        name: name,
+        fileName: fileName,
+      );
+    }
+
+    if (mode == 'text' ||
+        mode == 'content' ||
+        typeRaw == 'live_text' ||
+        typeRaw == 'live_m3u' ||
+        typeRaw == 'live_txt') {
+      final raw = (body['content'] ?? body['text'] ?? body['value'] ?? '')
+          .toString()
+          .trim();
+      if (raw.isEmpty) return null;
+      return LanPushPayload(
+        type: LanPushType.liveText,
+        value: raw,
+        name: name,
+        fileName: fileName,
+      );
+    }
+
+    if (body['url'] is String && (body['url'] as String).trim().isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.liveUrl,
+        value: (body['url'] as String).trim(),
+        name: name,
+        fileName: fileName,
+      );
+    }
+
+    final rawText = (body['content'] ?? body['text'] ?? '').toString().trim();
+    if (rawText.isNotEmpty) {
+      return LanPushPayload(
+        type: LanPushType.liveText,
+        value: rawText,
+        name: name,
+        fileName: fileName,
+      );
+    }
+
+    final rawVal = (body['value'] ?? '').toString().trim();
+    if (rawVal.isEmpty) return null;
+    final looksLikeSingleUrl = !rawVal.contains('\n') &&
+        !rawVal.contains(',') &&
+        (rawVal.startsWith('http://') || rawVal.startsWith('https://'));
+    return LanPushPayload(
+      type: looksLikeSingleUrl ? LanPushType.liveUrl : LanPushType.liveText,
+      value: rawVal,
+      name: name,
+      fileName: fileName,
+    );
   }
 
   static LanPushPayload? _extractPayload(Map<dynamic, dynamic> body) {
     final explicitType = LanPushType.parse(body['type']?.toString());
     if (explicitType != null) {
-      final rawVal = body['value'];
+      final rawVal = body['value'] ??
+          (explicitType == LanPushType.liveUrl
+              ? body['url']
+              : (explicitType == LanPushType.liveText
+                  ? (body['content'] ?? body['text'])
+                  : null));
       final val = rawVal is String
           ? rawVal
           : (rawVal != null ? jsonEncode(rawVal) : '');
@@ -477,6 +673,7 @@ class LanPushServer {
         type: explicitType,
         value: val,
         fileName: (body['fileName'] ?? '').toString().trim(),
+        name: (body['name'] ?? '').toString().trim(),
       );
     }
 
@@ -595,9 +792,12 @@ class LanPushServer {
   }
   .tabs {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(4, 1fr);
     gap: 8px;
     margin-bottom: 14px;
+  }
+  @media (max-width: 380px) {
+    .tabs { grid-template-columns: repeat(2, 1fr); }
   }
   .tab {
     border: 1px solid var(--line);
@@ -715,7 +915,8 @@ class LanPushServer {
 
   <div class="tabs">
     <button class="tab active" onclick="switchTab('url', this)">订阅链接</button>
-    <button class="tab" onclick="switchTab('json', this)">粘贴 / 传 JSON</button>
+    <button class="tab" onclick="switchTab('live', this)">导入直播源</button>
+    <button class="tab" onclick="switchTab('json', this)">传 JSON</button>
     <button class="tab" onclick="switchTab('auth', this)">网盘 / TMDB</button>
   </div>
 
@@ -726,6 +927,33 @@ class LanPushServer {
       <label for="subUrl">订阅地址 (http / https)</label>
       <input id="subUrl" type="text" placeholder="https://.../cupo_x_sources.json" autocomplete="off" />
       <button class="primary" onclick="pushData('subscription_url', document.getElementById('subUrl').value, this)">一键推送订阅</button>
+    </div>
+
+    <div id="panel-live" class="panel">
+      <h2>导入直播源</h2>
+      <p class="desc">支持粘贴 M3U / TXT 直播源订阅链接，或直接粘贴 / 上传 <code>#EXTM3U</code>、TVBox <code>#genre#</code> 直播源文本，校验通过后即时刷新直播页频道。</p>
+
+      <div class="mini-group">
+        <label style="margin-top:0;" for="liveUrlName">方式一：直播源链接 URL（名称可选）</label>
+        <input id="liveUrlName" type="text" placeholder="直播源名称（可选，如：高清央视卫视）" autocomplete="off" />
+        <label for="liveUrl">直播源订阅地址 (M3U / TXT)</label>
+        <input id="liveUrl" type="text" placeholder="https://.../live.m3u 或 https://.../tv.txt" autocomplete="off" />
+        <button class="primary" style="margin-top:10px;" onclick="pushLive('url', document.getElementById('liveUrl').value, document.getElementById('liveUrlName').value, this)">一键推送直播链接</button>
+      </div>
+
+      <div class="mini-group">
+        <label style="margin-top:0;" for="liveTextName">方式二：粘贴 M3U / TXT 直播源文本（名称可选）</label>
+        <input id="liveTextName" type="text" placeholder="直播源名称（可选，如：家庭自建直播）" autocomplete="off" />
+        <div class="file-row" style="margin-top:10px;">
+          <label class="file-btn" style="margin:0;">
+            选择本地 .m3u / .txt 文件
+            <input id="liveFile" type="file" accept=".m3u,.m3u8,.txt,text/plain,audio/x-mpegurl,application/vnd.apple.mpegurl" style="display:none;" onchange="loadLiveFile(this)" />
+          </label>
+          <span id="liveFileName" class="file-name">未选择文件</span>
+        </div>
+        <textarea id="liveText" class="code" placeholder="#EXTM3U&#10;#EXTINF:-1 group-title=&quot;央视&quot;,CCTV-1&#10;http://example.com/cctv1.m3u8&#10;&#10;或 TVBox TXT 格式：&#10;央视,#genre#&#10;CCTV-1,http://example.com/cctv1.m3u8"></textarea>
+        <button class="primary" style="margin-top:10px;" onclick="pushLive('text', document.getElementById('liveText').value, document.getElementById('liveTextName').value, this, currentLiveFileName)">一键导入直播源文本</button>
+      </div>
     </div>
 
     <div id="panel-json" class="panel">
@@ -773,6 +1001,7 @@ class LanPushServer {
 
 <script>
 let currentFileName = '';
+let currentLiveFileName = '';
 function switchTab(id, btn) {
   document.querySelectorAll('.tab').forEach(b => b.classList.remove('active'));
   document.querySelectorAll('.panel').forEach(p => p.classList.remove('active'));
@@ -802,6 +1031,59 @@ function loadJsonFile(input) {
     showStatus(false, '读取本地文件失败');
   };
   reader.readAsText(file, 'utf-8');
+}
+function loadLiveFile(input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  if (file.size > 2 * 1024 * 1024) {
+    showStatus(false, '直播源文件超过 2 MB 上限，请精简后再上传');
+    return;
+  }
+  currentLiveFileName = file.name || '';
+  document.getElementById('liveFileName').textContent = currentLiveFileName;
+  const nameInput = document.getElementById('liveTextName');
+  if (!nameInput.value.trim() && currentLiveFileName) {
+    nameInput.value = currentLiveFileName.replace(/\.(m3u8?|txt)$/i, '');
+  }
+  const reader = new FileReader();
+  reader.onload = function(e) {
+    document.getElementById('liveText').value = String(e.target.result || '');
+    showStatus(true, '已读取直播源文件「' + currentLiveFileName + '」，请点击下方按钮导入');
+  };
+  reader.onerror = function() {
+    showStatus(false, '读取本地直播源文件失败');
+  };
+  reader.readAsText(file, 'utf-8');
+}
+async function pushLive(mode, value, name, btn, fileName) {
+  const trimmed = (value || '').trim();
+  if (!trimmed) {
+    showStatus(false, mode === 'url' ? '请先输入直播源链接 URL' : '请先粘贴或选择 M3U / TXT 直播源文本');
+    return;
+  }
+  const origText = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = mode === 'url' ? '校验并导入中...' : '解析并导入中...';
+  try {
+    const body = { mode: mode, name: (name || '').trim(), fileName: fileName || '' };
+    if (mode === 'url') {
+      body.url = trimmed;
+    } else {
+      body.content = trimmed;
+    }
+    const res = await fetch('/api/push/live', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=utf-8' },
+      body: JSON.stringify(body)
+    });
+    const data = await res.json().catch(() => ({ ok: false, message: '设备返回了非 JSON 响应' }));
+    showStatus(Boolean(res.ok && data.ok), data.message || (res.ok ? '直播源导入成功' : '直播源导入失败'));
+  } catch (err) {
+    showStatus(false, '无法连接到设备，请确认弹窗未关闭且手机与设备在同一 Wi-Fi：' + err);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = origText;
+  }
 }
 async function pushData(type, value, btn, fileName) {
   const trimmed = (value || '').trim();

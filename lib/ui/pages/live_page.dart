@@ -4,6 +4,7 @@ import '../../core/models/live_models.dart';
 import '../../core/models/site_config.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/lan_push_qr_dialog.dart';
 import '../widgets/tv_focusable.dart';
 import 'player_page.dart';
 
@@ -27,6 +28,7 @@ class _LivePageState extends State<LivePage> {
   int _selectedSourceIndex = 0;
   int _selectedGroupIndex = 0;
   int _requestSeq = 0;
+  int _loadedRevision = -1;
   bool _isLoading = false;
   String _error = '';
   List<LiveGroup> _groups = const [];
@@ -52,18 +54,51 @@ class _LivePageState extends State<LivePage> {
 
   void _syncAndLoad() {
     final sources = widget.sourceManager.liveSources;
+    final rev = widget.sourceManager.liveSourcesRevision;
     if (sources.isEmpty) {
       setState(() {
         _groups = const [];
         _loadedUrl = '';
+        _loadedRevision = rev;
+        _selectedSourceIndex = 0;
+        _selectedGroupIndex = 0;
+        _error = '';
       });
       return;
     }
-    final safeIdx = _selectedSourceIndex.clamp(0, sources.length - 1);
-    final source = sources[safeIdx];
-    if (source.url != _loadedUrl) {
-      _loadSource(safeIdx, source);
+
+    var targetIdx = _selectedSourceIndex.clamp(0, sources.length - 1);
+    final revisionChanged = rev != _loadedRevision;
+    if (revisionChanged) {
+      final latestUrl = widget.sourceManager.lastImportedLiveUrl;
+      if (latestUrl.isNotEmpty) {
+        final importedIdx = sources.indexWhere((s) => s.url == latestUrl);
+        if (importedIdx >= 0) {
+          targetIdx = importedIdx;
+        }
+      }
     }
+
+    final source = sources[targetIdx];
+    if (revisionChanged || source.url != _loadedUrl) {
+      _loadedRevision = rev;
+      _loadSource(targetIdx, source);
+    }
+  }
+
+  Future<void> _showLiveLanPushDialog() async {
+    await showLanPushQrDialog(
+      context,
+      sourceManager: widget.sourceManager,
+      title: '手机扫码推送直播源',
+      readyHint: '手机连同一 Wi-Fi 扫码，切换到「导入直播源」即可推送 M3U / TXT 链接或文本',
+      onPushApplied: (_, result) {
+        if (!mounted || !result.ok) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('扫码推送成功：${result.message}')),
+        );
+      },
+    );
   }
 
   Future<void> _loadSource(int index, LiveSourceConfig source) async {
@@ -134,15 +169,27 @@ class _LivePageState extends State<LivePage> {
               ),
               const SizedBox(height: 6),
               const Text(
-                '支持导入 #EXTM3U 或 TVBox #genre# TXT 直播订阅，自动聚合多备用线路。',
+                '支持导入 #EXTM3U 或 TVBox #genre# TXT 直播订阅，支持手机扫码一键推送直播源，自动聚合多备用线路。',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: CupoColors.textSecondary, fontSize: 13.5),
               ),
               const SizedBox(height: 18),
-              FilledButton.icon(
-                onPressed: widget.onGoSettings,
-                icon: const Icon(Icons.add_rounded),
-                label: const Text('前往设置添加直播源'),
+              Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: _showLiveLanPushDialog,
+                    icon: const Icon(Icons.qr_code_2_rounded),
+                    label: const Text('手机扫码推送直播源'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: widget.onGoSettings,
+                    icon: const Icon(Icons.add_rounded),
+                    label: const Text('前往设置添加直播源'),
+                  ),
+                ],
               ),
             ],
           ),
@@ -202,6 +249,12 @@ class _LivePageState extends State<LivePage> {
                     ],
                   ),
                 ),
+              ),
+              IconButton(
+                key: const ValueKey('live_lan_push_btn'),
+                onPressed: _showLiveLanPushDialog,
+                icon: const Icon(Icons.qr_code_2_rounded, size: 20),
+                tooltip: '手机扫码推送直播源',
               ),
               IconButton(
                 onPressed: () {

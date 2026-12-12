@@ -22,6 +22,8 @@ class StorageService {
   static const int maxSearchHistory = 30;
   static const String mediaMetaCacheFileName = 'media_meta_cache.json';
   static const String homeSnapshotFileName = 'home_snapshot.json';
+  static const String pushedLivesDirName = 'pushed_lives';
+  static const String localLiveUrlPrefix = 'local://pushed_lives/';
 
   static const String _kSubscriptionUrl = 'cupox.subscription_url';
   static const String _kSitesJson = 'cupox.sites_json';
@@ -128,6 +130,90 @@ class StorageService {
   Future<void> saveLiveSources(List<LiveSourceConfig> sources) async {
     final encoded = jsonEncode(sources.map((s) => s.toJson()).toList());
     await _requirePrefs.setString(_kLiveSourcesJson, encoded);
+  }
+
+  /// Returns `true` when [url] references a locally persisted pushed live
+  /// playlist stored under `<ApplicationSupportDirectory>/pushed_lives/`.
+  static bool isLocalLiveSourceUrl(String url) =>
+      url.trim().startsWith(localLiveUrlPrefix);
+
+  /// Atomically writes a pushed M3U / TXT live playlist into persistent app
+  /// storage and returns a container-UUID-independent `local://pushed_lives/...`
+  /// URI. Identical normalized content maps to the same filename for clean
+  /// deduplication.
+  Future<String> saveLocalLivePlaylist(
+    String rawContent, {
+    required bool isM3u,
+  }) async {
+    final normalized = rawContent.trim();
+    if (normalized.isEmpty) {
+      throw const FormatException('直播源文本不能为空');
+    }
+    final dir = await _ensureSupportDir();
+    final livesDir = Directory('${dir.path}${Platform.pathSeparator}$pushedLivesDirName');
+    if (!livesDir.existsSync()) {
+      livesDir.createSync(recursive: true);
+    }
+    final hash = _fnv1a64Hex(normalized);
+    final ext = isM3u ? 'm3u' : 'txt';
+    final fileName = 'live_$hash.$ext';
+    final file = File('${livesDir.path}${Platform.pathSeparator}$fileName');
+    await _atomicWriteString(file, '$normalized\n');
+    return '$localLiveUrlPrefix$fileName';
+  }
+
+  /// Resolves a `local://pushed_lives/<file>` URI to its on-disk [File].
+  Future<File> resolveLocalLivePlaylistFile(String localUrl) async {
+    final trimmed = localUrl.trim();
+    if (!trimmed.startsWith(localLiveUrlPrefix)) {
+      throw FormatException('非本地直播源地址: $localUrl');
+    }
+    final fileName = trimmed.substring(localLiveUrlPrefix.length).trim();
+    if (fileName.isEmpty ||
+        fileName.contains('/') ||
+        fileName.contains(r'\') ||
+        fileName.contains('..')) {
+      throw FormatException('非法的本地直播源文件名: $fileName');
+    }
+    final dir = await _ensureSupportDir();
+    return File(
+      '${dir.path}${Platform.pathSeparator}$pushedLivesDirName${Platform.pathSeparator}$fileName',
+    );
+  }
+
+  /// Reads the UTF-8 contents of a persisted `local://pushed_lives/...` file.
+  Future<String> readLocalLivePlaylist(String localUrl) async {
+    final file = await resolveLocalLivePlaylistFile(localUrl);
+    if (!file.existsSync()) {
+      throw FileSystemException('本地直播源文件不存在', file.path);
+    }
+    return file.readAsString();
+  }
+
+  /// Removes a persisted `local://pushed_lives/...` file if it exists.
+  Future<void> deleteLocalLivePlaylist(String localUrl) async {
+    if (!isLocalLiveSourceUrl(localUrl)) return;
+    try {
+      final file = await resolveLocalLivePlaylistFile(localUrl);
+      await _runSerializedWrite(file.path, () async {
+        if (file.existsSync()) {
+          await file.delete();
+        }
+      });
+    } catch (_) {
+      // Ignore cleanup errors for already-removed local playlist files.
+    }
+  }
+
+  static String _fnv1a64Hex(String input) {
+    final bytes = utf8.encode(input);
+    var hash = BigInt.parse('cbf29ce484222325', radix: 16);
+    final prime = BigInt.parse('100000001b3', radix: 16);
+    final mask = BigInt.parse('ffffffffffffffff', radix: 16);
+    for (final b in bytes) {
+      hash = ((hash ^ BigInt.from(b)) * prime) & mask;
+    }
+    return hash.toRadixString(16).padLeft(16, '0');
   }
 
   // ---------------------------------------------------------------------------

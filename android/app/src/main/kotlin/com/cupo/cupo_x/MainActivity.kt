@@ -4,16 +4,21 @@ import android.app.UiModeManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.media.AudioManager
 import android.os.Build
+import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val DEVICE_CHANNEL = "com.cupo.x/device"
+        private const val PLAYER_CONTROLS_CHANNEL = "com.cupo.x/player_controls"
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -26,6 +31,105 @@ class MainActivity : FlutterActivity() {
                     result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, PLAYER_CONTROLS_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "beginSession", "endSession" -> result.success(null)
+                    "getBrightness" -> result.success(readScreenBrightness())
+                    "setBrightness" -> {
+                        val raw = (call.argument<Number>("brightness"))?.toDouble() ?: 0.5
+                        val clamped = raw.coerceIn(0.0, 1.0).toFloat()
+                        applyScreenBrightness(clamped)
+                        result.success(null)
+                    }
+                    "resetBrightness" -> {
+                        applyScreenBrightness(WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE)
+                        result.success(null)
+                    }
+                    "getVolume" -> result.success(readMusicVolume())
+                    "setVolume" -> {
+                        val raw = (call.argument<Number>("volume"))?.toDouble() ?: 0.5
+                        applyMusicVolume(raw.coerceIn(0.0, 1.0))
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun readScreenBrightness(): Double {
+        try {
+            val current = window?.attributes?.screenBrightness ?: -1f
+            if (current >= 0f) {
+                return current.coerceIn(0f, 1f).toDouble()
+            }
+            val sysRaw = Settings.System.getInt(
+                contentResolver,
+                Settings.System.SCREEN_BRIGHTNESS,
+                128
+            )
+            val maxResId = resources.getIdentifier(
+                "config_screenBrightnessSettingMaximum",
+                "integer",
+                "android"
+            )
+            var maxVal = if (maxResId != 0) {
+                try {
+                    resources.getInteger(maxResId)
+                } catch (_: Throwable) {
+                    255
+                }
+            } else {
+                255
+            }
+            if (maxVal <= 0) maxVal = 255
+            if (sysRaw > maxVal) {
+                maxVal = if (sysRaw <= 2047) 2047 else 4095
+            }
+            return (sysRaw.toDouble() / maxVal.toDouble()).coerceIn(0.0, 1.0)
+        } catch (_: Throwable) {
+            return 0.5
+        }
+    }
+
+    private fun applyScreenBrightness(value: Float) {
+        runOnUiThread {
+            try {
+                val win = window ?: return@runOnUiThread
+                val attrs = win.attributes
+                attrs.screenBrightness = value
+                win.attributes = attrs
+            } catch (_: Throwable) {
+                // Ignore window attribute errors on unsupported ROMs.
+            }
+        }
+    }
+
+    private fun readMusicVolume(): Double {
+        return try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return 0.5
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxVol <= 0) return 0.5
+            val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+            (curVol.toDouble() / maxVol.toDouble()).coerceIn(0.0, 1.0)
+        } catch (_: Throwable) {
+            0.5
+        }
+    }
+
+    private fun applyMusicVolume(normalized: Double) {
+        try {
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                ?: return
+            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            if (maxVol <= 0) return
+            val target = (normalized * maxVol).roundToInt().coerceIn(0, maxVol)
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+        } catch (_: Throwable) {
+            // Ignore audio manager restrictions.
+        }
     }
 
     private fun detectAndroidTv(): Boolean {

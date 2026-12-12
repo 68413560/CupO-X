@@ -18,6 +18,9 @@ abstract final class CupoDeviceProfile {
   @visibleForTesting
   static bool? debugOverrideIsTv;
 
+  @visibleForTesting
+  static bool? debugOverrideIsMobileTouch;
+
   /// Queries Android's `UiModeManager` / `PackageManager` once on startup.
   /// No-op on non-Android platforms and gracefully silent if the channel is absent.
   static Future<void> init() async {
@@ -48,9 +51,20 @@ abstract final class CupoDeviceProfile {
     return size.width >= CupoBreakpoints.wide && size.width > size.height;
   }
 
+  /// Returns `true` ONLY on iOS / Android phones & tablets (never on macOS,
+  /// Windows, Linux, web, or Android TV / TV boxes).
+  static bool isMobileTouch(BuildContext context) {
+    final override = debugOverrideIsMobileTouch;
+    if (override != null) return override;
+    if (isTvMode(context)) return false;
+    if (kIsWeb) return false;
+    return Platform.isIOS || Platform.isAndroid;
+  }
+
   @visibleForTesting
   static void resetForTesting() {
     debugOverrideIsTv = null;
+    debugOverrideIsMobileTouch = null;
     _nativeIsAndroidTv = null;
     _initialized = false;
   }

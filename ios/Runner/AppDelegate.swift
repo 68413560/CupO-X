@@ -1,10 +1,12 @@
 import AVFoundation
 import Flutter
+import MediaPlayer
 import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var nativeEdrController: CupoNativeEdrController?
+  private var playerControlsController: CupoPlayerControlsController?
 
   override func application(
     _ application: UIApplication,
@@ -22,6 +24,12 @@ import UIKit
       registrar.register(
         CupoNativeEdrViewFactory(controller: controller),
         withId: "com.cupox.player/native_edr_view"
+      )
+    }
+
+    if let controlsRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "CupoPlayerControlsPlugin") {
+      self.playerControlsController = CupoPlayerControlsController(
+        messenger: controlsRegistrar.messenger()
       )
     }
   }
@@ -327,5 +335,147 @@ private final class CupoNativeEdrController: NSObject {
 
   deinit {
     teardownCurrentItem()
+  }
+}
+
+private final class CupoPlayerControlsController: NSObject {
+  private let channel: FlutterMethodChannel
+  private var hiddenVolumeView: MPVolumeView?
+
+  init(messenger: FlutterBinaryMessenger) {
+    self.channel = FlutterMethodChannel(
+      name: "com.cupo.x/player_controls",
+      binaryMessenger: messenger
+    )
+    super.init()
+    channel.setMethodCallHandler { [weak self] call, result in
+      self?.handleMethodCall(call, result: result)
+    }
+  }
+
+  private func activeWindowScene() -> UIWindowScene? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    if let active = scenes.first(where: { $0.activationState == .foregroundActive }) {
+      return active
+    }
+    return scenes.first
+  }
+
+  private func activeScreen() -> UIScreen? {
+    return activeWindowScene()?.screen
+  }
+
+  private func activeWindow() -> UIWindow? {
+    guard let scene = activeWindowScene() else { return nil }
+    return scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first
+  }
+
+  private func ensureHiddenVolumeView() -> MPVolumeView? {
+    if let existing = hiddenVolumeView, existing.superview != nil {
+      return existing
+    }
+    guard let window = activeWindow() else { return hiddenVolumeView }
+    let volumeView = hiddenVolumeView ?? MPVolumeView(frame: CGRect(x: -2000, y: -2000, width: 1, height: 1))
+    volumeView.alpha = 0.01
+    volumeView.isHidden = false
+    volumeView.isUserInteractionEnabled = false
+    volumeView.clipsToBounds = true
+    window.addSubview(volumeView)
+    hiddenVolumeView = volumeView
+    return volumeView
+  }
+
+  private func detachHiddenVolumeView() {
+    hiddenVolumeView?.removeFromSuperview()
+    hiddenVolumeView = nil
+  }
+
+  private func findVolumeSlider(in view: UIView) -> UISlider? {
+    for subview in view.subviews {
+      if let slider = subview as? UISlider {
+        return slider
+      }
+      if let nested = findVolumeSlider(in: subview) {
+        return nested
+      }
+    }
+    return nil
+  }
+
+  private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any]
+    switch call.method {
+    case "beginSession":
+      DispatchQueue.main.async { [weak self] in
+        _ = self?.ensureHiddenVolumeView()
+        result(nil)
+      }
+    case "endSession":
+      DispatchQueue.main.async { [weak self] in
+        self?.detachHiddenVolumeView()
+        result(nil)
+      }
+    case "getBrightness":
+      DispatchQueue.main.async { [weak self] in
+        guard let brightness = self?.activeScreen()?.brightness else {
+          result(nil)
+          return
+        }
+        result(max(0.0, min(1.0, Double(brightness))))
+      }
+    case "setBrightness":
+      let raw = (args?["brightness"] as? NSNumber)?.doubleValue ?? 0.5
+      let clamped = max(0.0, min(1.0, raw))
+      DispatchQueue.main.async { [weak self] in
+        self?.activeScreen()?.brightness = CGFloat(clamped)
+        result(nil)
+      }
+    case "resetBrightness":
+      let restore = (args?["brightness"] as? NSNumber)?.doubleValue
+      DispatchQueue.main.async { [weak self] in
+        if let value = restore {
+          self?.activeScreen()?.brightness = CGFloat(max(0.0, min(1.0, value)))
+        }
+        result(nil)
+      }
+    case "getVolume":
+      DispatchQueue.main.async {
+        let session = AVAudioSession.sharedInstance()
+        do {
+          try session.setActive(true)
+        } catch {
+          // Non-fatal on simulator or restricted audio contexts.
+        }
+        let vol = Double(session.outputVolume)
+        result(max(0.0, min(1.0, vol)))
+      }
+    case "setVolume":
+      let raw = (args?["volume"] as? NSNumber)?.doubleValue ?? 0.5
+      let clamped = Float(max(0.0, min(1.0, raw)))
+      DispatchQueue.main.async { [weak self] in
+        guard let self, let volumeView = self.ensureHiddenVolumeView() else {
+          result(nil)
+          return
+        }
+        if let slider = self.findVolumeSlider(in: volumeView) {
+          slider.setValue(clamped, animated: false)
+          slider.sendActions(for: .valueChanged)
+        }
+        result(nil)
+      }
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  deinit {
+    let view = hiddenVolumeView
+    if Thread.isMainThread {
+      view?.removeFromSuperview()
+    } else if let view {
+      DispatchQueue.main.async {
+        view.removeFromSuperview()
+      }
+    }
   }
 }

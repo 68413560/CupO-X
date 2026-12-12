@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import '../models/live_models.dart';
 import '../utils/http_client.dart';
@@ -12,11 +13,100 @@ class LiveEngine {
   static final RegExp _extinfAttrRegex = RegExp(r'([\w-]+)="([^"]*)"');
   static final RegExp _genreMarkerRegex = RegExp(r',\s*#genre#\s*$', caseSensitive: false);
 
+  static const Set<String> _validStreamSchemes = {
+    'http',
+    'https',
+    'rtmp',
+    'rtmps',
+    'rtsp',
+    'rtsps',
+    'udp',
+    'rtp',
+    'mms',
+    'mmsh',
+    'igmp',
+    'hls',
+    'file',
+  };
+
   final HttpClient _http;
 
   Future<List<LiveGroup>> fetchFromUrl(String url) async {
-    final text = await _http.getText(url.trim());
+    final trimmed = url.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('直播源地址不能为空');
+    }
+    if (trimmed.startsWith('file://')) {
+      final file = File(Uri.parse(trimmed).toFilePath());
+      if (!file.existsSync()) {
+        throw FileSystemException('本地直播源文件不存在', file.path);
+      }
+      final text = await file.readAsString();
+      return parse(text);
+    }
+    if (!trimmed.contains('://')) {
+      final file = File(trimmed);
+      if (file.existsSync()) {
+        final text = await file.readAsString();
+        return parse(text);
+      }
+    }
+    final text = await _http.getText(trimmed);
     return parse(text);
+  }
+
+  /// Returns `true` when [rawContent] uses `#EXTM3U` / `#EXTINF:` format.
+  static bool isM3uContent(String rawContent) {
+    var text = rawContent;
+    if (text.startsWith('\uFEFF')) {
+      text = text.substring(1);
+    }
+    final trimmed = text.trim();
+    return trimmed.startsWith('#EXTM3U') || trimmed.contains('#EXTINF:');
+  }
+
+  /// Validates that [rawUrl] is a plausible playable stream URI (preventing
+  /// arbitrary comma-separated prose from passing as TVBox TXT channels).
+  static bool isValidStreamUrl(String rawUrl) {
+    final s = rawUrl.trim();
+    if (s.isEmpty || s.contains(RegExp(r'\s'))) return false;
+    final uri = Uri.tryParse(s);
+    if (uri == null || !uri.hasScheme) return false;
+    final scheme = uri.scheme.toLowerCase();
+    if (!_validStreamSchemes.contains(scheme)) return false;
+    if (scheme == 'file') {
+      return uri.path.trim().isNotEmpty;
+    }
+    return uri.host.trim().isNotEmpty || uri.authority.trim().isNotEmpty;
+  }
+
+  /// Filters [groups] down to channels that contain at least one valid stream
+  /// URI, dropping invalid lines while preserving channel order and metadata.
+  static List<LiveGroup> filterValidGroups(List<LiveGroup> groups) {
+    final validGroups = <LiveGroup>[];
+    for (final group in groups) {
+      final validChannels = <LiveChannel>[];
+      for (final ch in group.channels) {
+        final validUrls = ch.urls.where(isValidStreamUrl).toList();
+        if (validUrls.isNotEmpty) {
+          validChannels.add(ch.copyWith(urls: validUrls));
+        }
+      }
+      if (validChannels.isNotEmpty) {
+        validGroups.add(group.copyWith(channels: validChannels));
+      }
+    }
+    return validGroups;
+  }
+
+  /// Parses [rawContent] and filters strictly to valid playable channels.
+  ({List<LiveGroup> groups, int channelCount, bool isM3u}) parseValidated(
+    String rawContent,
+  ) {
+    final m3u = isM3uContent(rawContent);
+    final groups = filterValidGroups(parse(rawContent));
+    final channelCount = groups.fold<int>(0, (sum, g) => sum + g.channels.length);
+    return (groups: groups, channelCount: channelCount, isM3u: m3u);
   }
 
   /// Auto-detects `#EXTM3U` vs `#genre#` `.txt` format and parses into grouped

@@ -17,6 +17,7 @@ import '../../core/player/dovi_p5_shader.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/player_touch_gesture_layer.dart';
 
 /// Native `media_kit` (`libmpv`) 4K hardware-accelerated cinema player
 /// supporting both VOD (with Quark/UC 4K direct resolution, history resume,
@@ -2032,10 +2033,10 @@ class _PlayerPageState extends State<PlayerPage> {
                       ),
               ),
 
-              // Gesture layer (tap to toggle OSD; double-tap left/center/right)
+              // Gesture layer (tap to toggle OSD; double-tap left/center/right;
+              // mobile/tablet left-half brightness & right-half volume swipe)
               Positioned.fill(
-                child: GestureDetector(
-                  behavior: HitTestBehavior.translucent,
+                child: PlayerTouchGestureLayer(
                   onTap: _toggleOsd,
                   onDoubleTapDown: (details) {
                     final dx = details.localPosition.dx;
@@ -2047,6 +2048,13 @@ class _PlayerPageState extends State<PlayerPage> {
                       unawaited(_togglePlayOrPause());
                       _showHudHint(_isPlaying ? '暂停' : '播放');
                     }
+                  },
+                  allowHorizontalSeek:
+                      !widget.isLiveMode && _duration.inMilliseconds > 0,
+                  currentPosition: _position,
+                  totalDuration: _duration,
+                  onHorizontalSeekCommit: (target) {
+                    unawaited(_seekToPosition(target));
                   },
                 ),
               ),

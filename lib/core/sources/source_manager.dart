@@ -72,6 +72,8 @@ class SourceManager extends ChangeNotifier {
 
   List<SiteConfig> _sites = const [];
   List<LiveSourceConfig> _liveSources = const [];
+  int _liveSourcesRevision = 0;
+  String _lastImportedLiveUrl = '';
   String _activeSiteKey = '';
   HomePageData _homeData = const HomePageData();
   bool _isLoadingHome = false;
@@ -94,6 +96,8 @@ class SourceManager extends ChangeNotifier {
 
   List<LiveSourceConfig> get liveSources =>
       List<LiveSourceConfig>.unmodifiable(_liveSources);
+  int get liveSourcesRevision => _liveSourcesRevision;
+  String get lastImportedLiveUrl => _lastImportedLiveUrl;
   String get activeSiteKey => _activeSiteKey;
   HomePageData get homeData => _homeData;
   bool get isLoadingHome => _isLoadingHome;
@@ -212,6 +216,7 @@ class SourceManager extends ChangeNotifier {
     }
     if (lives != null && lives.isNotEmpty) {
       _liveSources = lives;
+      _liveSourcesRevision++;
       await storage.saveLiveSources(_liveSources);
     }
     notifyListeners();
@@ -232,12 +237,137 @@ class SourceManager extends ChangeNotifier {
   }
 
   Future<void> addCustomLiveSource(LiveSourceConfig source) async {
-    final updated = List<LiveSourceConfig>.from(_liveSources)
-      ..removeWhere((l) => l.url == source.url);
-    updated.add(source);
+    final normalized = LiveSourceConfig(
+      name: source.name.trim().isNotEmpty ? source.name.trim() : '自定义直播源',
+      url: source.url.trim(),
+    );
+    final updated = List<LiveSourceConfig>.from(_liveSources);
+    final existingIdx = updated.indexWhere((l) => l.url == normalized.url);
+    if (existingIdx >= 0) {
+      updated[existingIdx] = normalized;
+    } else {
+      updated.add(normalized);
+    }
     _liveSources = updated;
+    _lastImportedLiveUrl = normalized.url;
+    _liveSourcesRevision++;
     await storage.saveLiveSources(_liveSources);
     notifyListeners();
+  }
+
+  /// Fetches and validates a remote M3U / TXT live playlist [url] BEFORE
+  /// persisting, ensuring unreachable URLs or empty playlists fail fast with a
+  /// clear [FormatException] instead of silently adding broken sources.
+  Future<({LiveSourceConfig source, List<LiveGroup> groups, int channelCount})>
+      importLivePlaylistUrl(
+    String url, {
+    String name = '',
+  }) async {
+    final trimmedUrl = url.trim();
+    final uri = Uri.tryParse(trimmedUrl);
+    if (uri == null ||
+        (uri.scheme != 'http' && uri.scheme != 'https') ||
+        uri.host.isEmpty ||
+        trimmedUrl.contains(RegExp(r'\s'))) {
+      throw const FormatException('直播源链接必须是有效的 http:// 或 https:// 地址');
+    }
+
+    final parsedGroups = await _liveEngine.fetchFromUrl(trimmedUrl);
+    final validGroups = LiveEngine.filterValidGroups(parsedGroups);
+    final channelCount =
+        validGroups.fold<int>(0, (sum, g) => sum + g.channels.length);
+    if (validGroups.isEmpty || channelCount == 0) {
+      throw const FormatException('该链接未解析到有效的 M3U 或 TXT 直播频道');
+    }
+
+    final resolvedName = _resolveLiveSourceName(
+      explicitName: name,
+      url: trimmedUrl,
+      groups: validGroups,
+      isM3u: false,
+    );
+    final config = LiveSourceConfig(name: resolvedName, url: trimmedUrl);
+    await addCustomLiveSource(config);
+    return (
+      source: config,
+      groups: validGroups,
+      channelCount: channelCount,
+    );
+  }
+
+  /// Validates raw M3U (`#EXTM3U`/`#EXTINF`) or TVBox TXT (`频道名,url`/`#genre#`)
+  /// text, atomically persists it under `<ApplicationSupportDirectory>/pushed_lives/`,
+  /// deduplicates identical playlists, and notifies listeners for instant UI refresh.
+  Future<
+      ({
+        LiveSourceConfig source,
+        List<LiveGroup> groups,
+        int channelCount,
+        bool isM3u,
+      })> importLivePlaylistText(
+    String rawContent, {
+    String name = '',
+  }) async {
+    final trimmed = rawContent.trim();
+    if (trimmed.isEmpty) {
+      throw const FormatException('直播源文本内容不能为空');
+    }
+    final parsed = _liveEngine.parseValidated(trimmed);
+    if (parsed.groups.isEmpty || parsed.channelCount == 0) {
+      throw const FormatException(
+        '未识别到有效的 M3U 或 TXT 直播频道，请确认包含 #EXTM3U/#EXTINF 或「频道名,直播地址」格式',
+      );
+    }
+
+    final localUrl = await storage.saveLocalLivePlaylist(
+      trimmed,
+      isM3u: parsed.isM3u,
+    );
+    final resolvedName = _resolveLiveSourceName(
+      explicitName: name,
+      url: '',
+      groups: parsed.groups,
+      isM3u: parsed.isM3u,
+    );
+    final config = LiveSourceConfig(name: resolvedName, url: localUrl);
+    await addCustomLiveSource(config);
+    return (
+      source: config,
+      groups: parsed.groups,
+      channelCount: parsed.channelCount,
+      isM3u: parsed.isM3u,
+    );
+  }
+
+  static String _resolveLiveSourceName({
+    required String explicitName,
+    required String url,
+    required List<LiveGroup> groups,
+    required bool isM3u,
+  }) {
+    final cleaned = explicitName.trim();
+    if (cleaned.isNotEmpty) return cleaned;
+
+    if (url.isNotEmpty) {
+      final uri = Uri.tryParse(url);
+      if (uri != null) {
+        final seg = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : '';
+        final stripped = seg.replaceFirst(RegExp(r'\.(m3u8?|txt)$', caseSensitive: false), '').trim();
+        if (stripped.isNotEmpty && stripped.length <= 28) {
+          return stripped;
+        }
+        if (uri.host.isNotEmpty) {
+          return '直播源 · ${uri.host}';
+        }
+      }
+    }
+
+    if (groups.isNotEmpty &&
+        groups.first.name.trim().isNotEmpty &&
+        groups.first.name.trim() != '默认分组') {
+      return '扫码直播 · ${groups.first.name.trim()}';
+    }
+    return isM3u ? '扫码直播源 (M3U)' : '扫码直播源 (TXT)';
   }
 
   Future<void> removeSite(String siteKey) async {
@@ -260,7 +390,14 @@ class SourceManager extends ChangeNotifier {
     final updated = List<LiveSourceConfig>.from(_liveSources)
       ..removeWhere((l) => l.url == url);
     _liveSources = updated;
+    if (_lastImportedLiveUrl == url) {
+      _lastImportedLiveUrl = '';
+    }
+    _liveSourcesRevision++;
     await storage.saveLiveSources(_liveSources);
+    if (StorageService.isLocalLiveSourceUrl(url)) {
+      await storage.deleteLocalLivePlaylist(url);
+    }
     notifyListeners();
   }
 
@@ -467,7 +604,11 @@ class SourceManager extends ChangeNotifier {
     return _panResolver.resolvePlayableStream(episode);
   }
 
-  Future<List<LiveGroup>> loadLivePlaylist(LiveSourceConfig source) {
+  Future<List<LiveGroup>> loadLivePlaylist(LiveSourceConfig source) async {
+    if (StorageService.isLocalLiveSourceUrl(source.url)) {
+      final text = await storage.readLocalLivePlaylist(source.url);
+      return _liveEngine.parse(text);
+    }
     return _liveEngine.fetchFromUrl(source.url);
   }
 
@@ -841,6 +982,7 @@ class SourceManager extends ChangeNotifier {
     }
     if (result.lives.isNotEmpty) {
       _liveSources = result.lives;
+      _liveSourcesRevision++;
       await storage.saveLiveSources(_liveSources);
     }
     notifyListeners();

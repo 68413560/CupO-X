@@ -16,6 +16,7 @@ import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
 import 'package:cupo_x/core/player/dovi_p5_shader.dart';
+import 'package:cupo_x/core/player/player_device_controls.dart';
 import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/default_subscription_bootstrap.dart';
 import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
@@ -4651,6 +4652,314 @@ https://cdn.example.invalid/ad/preroll.ts
         expect(results.single.title, '小城良方');
         expect(results.single.id, '161776');
       });
+    });
+  });
+
+  group('PlayerDeviceControls', () {
+    test('invokes com.cupo.x/player_controls methods, clamps values, and restores brightness', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final calls = <MethodCall>[];
+      const channel = MethodChannel(PlayerDeviceControls.channelName);
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        switch (call.method) {
+          case 'getBrightness':
+            return 0.42;
+          case 'getVolume':
+            return 0.65;
+          default:
+            return null;
+        }
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(channel, null);
+      });
+
+      const controls = PlayerDeviceControls();
+      await controls.beginSession();
+      expect(await controls.getBrightness(), closeTo(0.42, 0.001));
+      expect(await controls.getVolume(), closeTo(0.65, 0.001));
+
+      await controls.setBrightness(1.4);
+      await controls.setBrightness(-0.3);
+      await controls.setVolume(1.2);
+      await controls.setVolume(-0.2);
+      await controls.resetBrightness(restoreBrightness: 0.42);
+      await controls.endSession();
+
+      expect(
+        calls.map((c) => c.method).toList(),
+        [
+          'beginSession',
+          'getBrightness',
+          'getVolume',
+          'setBrightness',
+          'setBrightness',
+          'setVolume',
+          'setVolume',
+          'resetBrightness',
+          'endSession',
+        ],
+      );
+      expect((calls[3].arguments as Map)['brightness'], 1.0);
+      expect((calls[4].arguments as Map)['brightness'], 0.0);
+      expect((calls[5].arguments as Map)['volume'], 1.0);
+      expect((calls[6].arguments as Map)['volume'], 0.0);
+      expect((calls[7].arguments as Map)['brightness'], closeTo(0.42, 0.001));
+    });
+
+    test('silently degrades without throwing when native channel is absent or errors', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      const missingChannel = MethodChannel('com.cupo.x/player_controls_missing');
+      const controls = PlayerDeviceControls(channel: missingChannel);
+
+      await controls.beginSession();
+      expect(await controls.getBrightness(), isNull);
+      expect(await controls.getVolume(), isNull);
+      await controls.setBrightness(0.8);
+      await controls.setVolume(0.5);
+      await controls.resetBrightness(restoreBrightness: 0.4);
+      await controls.endSession();
+    });
+  });
+
+  group('LanPushServer Live Source E2E (URL + M3U + TXT + Cold Restart)', () {
+    test('serves live import webpage, imports live URL/M3U/TXT via real HTTP, rejects bad input 400, and survives cold restart', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir = Directory.systemTemp.createTempSync('cupox_lan_live_e2e_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        // 1. Real local HTTP server serving live playlists for URL import E2E.
+        final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => upstream.close(force: true));
+        const remoteM3u = '''
+#EXTM3U
+#EXTINF:-1 group-title="央视",CCTV-1
+http://127.0.0.1/stream/cctv1_a.m3u8
+#EXTINF:-1 group-title="央视",CCTV-1
+http://127.0.0.1/stream/cctv1_b.m3u8
+#EXTINF:-1 group-title="央视",CCTV-6
+http://127.0.0.1/stream/cctv6.m3u8
+#EXTINF:-1 group-title="卫视",浙江卫视
+https://live.example.invalid/zjtv.m3u8
+''';
+        upstream.listen((req) async {
+          if (req.uri.path == '/valid.m3u') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.headers.contentType = ContentType.text;
+            req.response.write(remoteM3u);
+          } else if (req.uri.path == '/empty.txt') {
+            req.response.statusCode = HttpStatus.ok;
+            req.response.write('hello, not a stream\njust plain text');
+          } else {
+            req.response.statusCode = HttpStatus.internalServerError;
+            req.response.write('server error');
+          }
+          await req.response.close();
+        });
+
+        final storage = StorageService(supportDirectory: tempDir);
+        await storage.init();
+        final manager = SourceManager(storage: storage);
+        await manager.init();
+
+        final server = LanPushServer(
+          preferredPort: 0,
+          onPush: (payload) =>
+              LanPushServer.applyPayloadToSourceManager(manager, payload),
+        );
+        addTearDown(server.stop);
+        await server.start();
+        final port = server.port!;
+
+        final client = HttpClient();
+        addTearDown(() => client.close(force: true));
+
+        // 2. Verify GET / webpage contains live source import UI & /api/push/live
+        final pageReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
+        final pageRes = await pageReq.close();
+        final pageHtml = await utf8.decodeStream(pageRes);
+        expect(pageRes.statusCode, HttpStatus.ok);
+        expect(pageHtml, contains('导入直播源'));
+        expect(pageHtml, contains('/api/push/live'));
+        expect(pageHtml, contains('id="liveUrl"'));
+        expect(pageHtml, contains('id="liveText"'));
+
+        Future<({int status, Map<String, dynamic> body})> postLive(
+          Map<String, Object?> data,
+        ) async {
+          final req = await client.postUrl(
+            Uri.parse('http://127.0.0.1:$port/api/push/live'),
+          );
+          req.headers.contentType = ContentType.json;
+          req.write(jsonEncode(data));
+          final res = await req.close();
+          final body =
+              jsonDecode(await utf8.decodeStream(res)) as Map<String, dynamic>;
+          return (status: res.statusCode, body: body);
+        }
+
+        // 3. Push real live playlist URL -> fetches, parses & persists
+        final liveUrl = 'http://127.0.0.1:${upstream.port}/valid.m3u';
+        final urlRes = await postLive({
+          'mode': 'url',
+          'name': '高清在线直播',
+          'url': liveUrl,
+        });
+        expect(urlRes.status, HttpStatus.ok);
+        expect(urlRes.body['ok'], isTrue);
+        expect(urlRes.body['name'], '高清在线直播');
+        expect(urlRes.body['groupCount'], 2);
+        expect(urlRes.body['channelCount'], 3);
+        expect(urlRes.body['liveCount'], 1);
+
+        // Deduplicate on re-push of the exact same URL (updates name, count stays 1)
+        final urlDedupRes = await postLive({
+          'mode': 'url',
+          'name': '高清在线直播-更新',
+          'url': liveUrl,
+        });
+        expect(urlDedupRes.status, HttpStatus.ok);
+        expect(urlDedupRes.body['liveCount'], 1);
+        expect(manager.liveSources.single.name, '高清在线直播-更新');
+
+        // 4. Push raw #EXTM3U text -> atomically persisted under pushed_lives/*.m3u
+        const rawM3u = '''
+#EXTM3U
+#EXTINF:-1 group-title="新闻",CCTV-13
+http://127.0.0.1/m3u/cctv13.m3u8
+#EXTINF:-1 group-title="电影",CCTV-6
+https://live.example.invalid/m3u/cctv6.m3u8
+''';
+        final m3uRes = await postLive({
+          'mode': 'text',
+          'name': '粘贴M3U源',
+          'content': rawM3u,
+        });
+        expect(m3uRes.status, HttpStatus.ok);
+        expect(m3uRes.body['ok'], isTrue);
+        expect(m3uRes.body['name'], '粘贴M3U源');
+        expect(m3uRes.body['groupCount'], 2);
+        expect(m3uRes.body['channelCount'], 2);
+        expect(m3uRes.body['liveCount'], 2);
+
+        // Re-pushing identical M3U content deduplicates cleanly
+        final m3uDedupRes = await postLive({
+          'mode': 'text',
+          'name': '粘贴M3U源',
+          'content': rawM3u,
+        });
+        expect(m3uDedupRes.status, HttpStatus.ok);
+        expect(m3uDedupRes.body['liveCount'], 2);
+
+        // 5. Push raw TVBox #genre# TXT text -> atomically persisted under pushed_lives/*.txt
+        const rawTxt = '''
+央视频道,#genre#
+CCTV-1,http://127.0.0.1/txt/cctv1_main.m3u8#http://127.0.0.1/txt/cctv1_bak.m3u8
+卫视频道,#genre#
+湖南卫视,https://live.example.invalid/txt/hunan.m3u8
+''';
+        final txtRes = await postLive({
+          'mode': 'text',
+          'name': 'TVBox文本源',
+          'content': rawTxt,
+        });
+        expect(txtRes.status, HttpStatus.ok);
+        expect(txtRes.body['ok'], isTrue);
+        expect(txtRes.body['name'], 'TVBox文本源');
+        expect(txtRes.body['groupCount'], 2);
+        expect(txtRes.body['channelCount'], 2);
+        expect(txtRes.body['liveCount'], 3);
+
+        // 6. Invalid inputs return clear 400 and never pollute persisted liveSources
+        final emptyRes = await postLive({'mode': 'text', 'content': '   '});
+        expect(emptyRes.status, HttpStatus.badRequest);
+        expect(emptyRes.body['ok'], isFalse);
+
+        final badSchemeRes = await postLive({
+          'mode': 'url',
+          'url': 'ftp://invalid.local/live.m3u',
+        });
+        expect(badSchemeRes.status, HttpStatus.badRequest);
+        expect(badSchemeRes.body['ok'], isFalse);
+
+        final emptyRemoteRes = await postLive({
+          'mode': 'url',
+          'url': 'http://127.0.0.1:${upstream.port}/empty.txt',
+        });
+        expect(emptyRemoteRes.status, HttpStatus.badRequest);
+        expect(emptyRemoteRes.body['ok'], isFalse);
+
+        final serverErrRemoteRes = await postLive({
+          'mode': 'url',
+          'url': 'http://127.0.0.1:${upstream.port}/500',
+        });
+        expect(serverErrRemoteRes.status, HttpStatus.badRequest);
+        expect(serverErrRemoteRes.body['ok'], isFalse);
+
+        final garbageTxtRes = await postLive({
+          'mode': 'text',
+          'content': 'hello, world\nnot a live stream, invalid',
+        });
+        expect(garbageTxtRes.status, HttpStatus.badRequest);
+        expect(garbageTxtRes.body['ok'], isFalse);
+        expect(manager.liveSources, hasLength(3));
+
+        // 7. Simulate full cold restart: fresh StorageService + SourceManager
+        final coldStorage = StorageService(supportDirectory: tempDir);
+        await coldStorage.init();
+        final coldManager = SourceManager(storage: coldStorage);
+        await coldManager.init();
+
+        expect(coldManager.liveSources, hasLength(3));
+        expect(
+          coldManager.liveSources.map((s) => s.name).toList(),
+          ['高清在线直播-更新', '粘贴M3U源', 'TVBox文本源'],
+        );
+
+        // Verify all 3 persisted sources load real channels & playable URLs after restart
+        final loadedUrlGroups =
+            await coldManager.loadLivePlaylist(coldManager.liveSources[0]);
+        expect(loadedUrlGroups, hasLength(2));
+        expect(loadedUrlGroups[0].channels[0].name, 'CCTV-1');
+        expect(loadedUrlGroups[0].channels[0].urls, [
+          'http://127.0.0.1/stream/cctv1_a.m3u8',
+          'http://127.0.0.1/stream/cctv1_b.m3u8',
+        ]);
+
+        final m3uSource = coldManager.liveSources[1];
+        expect(StorageService.isLocalLiveSourceUrl(m3uSource.url), isTrue);
+        final persistedM3uFile =
+            await coldStorage.resolveLocalLivePlaylistFile(m3uSource.url);
+        expect(persistedM3uFile.existsSync(), isTrue);
+        final loadedM3uGroups = await coldManager.loadLivePlaylist(m3uSource);
+        expect(loadedM3uGroups, hasLength(2));
+        expect(loadedM3uGroups[0].channels.single.name, 'CCTV-13');
+        expect(
+          loadedM3uGroups[0].channels.single.urls.single,
+          'http://127.0.0.1/m3u/cctv13.m3u8',
+        );
+
+        final txtSource = coldManager.liveSources[2];
+        expect(StorageService.isLocalLiveSourceUrl(txtSource.url), isTrue);
+        final loadedTxtGroups = await coldManager.loadLivePlaylist(txtSource);
+        expect(loadedTxtGroups, hasLength(2));
+        expect(loadedTxtGroups[0].name, '央视频道');
+        expect(loadedTxtGroups[0].channels.single.urls, [
+          'http://127.0.0.1/txt/cctv1_main.m3u8',
+          'http://127.0.0.1/txt/cctv1_bak.m3u8',
+        ]);
+        expect(loadedTxtGroups[1].channels.single.name, '湖南卫视');
+
+        // Verify LiveEngine natively supports direct file:// URI loading too
+        final fileUriGroups = await coldManager.liveEngine
+            .fetchFromUrl(persistedM3uFile.uri.toString());
+        expect(fileUriGroups, hasLength(2));
+        expect(fileUriGroups[0].channels.single.name, 'CCTV-13');
+      }, _DirectLoopbackHttpOverrides());
     });
   });
 }
