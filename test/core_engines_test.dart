@@ -35,6 +35,7 @@ import 'package:cupo_x/core/sources/subscription_loader.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
 import 'package:cupo_x/core/utils/darwin_bound_http.dart';
 import 'package:cupo_x/core/utils/doh_resolver.dart';
+import 'package:cupo_x/core/utils/gbk_decoder.dart';
 import 'package:cupo_x/core/utils/http_client.dart' as cupo_http;
 import 'package:cupo_x/core/utils/json_comment_stripper.dart';
 import 'package:cupo_x/core/utils/poster_url_sanitizer.dart';
@@ -5340,8 +5341,8 @@ CCTV-1,http://127.0.0.1/live/cctv1.m3u8
         nativeChannel: testChannel,
         textFetcher: (url) async {
           fetchedUrls.add(url);
-          // Mirror 1 fails, Mirror 2 succeeds!
-          if (url.startsWith('https://gh-proxy.org/')) {
+          // Mirror 1 (hk.gh-proxy.org) fails, Mirror 2 (ghfast.top) succeeds!
+          if (url.startsWith('https://hk.gh-proxy.org/')) {
             throw const SocketException('mirror 1 timeout');
           }
           if (url.startsWith('https://ghfast.top/')) {
@@ -5437,6 +5438,326 @@ CCTV-1,http://127.0.0.1/live/cctv1.m3u8
       expect(outcome.ok, isFalse);
       expect(outcome.status, UpdateActionStatus.error);
       expect(installInvoked, isFalse);
+    });
+
+    test('orders default mirrors hk.gh-proxy.org -> ghfast.top -> gh-proxy.org -> direct, skips ghfast on API fallback, enforces atomic download lock, cleans stale APKs, and toggles keepScreenOn', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      expect(
+        UpdateService.defaultMirrorNodes.map((n) => n.prefix).toList(),
+        [
+          'https://hk.gh-proxy.org/',
+          'https://ghfast.top/',
+          'https://gh-proxy.org/',
+          '',
+        ],
+      );
+
+      // Stage 2 API fallback must skip ghfast.top (returns 403 on api.github.com)
+      final apiFetched = <String>[];
+      final apiService = UpdateService(
+        currentVersion: '1.0.19',
+        textFetcher: (url) async {
+          apiFetched.add(url);
+          if (url.contains('latest.json')) {
+            throw const FormatException('html error page');
+          }
+          if (url.startsWith('https://hk.gh-proxy.org/https://api.github.com/')) {
+            return jsonEncode({
+              'tag_name': 'v1.0.21',
+              'body': 'API fallback release',
+              'assets': [
+                {
+                  'name': 'CupO-X-v1.0.21-android-arm64_v8a.apk',
+                  'browser_download_url':
+                      'https://github.com/kbykb/CupO-X/releases/download/v1.0.21/CupO-X-v1.0.21-android-arm64_v8a.apk',
+                  'size': 2048,
+                },
+              ],
+            });
+          }
+          throw const SocketException('unreachable');
+        },
+      );
+      final apiInfo = await apiService.checkForUpdate();
+      expect(apiInfo?.version, '1.0.21');
+      expect(
+        apiFetched.any((u) => u.startsWith('https://ghfast.top/https://api.github.com/')),
+        isFalse,
+      );
+
+      // Friendly Chinese error message never leaks raw DioException text
+      final errService = UpdateService(
+        currentVersion: '1.0.20',
+        textFetcher: (_) async => throw DioException(
+          requestOptions: RequestOptions(path: 'https://example.com'),
+          type: DioExceptionType.connectionTimeout,
+        ),
+      );
+      await errService.checkForUpdate();
+      expect(errService.status, UpdateActionStatus.error);
+      expect(errService.statusMessage, contains('超时'));
+      expect(errService.statusMessage, isNot(contains('DioException')));
+
+      // Stale APK cleanup + atomic double-tap lock + keepScreenOn toggle
+      final tempDir = Directory.systemTemp.createTempSync('cupox_v1020_upd_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      final updatesDir = Directory('${tempDir.path}/updates')..createSync(recursive: true);
+      final oldApk = File('${updatesDir.path}/CupO-X-v1.0.18-android-arm64_v8a.apk')
+        ..writeAsBytesSync([1, 2, 3]);
+      final oldPart = File('${updatesDir.path}/CupO-X-v1.0.19-android-arm64_v8a.apk.part')
+        ..writeAsBytesSync([4, 5, 6]);
+
+      final validBytes = utf8.encode('VALID_V1021_APK');
+      final validSha = CupoSha256.hashBytes(validBytes);
+      final abiGate = Completer<String>();
+      final keepScreenStates = <bool>[];
+      var downloadCount = 0;
+
+      const lockChannel = MethodChannel('com.cupo.x/updater_test_lock');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(lockChannel, (call) async {
+        if (call.method == 'getPrimaryAbi') return abiGate.future;
+        if (call.method == 'setKeepScreenOn') {
+          keepScreenStates.add((call.arguments as Map)['enabled'] == true);
+          return true;
+        }
+        if (call.method == 'installApk') return 'launched';
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(lockChannel, null);
+      });
+
+      final lockService = UpdateService(
+        currentVersion: '1.0.20',
+        nativeChannel: lockChannel,
+        textFetcher: (_) async => jsonEncode({
+          'version': '1.0.21',
+          'tag': 'v1.0.21',
+          'assets': [
+            {
+              'name': 'CupO-X-v1.0.21-android-arm64_v8a.apk',
+              'sha256': validSha,
+              'size': validBytes.length,
+              'url':
+                  'https://github.com/kbykb/CupO-X/releases/download/v1.0.21/CupO-X-v1.0.21-android-arm64_v8a.apk',
+            },
+          ],
+        }),
+        fileDownloader: (_, savePath, onProgress) async {
+          downloadCount++;
+          File(savePath).writeAsBytesSync(validBytes);
+          onProgress(validBytes.length, validBytes.length);
+        },
+      );
+      await lockService.checkForUpdate();
+
+      // Fire two concurrent calls BEFORE getPrimaryAbi resolves -> second must be rejected immediately!
+      final firstFuture = lockService.downloadAndInstallAndroidUpdate(cacheDirectory: tempDir);
+      final secondOutcome = await lockService.downloadAndInstallAndroidUpdate(cacheDirectory: tempDir);
+      expect(secondOutcome.ok, isFalse);
+      expect(secondOutcome.message, contains('请稍候'));
+
+      abiGate.complete('arm64-v8a');
+      final firstOutcome = await firstFuture;
+      expect(firstOutcome.ok, isTrue);
+      expect(downloadCount, 1);
+      expect(oldApk.existsSync(), isFalse);
+      expect(oldPart.existsSync(), isFalse);
+      expect(keepScreenStates, [true, false]);
+    });
+  });
+
+  group('v1.0.20 Red-Team Hardening (GBK live, per-line headers, pipe headers, 8MB LanPush, TV Live OSD & failover)', () {
+    test('decodes real GBK/GB2312 bytes in LiveEngine (local file + HTTP server) without mojibake or crash', () async {
+      // Exact GBK bytes for:
+      // "央视,#genre#\nCCTV-1综合,http://127.0.0.1/c1.m3u8\n湖南卫视,http://127.0.0.1/hn.m3u8\n"
+      final gbkBytes = <int>[
+        0xD1, 0xEB, 0xCA, 0xD3, // 央视
+        ...utf8.encode(',#genre#\nCCTV-1'),
+        0xD7, 0xDB, 0xBA, 0xCF, // 综合
+        ...utf8.encode(',http://127.0.0.1/c1.m3u8\n'),
+        0xBA, 0xFE, 0xC4, 0xCF, 0xCE, 0xC0, 0xCA, 0xD3, // 湖南卫视
+        ...utf8.encode(',http://127.0.0.1/hn.m3u8\n'),
+      ];
+
+      final decoded = CupoTextDecoder.decodeBytes(gbkBytes);
+      expect(decoded, contains('央视,#genre#'));
+      expect(decoded, contains('CCTV-1综合'));
+      expect(decoded, contains('湖南卫视'));
+      expect(decoded.contains('\uFFFD'), isFalse);
+
+      // Local GBK file via file:// URI
+      final tempDir = Directory.systemTemp.createTempSync('cupox_gbk_live_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+      final gbkFile = File('${tempDir.path}/tv_gbk.txt')..writeAsBytesSync(gbkBytes);
+
+      final engine = LiveEngine();
+      final localGroups = await engine.fetchFromUrl(gbkFile.uri.toString());
+      expect(localGroups, hasLength(1));
+      expect(localGroups.first.name, '央视');
+      expect(localGroups.first.channels.map((c) => c.name).toList(), [
+        'CCTV-1综合',
+        '湖南卫视',
+      ]);
+
+      // Remote HTTP server serving raw GBK bytes
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => server.close(force: true));
+        server.listen((req) {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.headers.contentType = ContentType('text', 'plain');
+          req.response.add(gbkBytes);
+          req.response.close();
+        });
+
+        final httpGroups = await engine.fetchFromUrl(
+          'http://127.0.0.1:${server.port}/live_gbk.txt',
+        );
+        expect(httpGroups, hasLength(1));
+        expect(httpGroups.first.name, '央视');
+        expect(httpGroups.first.channels.first.name, 'CCTV-1综合');
+      }, _DirectLoopbackHttpOverrides());
+    });
+
+    test('preserves per-line independent headers, parses inline pipe headers with spaces, keeps comma in M3U names, and parses >200KB playlists via background Isolate', () async {
+      const playlist = '''
+#EXTM3U
+#EXTINF:-1 group-title="央视",CCTV-1 综合,高清
+#EXTVLCOPT:http-user-agent=AgentOne/1.0
+#EXTVLCOPT:http-referrer=https://ref1.example.com
+http://127.0.0.1/line1.m3u8
+#EXTINF:-1 group-title="央视",CCTV-1 综合,高清
+#EXTVLCOPT:http-user-agent=AgentTwo/2.0
+#EXTVLCOPT:http-referrer=https://ref2.example.com
+http://127.0.0.1/line2.m3u8
+#EXTINF:-1 group-title="央视",CCTV-1 综合,高清
+http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=https://ref3.example.com
+''';
+
+      final engine = LiveEngine();
+      final parsed = engine.parseValidated(playlist);
+      expect(parsed.channelCount, 1);
+      final ch = parsed.groups.single.channels.single;
+      expect(ch.name, 'CCTV-1 综合,高清');
+      expect(ch.urls, [
+        'http://127.0.0.1/line1.m3u8',
+        'http://127.0.0.1/line2.m3u8',
+        'http://127.0.0.1/line3.m3u8',
+      ]);
+      expect(ch.headersForLine(0)['User-Agent'], 'AgentOne/1.0');
+      expect(ch.headersForLine(0)['Referer'], 'https://ref1.example.com');
+      expect(ch.headersForLine(1)['User-Agent'], 'AgentTwo/2.0');
+      expect(ch.headersForLine(1)['Referer'], 'https://ref2.example.com');
+      expect(ch.headersForLine(2)['User-Agent'], 'Mozilla/5.0 (Linux; Android 9)');
+      expect(ch.headersForLine(2)['Referer'], 'https://ref3.example.com');
+
+      // >200KB background Isolate parse path
+      final sb = StringBuffer('大列表,#genre#\n');
+      for (var i = 0; i < 4500; i++) {
+        sb.writeln('测试频道$i,http://127.0.0.1/stream/channel_$i/index.m3u8');
+      }
+      final bigTxt = sb.toString();
+      expect(bigTxt.length, greaterThan(LiveEngine.backgroundParseThresholdChars));
+      final bigParsed = await engine.parseValidatedAsync(bigTxt);
+      expect(bigParsed.channelCount, 4500);
+    });
+
+    test('LanPushServer raises cap to 8MB and serves GB18030 ArrayBuffer file decoder in Web UI', () async {
+      expect(LanPushServer.defaultMaxBodyBytes, 8 * 1024 * 1024);
+      await HttpOverrides.runWithHttpOverrides(() async {
+        final server = LanPushServer(
+          onPush: (_) async => const LanPushResult(ok: true, message: 'ok'),
+        );
+        await server.start(portOverride: 0);
+        addTearDown(server.stop);
+
+        final client = HttpClient();
+        addTearDown(client.close);
+        final req = await client.getUrl(
+          Uri.parse('http://127.0.0.1:${server.port}/'),
+        );
+        final res = await req.close();
+        final html = await utf8.decodeStream(res);
+        expect(html, contains('readAsArrayBuffer'));
+        expect(html, contains("TextDecoder('gb18030')"));
+      }, _DirectLoopbackHttpOverrides());
+    });
+
+    test('LiveChannelNavigator routes OSD focus traversal, Back-to-hide OSD, error card keys, and anti-loop multi-line failover', () {
+      // OSD visible -> arrows/select/enter pass through to OSD pills, Escape hides OSD
+      for (final key in const [
+        LogicalKeyboardKey.arrowLeft,
+        LogicalKeyboardKey.arrowRight,
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowDown,
+        LogicalKeyboardKey.select,
+        LogicalKeyboardKey.enter,
+      ]) {
+        expect(
+          LiveChannelNavigator.routeLiveKey(
+            key,
+            drawerOpen: false,
+            focusedOnOsdChild: false,
+            osdVisible: true,
+          ),
+          LiveRemoteAction.ignored,
+        );
+      }
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.escape,
+          drawerOpen: false,
+          focusedOnOsdChild: true,
+          osdVisible: true,
+        ),
+        LiveRemoteAction.hideOsd,
+      );
+
+      // Error card visible -> directional & select ignored so error buttons work
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.select,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          errorVisible: true,
+        ),
+        LiveRemoteAction.ignored,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.escape,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          errorVisible: true,
+        ),
+        LiveRemoteAction.back,
+      );
+
+      // Anti-loop backup line failover sequence: 0 -> 1 -> 2 -> null
+      final tried = <int>{0};
+      final next1 = LiveChannelNavigator.nextFailoverLineIndex(
+        totalLines: 3,
+        currentLineIndex: 0,
+        triedLineIndices: tried,
+      );
+      expect(next1, 1);
+      tried.add(next1!);
+      final next2 = LiveChannelNavigator.nextFailoverLineIndex(
+        totalLines: 3,
+        currentLineIndex: 1,
+        triedLineIndices: tried,
+      );
+      expect(next2, 2);
+      tried.add(next2!);
+      final exhausted = LiveChannelNavigator.nextFailoverLineIndex(
+        totalLines: 3,
+        currentLineIndex: 2,
+        triedLineIndices: tried,
+      );
+      expect(exhausted, isNull);
     });
   });
 }

@@ -415,9 +415,59 @@ class _LivePageState extends State<LivePage> {
                   )
                 : _error.isNotEmpty
                     ? Center(
-                        child: Text(
-                          _error,
-                          style: const TextStyle(color: CupoColors.textSecondary),
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const Icon(
+                                Icons.wifi_off_rounded,
+                                size: 42,
+                                color: CupoColors.red,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                _error,
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                  color: CupoColors.textSecondary,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              const SizedBox(height: 16),
+                              Wrap(
+                                spacing: 10,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.center,
+                                children: [
+                                  FilledButton.icon(
+                                    key: const ValueKey(
+                                      'live_error_retry_load_btn',
+                                    ),
+                                    onPressed: () {
+                                      final safeIdx = _selectedSourceIndex
+                                          .clamp(0, sources.length - 1);
+                                      _loadSource(safeIdx, sources[safeIdx]);
+                                    },
+                                    icon: const Icon(
+                                      Icons.refresh_rounded,
+                                      size: 18,
+                                    ),
+                                    label: const Text('重试加载'),
+                                  ),
+                                  OutlinedButton.icon(
+                                    key: const ValueKey('live_error_scan_btn'),
+                                    onPressed: _showLiveLanPushDialog,
+                                    icon: const Icon(
+                                      Icons.qr_code_2_rounded,
+                                      size: 18,
+                                    ),
+                                    label: const Text('手机扫码换源'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
                         ),
                       )
                     : currentGroup == null

@@ -317,7 +317,7 @@ class SourceManager extends ChangeNotifier {
     if (trimmed.isEmpty) {
       throw const FormatException('直播源文本内容不能为空');
     }
-    final parsed = _liveEngine.parseValidated(trimmed);
+    final parsed = await _liveEngine.parseValidatedAsync(trimmed);
     if (parsed.groups.isEmpty || parsed.channelCount == 0) {
       throw const FormatException(
         '未识别到有效的 M3U 或 TXT 直播频道，请确认包含 #EXTM3U/#EXTINF 或「频道名,直播地址」格式',
@@ -611,7 +611,9 @@ class SourceManager extends ChangeNotifier {
 
   Future<List<LiveGroup>> loadLivePlaylist(LiveSourceConfig source) async {
     final rawGroups = StorageService.isLocalLiveSourceUrl(source.url)
-        ? _liveEngine.parse(await storage.readLocalLivePlaylist(source.url))
+        ? await _liveEngine.parseAsync(
+            await storage.readLocalLivePlaylist(source.url),
+          )
         : await _liveEngine.fetchFromUrl(source.url);
     return LiveEngine.filterValidGroups(rawGroups);
   }

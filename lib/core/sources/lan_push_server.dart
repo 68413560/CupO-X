@@ -94,7 +94,7 @@ class LanPushServer {
   });
 
   static const int defaultPort = 9988;
-  static const int defaultMaxBodyBytes = 2 * 1024 * 1024; // 2 MB cap
+  static const int defaultMaxBodyBytes = 8 * 1024 * 1024; // 8 MB cap (headroom for 5 MB M3U + JSON escaping)
 
   final LanPushHandler onPush;
   final int preferredPort;
@@ -476,7 +476,7 @@ class LanPushServer {
       await _writeJson(
         response,
         HttpStatus.requestEntityTooLarge,
-        const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
+        const {'ok': false, 'message': '推送内容超过 8 MB 上限'},
       );
       return null;
     }
@@ -487,7 +487,7 @@ class LanPushServer {
         await _writeJson(
           response,
           HttpStatus.requestEntityTooLarge,
-          const {'ok': false, 'message': '推送内容超过 2 MB 上限'},
+          const {'ok': false, 'message': '推送内容超过 8 MB 上限'},
         );
         return null;
       }
@@ -1013,30 +1013,42 @@ function showStatus(ok, msg) {
   box.className = 'status ' + (ok ? 'ok' : 'err');
   box.textContent = msg;
 }
+function decodeSmartBytes(buffer) {
+  const bytes = new Uint8Array(buffer);
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  } catch (_) {
+    try {
+      return new TextDecoder('gb18030').decode(bytes);
+    } catch (__) {
+      return new TextDecoder('utf-8').decode(bytes);
+    }
+  }
+}
 function loadJsonFile(input) {
   const file = input.files && input.files[0];
   if (!file) return;
-  if (file.size > 2 * 1024 * 1024) {
-    showStatus(false, '文件超过 2 MB 上限，请精简后再上传');
+  if (file.size > 5 * 1024 * 1024) {
+    showStatus(false, '文件超过 5 MB 上限，请精简后再上传');
     return;
   }
   currentFileName = file.name || '';
   document.getElementById('fileName').textContent = currentFileName;
   const reader = new FileReader();
   reader.onload = function(e) {
-    document.getElementById('jsonText').value = String(e.target.result || '');
+    document.getElementById('jsonText').value = decodeSmartBytes(e.target.result);
     showStatus(true, '已读取文件「' + currentFileName + '」，请点击下方按钮导入');
   };
   reader.onerror = function() {
     showStatus(false, '读取本地文件失败');
   };
-  reader.readAsText(file, 'utf-8');
+  reader.readAsArrayBuffer(file);
 }
 function loadLiveFile(input) {
   const file = input.files && input.files[0];
   if (!file) return;
-  if (file.size > 2 * 1024 * 1024) {
-    showStatus(false, '直播源文件超过 2 MB 上限，请精简后再上传');
+  if (file.size > 5 * 1024 * 1024) {
+    showStatus(false, '直播源文件超过 5 MB 上限，请精简后再上传');
     return;
   }
   currentLiveFileName = file.name || '';
@@ -1047,13 +1059,13 @@ function loadLiveFile(input) {
   }
   const reader = new FileReader();
   reader.onload = function(e) {
-    document.getElementById('liveText').value = String(e.target.result || '');
-    showStatus(true, '已读取直播源文件「' + currentLiveFileName + '」，请点击下方按钮导入');
+    document.getElementById('liveText').value = decodeSmartBytes(e.target.result);
+    showStatus(true, '已读取直播源文件「' + currentLiveFileName + '」（自动兼容 UTF-8 / GBK），请点击下方按钮导入');
   };
   reader.onerror = function() {
     showStatus(false, '读取本地直播源文件失败');
   };
-  reader.readAsText(file, 'utf-8');
+  reader.readAsArrayBuffer(file);
 }
 async function pushLive(mode, value, name, btn, fileName) {
   const trimmed = (value || '').trim();

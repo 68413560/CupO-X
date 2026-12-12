@@ -89,9 +89,28 @@ class MainActivity : FlutterActivity() {
                         val url = (call.argument<String>("url") ?: "").trim()
                         result.success(openExternalUrl(url))
                     }
+                    "setKeepScreenOn" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        applyKeepScreenOn(enabled)
+                        result.success(true)
+                    }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun applyKeepScreenOn(enabled: Boolean) {
+        runOnUiThread {
+            try {
+                if (enabled) {
+                    window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            } catch (_: Throwable) {
+                // Ignore window flag restrictions on unsupported OEM ROMs.
+            }
+        }
     }
 
     private fun openUnknownSourcesSettings() {

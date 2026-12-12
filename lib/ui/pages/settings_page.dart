@@ -488,6 +488,14 @@ class _SettingsPageState extends State<SettingsPage> {
                 ),
                 const SizedBox(height: 16),
 
+                // Top update banner when a newer release is available so TV users
+                // reach one-click update in 1 press instead of scrolling 25+ rows.
+                if (widget.sourceManager.updateService.hasUpdate &&
+                    widget.sourceManager.updateService.latestRelease != null) ...[
+                  _buildTopUpdateBanner(),
+                  const SizedBox(height: 16),
+                ],
+
                 // 0. Top TV / Quick Actions card (first D-Pad focus landing target!)
                 _buildTvQuickActionsCard(
                   quarkBound: quarkBound,
@@ -1023,6 +1031,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _handleCheckUpdate() async {
     final updateService = widget.sourceManager.updateService;
+    if (updateService.isBusy) return;
     await updateService.checkForUpdate(silent: false);
     if (!mounted) return;
     if (updateService.statusMessage.isNotEmpty) {
@@ -1032,6 +1041,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   Future<void> _handleInstallOrOpenUpdate() async {
     final updateService = widget.sourceManager.updateService;
+    if (updateService.isBusy) return;
     if (!kIsWeb && Platform.isAndroid) {
       final outcome = await updateService.downloadAndInstallAndroidUpdate();
       if (!mounted) return;
@@ -1049,6 +1059,159 @@ class _SettingsPageState extends State<SettingsPage> {
       await Clipboard.setData(ClipboardData(text: url));
       _toast('已复制更新链接：$url');
     }
+  }
+
+  String _installUpdateButtonLabel(UpdateService updater, bool isAndroid) {
+    if (updater.status == UpdateActionStatus.downloading) {
+      return '下载中 ${(updater.downloadProgress * 100).round()}%';
+    }
+    if (updater.status == UpdateActionStatus.verifying) {
+      return '正在校验...';
+    }
+    if (updater.status == UpdateActionStatus.permissionRequired) {
+      return '已授权，立即安装';
+    }
+    return isAndroid ? '立即更新' : '前往下载新版';
+  }
+
+  Widget _buildTopUpdateBanner() {
+    final updater = widget.sourceManager.updateService;
+    final latest = updater.latestRelease!;
+    final isAndroid = !kIsWeb && Platform.isAndroid;
+    final showProgress = updater.status == UpdateActionStatus.downloading ||
+        updater.status == UpdateActionStatus.verifying;
+
+    return Container(
+      key: const ValueKey('settings_top_update_banner'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            CupoColors.red.withValues(alpha: 0.24),
+            CupoColors.surface,
+          ],
+        ),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: CupoColors.red.withValues(alpha: 0.65),
+          width: 1.4,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.system_update_rounded,
+                color: CupoColors.red,
+                size: 20,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '发现新版本 v${latest.version}（当前 v${updater.currentVersion}）',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              if (updater.activeChannelLabel.isNotEmpty) ...[
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.1),
+                    borderRadius: BorderRadius.circular(6),
+                  ),
+                  child: Text(
+                    updater.activeChannelLabel,
+                    style: const TextStyle(
+                      color: CupoColors.textSecondary,
+                      fontSize: 11,
+                    ),
+                  ),
+                ),
+              ],
+            ],
+          ),
+          if (latest.notes.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              latest.notes,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: CupoColors.textSecondary,
+                fontSize: 12.5,
+                height: 1.4,
+              ),
+            ),
+          ],
+          if (showProgress) ...[
+            const SizedBox(height: 10),
+            LinearProgressIndicator(
+              value: updater.status == UpdateActionStatus.verifying
+                  ? null
+                  : updater.downloadProgress.clamp(0.0, 1.0),
+              color: CupoColors.red,
+              backgroundColor: Colors.white.withValues(alpha: 0.14),
+            ),
+            const SizedBox(height: 5),
+            Text(
+              updater.status == UpdateActionStatus.verifying
+                  ? '正在校验安装包 SHA-256 完整性...'
+                  : '下载进度 ${(updater.downloadProgress * 100).round()}%'
+                      '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
+              style: const TextStyle(
+                color: CupoColors.textPrimary,
+                fontSize: 11.5,
+                fontFeatures: [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              // Keep onPressed non-null while busy so TV D-Pad focus never
+              // drops and jumps away from the download progress bar!
+              FilledButton.icon(
+                key: const ValueKey('settings_top_install_update_btn'),
+                onPressed: _handleInstallOrOpenUpdate,
+                icon: showProgress
+                    ? const SizedBox(
+                        width: 14,
+                        height: 14,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : Icon(
+                        isAndroid
+                            ? Icons.download_for_offline_rounded
+                            : Icons.open_in_new_rounded,
+                        size: 17,
+                      ),
+                label: Text(_installUpdateButtonLabel(updater, isAndroid)),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildAboutAndUpdateCard() {
@@ -1219,9 +1382,12 @@ class _SettingsPageState extends State<SettingsPage> {
                 spacing: 10,
                 runSpacing: 8,
                 children: [
+                  // Keep onPressed non-null while busy (guarded inside handler)
+                  // so TV D-Pad focus stays locked on the button and never jumps
+                  // back to the top of SettingsPage while checking/downloading.
                   OutlinedButton.icon(
                     key: const ValueKey('settings_check_update_btn'),
-                    onPressed: updater.isBusy ? null : _handleCheckUpdate,
+                    onPressed: _handleCheckUpdate,
                     icon: updater.status == UpdateActionStatus.checking
                         ? const SizedBox(
                             width: 14,
@@ -1232,24 +1398,32 @@ class _SettingsPageState extends State<SettingsPage> {
                             ),
                           )
                         : const Icon(Icons.refresh_rounded, size: 17),
-                    label: const Text('检查更新'),
+                    label: Text(
+                      updater.status == UpdateActionStatus.checking
+                          ? '正在检查...'
+                          : '检查更新',
+                    ),
                   ),
                   if (updater.hasUpdate)
                     FilledButton.icon(
                       key: const ValueKey('settings_install_update_btn'),
-                      onPressed:
-                          updater.isBusy ? null : _handleInstallOrOpenUpdate,
-                      icon: Icon(
-                        isAndroid
-                            ? Icons.download_for_offline_rounded
-                            : Icons.open_in_new_rounded,
-                        size: 17,
-                      ),
-                      label: Text(
-                        updater.status == UpdateActionStatus.permissionRequired
-                            ? '已授权，立即安装'
-                            : (isAndroid ? '立即更新' : '前往下载新版'),
-                      ),
+                      onPressed: _handleInstallOrOpenUpdate,
+                      icon: showProgress
+                          ? const SizedBox(
+                              width: 14,
+                              height: 14,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: Colors.white,
+                              ),
+                            )
+                          : Icon(
+                              isAndroid
+                                  ? Icons.download_for_offline_rounded
+                                  : Icons.open_in_new_rounded,
+                              size: 17,
+                            ),
+                      label: Text(_installUpdateButtonLabel(updater, isAndroid)),
                     ),
                 ],
               ),

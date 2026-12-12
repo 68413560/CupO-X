@@ -10,6 +10,7 @@ enum LiveRemoteAction {
   zapNext,
   openDrawer,
   toggleOsd,
+  hideOsd,
   playPause,
   back,
   ignored,
@@ -39,12 +40,13 @@ class LiveChannelPosition {
   }
 }
 
-/// Pure helper coordinating Live TV channel lookup, wrap-around zapping, and
-/// TV remote key routing (ensuring zero conflict when the channel drawer or an
-/// OSD control has focus).
+/// Pure helper coordinating Live TV channel lookup, wrap-around zapping,
+/// backup-line failover selection, and TV remote key routing (ensuring zero
+/// conflict when the channel drawer, error card, or OSD control has focus).
 abstract final class LiveChannelNavigator {
   static List<LiveChannelPosition> flatten(List<LiveGroup> groups) {
-    final flat = <({int gIdx, int cIdx, LiveGroup group, LiveChannel channel})>[];
+    final flat =
+        <({int gIdx, int cIdx, LiveGroup group, LiveChannel channel})>[];
     for (var g = 0; g < groups.length; g++) {
       final group = groups[g];
       for (var c = 0; c < group.channels.length; c++) {
@@ -121,21 +123,81 @@ abstract final class LiveChannelNavigator {
     return all[safeFlat];
   }
 
+  /// Picks the next untried backup line index for a live channel, returning
+  /// `null` once every available line has been attempted (anti-loop guard).
+  static int? nextFailoverLineIndex({
+    required int totalLines,
+    required int currentLineIndex,
+    required Set<int> triedLineIndices,
+  }) {
+    if (totalLines <= 1) return null;
+    for (var offset = 1; offset < totalLines; offset++) {
+      final candidate = (currentLineIndex + offset) % totalLines;
+      if (!triedLineIndices.contains(candidate)) {
+        return candidate;
+      }
+    }
+    return null;
+  }
+
+  static bool _isOsdTraversalOrActivateKey(LogicalKeyboardKey key) =>
+      key == LogicalKeyboardKey.arrowLeft ||
+      key == LogicalKeyboardKey.arrowRight ||
+      key == LogicalKeyboardKey.arrowUp ||
+      key == LogicalKeyboardKey.arrowDown ||
+      key == LogicalKeyboardKey.select ||
+      key == LogicalKeyboardKey.enter ||
+      key == LogicalKeyboardKey.numpadEnter ||
+      key == LogicalKeyboardKey.gameButtonA;
+
   /// Routes a hardware/TV remote key event during Live TV playback.
+  ///
+  /// - When [drawerOpen] is true: ignores all keys so the channel drawer owns D-Pad.
+  /// - When [errorVisible] is true: ignores directional/select keys so the
+  ///   error card buttons can be focused and activated by TV remote.
+  /// - When [osdVisible] or [focusedOnOsdChild] is true: passes directional &
+  ///   select keys through to OSD controls, while Back/Escape returns
+  ///   [LiveRemoteAction.hideOsd] (when [osdVisible] is true) to dismiss OSD
+  ///   and return focus cleanly to the player.
+  /// - When OSD is hidden: Up/Down zaps channels, Left/OK opens the channel
+  ///   drawer, and Right opens OSD and hands focus to OSD controls.
   static LiveRemoteAction routeLiveKey(
     LogicalKeyboardKey key, {
     required bool drawerOpen,
     required bool focusedOnOsdChild,
+    bool osdVisible = false,
+    bool errorVisible = false,
   }) {
     if (drawerOpen) return LiveRemoteAction.ignored;
 
-    if (focusedOnOsdChild &&
-        (key == LogicalKeyboardKey.arrowLeft ||
-            key == LogicalKeyboardKey.arrowRight ||
-            key == LogicalKeyboardKey.arrowUp ||
-            key == LogicalKeyboardKey.arrowDown ||
-            key == LogicalKeyboardKey.select ||
-            key == LogicalKeyboardKey.enter)) {
+    if (errorVisible) {
+      if (key == LogicalKeyboardKey.channelUp) return LiveRemoteAction.zapPrev;
+      if (key == LogicalKeyboardKey.channelDown) {
+        return LiveRemoteAction.zapNext;
+      }
+      if (key == LogicalKeyboardKey.escape ||
+          key == LogicalKeyboardKey.browserBack) {
+        return LiveRemoteAction.back;
+      }
+      return LiveRemoteAction.ignored;
+    }
+
+    if (osdVisible || focusedOnOsdChild) {
+      if (key == LogicalKeyboardKey.channelUp) return LiveRemoteAction.zapPrev;
+      if (key == LogicalKeyboardKey.channelDown) {
+        return LiveRemoteAction.zapNext;
+      }
+      if (key == LogicalKeyboardKey.escape ||
+          key == LogicalKeyboardKey.browserBack) {
+        return osdVisible ? LiveRemoteAction.hideOsd : LiveRemoteAction.back;
+      }
+      if (_isOsdTraversalOrActivateKey(key)) {
+        return LiveRemoteAction.ignored;
+      }
+      if (key == LogicalKeyboardKey.space ||
+          key == LogicalKeyboardKey.mediaPlayPause) {
+        return LiveRemoteAction.playPause;
+      }
       return LiveRemoteAction.ignored;
     }
 
@@ -149,6 +211,8 @@ abstract final class LiveChannelNavigator {
     }
     if (key == LogicalKeyboardKey.select ||
         key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter ||
+        key == LogicalKeyboardKey.gameButtonA ||
         key == LogicalKeyboardKey.arrowLeft) {
       return LiveRemoteAction.openDrawer;
     }

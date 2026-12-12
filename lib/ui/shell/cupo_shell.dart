@@ -809,6 +809,7 @@ class _CupoShellState extends State<CupoShell> {
         key: _searchPageKey,
         sourceManager: widget.sourceManager,
         onOpenDetail: _openDetail,
+        onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
         externalQuery: _pendingSearchQuery,
         externalQueryNonce: _searchQueryNonce,
       ),

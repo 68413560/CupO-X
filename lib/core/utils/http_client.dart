@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
 import 'doh_resolver.dart';
+import 'gbk_decoder.dart';
 import 'json_comment_stripper.dart';
 
 /// Unified cross-platform HTTP client built on [Dio] with generous timeouts,
@@ -85,6 +87,54 @@ class HttpClient {
       receiveTimeout: receiveTimeout,
     );
     return response.data ?? '';
+  }
+
+  /// Fetches raw response bytes without forcing UTF-8 decoding (used for
+  /// GBK / GB2312 / UTF-8 auto-detection on domestic M3U / TXT playlists).
+  Future<Uint8List> getBytes(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    bool followRedirects = true,
+  }) async {
+    final mergedHeaders = <String, dynamic>{
+      'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...?headers,
+    };
+    final response = await _dio.get<List<int>>(
+      url,
+      queryParameters: queryParameters,
+      options: Options(
+        headers: mergedHeaders,
+        responseType: ResponseType.bytes,
+        receiveTimeout: receiveTimeout,
+        followRedirects: followRedirects,
+      ),
+    );
+    final data = response.data;
+    if (data == null || data.isEmpty) return Uint8List(0);
+    return data is Uint8List ? data : Uint8List.fromList(data);
+  }
+
+  /// Fetches raw bytes and decodes via UTF-8 (with BOM strip) first, seamlessly
+  /// falling back to GBK / GB2312 / GB18030 for legacy Chinese text files.
+  Future<String> getTextSmartEncoding(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+  }) async {
+    final bytes = await getBytes(
+      url,
+      queryParameters: queryParameters,
+      headers: headers,
+      mobileUa: mobileUa,
+      receiveTimeout: receiveTimeout,
+    );
+    return CupoTextDecoder.decodeBytes(bytes);
   }
 
   /// Fetches text via the normal system/VPN path first (fast timeout), then

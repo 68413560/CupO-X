@@ -20,6 +20,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/player_touch_gesture_layer.dart';
+import '../widgets/tv_focusable.dart';
 
 /// Native `media_kit` (`libmpv`) 4K hardware-accelerated cinema player
 /// supporting both VOD (with Quark/UC 4K direct resolution, history resume,
@@ -79,7 +80,8 @@ class _PlayerPageState extends State<PlayerPage> {
   late final Player _player;
   late final VideoController _videoController;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
-  final FocusNode _keyboardFocusNode = FocusNode();
+  final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
+  final FocusNode _osdAspectFocusNode = FocusNode(debugLabel: 'PlayerOsdAspect');
 
   final List<StreamSubscription<dynamic>> _subs = [];
   Future<void>? _mpvTuningFuture;
@@ -87,6 +89,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Timer? _progressSaveTimer;
   Timer? _hudHintTimer;
   Timer? _statsTimer;
+  Timer? _liveConnectWatchdog;
   final LiveZapDebouncer _liveZapDebouncer = LiveZapDebouncer();
 
   // VOD state
@@ -106,6 +109,7 @@ class _PlayerPageState extends State<PlayerPage> {
   late int _liveChannelIndex;
   late int _liveLineIndex;
   bool _isLiveDrawerOpen = false;
+  final Set<int> _liveTriedLines = {};
 
   // Playback telemetry
   bool _isPlaying = false;
@@ -329,6 +333,7 @@ class _PlayerPageState extends State<PlayerPage> {
         if (!mounted || _isNativeEdrActive) return;
         if (pos.inMilliseconds > 500) {
           _hasReceivedValidPlayback = true;
+          _liveConnectWatchdog?.cancel();
         }
         if (!_isDraggingSlider) {
           setState(() => _position = pos);
@@ -372,6 +377,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       _player.stream.videoParams.listen((vp) {
         if (!mounted) return;
+        if (widget.isLiveMode && (vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
+          _hasReceivedValidPlayback = true;
+          _liveConnectWatchdog?.cancel();
+        }
         _mpvColorMatrix = vp.colormatrix;
         _mpvColorLevels = vp.colorlevels;
         _mpvPrimaries = vp.primaries;
@@ -779,12 +788,35 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   /// Automatic resilience on startup / format errors:
-  /// 1. If currently routed through [LocalStreamProxy], silently retry the same
-  ///    variant directly (`upstreamUrl` + `upstreamHeaders`) once.
-  /// 2. If direct playback also fails and a fallback quality variant exists
-  ///    (e.g. `4K 流畅` / `2K` / `超清` HLS), switch automatically with a light HUD hint.
+  /// - Live TV mode: seamlessly fails over across untried backup lines of the
+  ///   current channel (with strict visited-set anti-loop guard).
+  /// - VOD mode:
+  ///   1. If currently routed through [LocalStreamProxy], silently retry the same
+  ///      variant directly (`upstreamUrl` + `upstreamHeaders`) once.
+  ///   2. If direct playback also fails and a fallback quality variant exists
+  ///      (e.g. `4K 流畅` / `2K` / `超清` HLS), switch automatically with a light HUD hint.
   bool _tryAutoFallbackOnError(String err) {
-    if (widget.isLiveMode || _isResolving || _variants.isEmpty) return false;
+    if (widget.isLiveMode) {
+      final ch = _currentLiveChannel;
+      if (ch == null || ch.urls.length <= 1) return false;
+      final currentIdx = _liveLineIndex.clamp(0, ch.urls.length - 1);
+      _liveTriedLines.add(currentIdx);
+      final nextIdx = LiveChannelNavigator.nextFailoverLineIndex(
+        totalLines: ch.urls.length,
+        currentLineIndex: currentIdx,
+        triedLineIndices: _liveTriedLines,
+      );
+      if (nextIdx == null) return false;
+      _liveConnectWatchdog?.cancel();
+      setState(() {
+        _liveLineIndex = nextIdx;
+        _errorMessage = '';
+      });
+      _showHudHint('线路 ${currentIdx + 1} 失败，自动切换备用源 ${nextIdx + 1}...');
+      unawaited(_loadCurrentLiveChannel(isAutoFailover: true));
+      return true;
+    }
+    if (_isResolving || _variants.isEmpty) return false;
     final lower = err.toLowerCase();
     final isFormatOrStartupFailure =
         lower.contains('failed to recognize file format') ||
@@ -881,6 +913,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
     _statsTimer?.cancel();
+    _liveConnectWatchdog?.cancel();
     _liveZapDebouncer.cancel();
     _nativeEdrTimeoutTimer?.cancel();
     _persistWatchProgress();
@@ -893,6 +926,7 @@ class _PlayerPageState extends State<PlayerPage> {
       sub.cancel();
     }
     _subs.clear();
+    _osdAspectFocusNode.dispose();
     _keyboardFocusNode.dispose();
     _restoreMobileOrientation();
     final shaderFile = _tempDoviShaderFile;
@@ -1209,8 +1243,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _loadCurrentMedia();
   }
 
-  Future<void> _loadCurrentLiveChannel() async {
+  Future<void> _loadCurrentLiveChannel({bool isAutoFailover = false}) async {
     final seq = ++_loadSeq;
+    _liveConnectWatchdog?.cancel();
     final ch = _currentLiveChannel;
     if (ch == null || ch.urls.isEmpty) {
       setState(() {
@@ -1220,8 +1255,15 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
 
+    if (!isAutoFailover) {
+      _liveTriedLines.clear();
+    }
+    _hasReceivedValidPlayback = false;
+
     final lineIdx = _liveLineIndex.clamp(0, ch.urls.length - 1);
+    _liveTriedLines.add(lineIdx);
     final url = ch.urls[lineIdx];
+    final lineHeaders = ch.headersForLine(lineIdx);
     final currentGroup = widget.liveGroups.isNotEmpty
         ? widget.liveGroups[_liveGroupIndex.clamp(0, widget.liveGroups.length - 1)]
         : null;
@@ -1248,20 +1290,68 @@ class _PlayerPageState extends State<PlayerPage> {
       await _player.open(
         Media(
           url,
-          httpHeaders: ch.headers.isNotEmpty ? ch.headers : null,
+          httpHeaders: lineHeaders.isNotEmpty ? lineHeaders : null,
         ),
       );
       if (!mounted || seq != _loadSeq) return;
       setState(() => _isResolving = false);
       _scheduleOsdAutoHide();
+
+      // Multi-line startup timeout watchdog: if a dead backup URL hangs without
+      // producing video/position within 12s, automatically fail over to the next
+      // untried line so the user never stares at an endless spinner.
+      if (ch.urls.length > 1) {
+        _liveConnectWatchdog = Timer(const Duration(seconds: 12), () {
+          if (!mounted || seq != _loadSeq || _hasReceivedValidPlayback) return;
+          if (_errorMessage.isNotEmpty) return;
+          _tryAutoFallbackOnError('连接超时');
+        });
+      }
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
+      if (_tryAutoFallbackOnError(e.toString())) {
+        return;
+      }
       setState(() {
         _isResolving = false;
         _errorMessage = '直播流连接失败：$e';
         _showOsd = true;
       });
     }
+  }
+
+  void _switchNextLiveLineFromError() {
+    final ch = _currentLiveChannel;
+    if (ch == null || ch.urls.length <= 1) {
+      unawaited(_loadCurrentLiveChannel());
+      return;
+    }
+    final nextIdx = (_liveLineIndex + 1) % ch.urls.length;
+    setState(() {
+      _liveLineIndex = nextIdx;
+      _errorMessage = '';
+    });
+    _showHudHint('切换线路 ${nextIdx + 1}');
+    unawaited(_loadCurrentLiveChannel());
+  }
+
+  void _switchNextLiveChannelNow() {
+    _liveZapDebouncer.cancel();
+    final next = LiveChannelNavigator.step(
+      widget.liveGroups,
+      groupIndex: _liveGroupIndex,
+      channelIndex: _liveChannelIndex,
+      delta: 1,
+    );
+    if (next == null) return;
+    setState(() {
+      _liveGroupIndex = next.groupIndex;
+      _liveChannelIndex = next.channelIndex;
+      _liveLineIndex = 0;
+      _errorMessage = '';
+    });
+    _showHudHint(next.hudLabel);
+    unawaited(_loadCurrentLiveChannel());
   }
 
   void _playEpisode(int index, {int seekMs = 0}) {
@@ -1320,12 +1410,34 @@ class _PlayerPageState extends State<PlayerPage> {
     _scheduleOsdAutoHide();
   }
 
-  void _toggleOsd() {
-    setState(() => _showOsd = !_showOsd);
-    if (_showOsd) {
+  void _toggleOsd({bool focusOsdOnOpen = false}) {
+    final nextVisible = !_showOsd;
+    setState(() => _showOsd = nextVisible);
+    if (nextVisible) {
       _scheduleOsdAutoHide();
+      if (focusOsdOnOpen) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted || !_showOsd) return;
+          if (_osdAspectFocusNode.canRequestFocus) {
+            _osdAspectFocusNode.requestFocus();
+          }
+        });
+      }
     } else {
       _osdTimer?.cancel();
+      if (mounted && _keyboardFocusNode.canRequestFocus) {
+        _keyboardFocusNode.requestFocus();
+      }
+    }
+  }
+
+  void _hideOsdAndRestoreFocus() {
+    _osdTimer?.cancel();
+    if (_showOsd) {
+      setState(() => _showOsd = false);
+    }
+    if (mounted && _keyboardFocusNode.canRequestFocus) {
+      _keyboardFocusNode.requestFocus();
     }
   }
 
@@ -1335,6 +1447,9 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!mounted) return;
       if (_isPlaying && !_isDraggingSlider && _errorMessage.isEmpty) {
         setState(() => _showOsd = false);
+        if (_keyboardFocusNode.canRequestFocus && !_isLiveDrawerOpen) {
+          _keyboardFocusNode.requestFocus();
+        }
       }
     });
   }
@@ -1412,6 +1527,8 @@ class _PlayerPageState extends State<PlayerPage> {
         key,
         drawerOpen: _isLiveDrawerOpen,
         focusedOnOsdChild: focusedOnOsdChild,
+        osdVisible: _showOsd,
+        errorVisible: _errorMessage.isNotEmpty,
       );
       switch (action) {
         case LiveRemoteAction.zapPrev:
@@ -1424,7 +1541,10 @@ class _PlayerPageState extends State<PlayerPage> {
           _showLiveChannelDrawer();
           return KeyEventResult.handled;
         case LiveRemoteAction.toggleOsd:
-          _toggleOsd();
+          _toggleOsd(focusOsdOnOpen: true);
+          return KeyEventResult.handled;
+        case LiveRemoteAction.hideOsd:
+          _hideOsdAndRestoreFocus();
           return KeyEventResult.handled;
         case LiveRemoteAction.playPause:
           unawaited(_togglePlayOrPause());
@@ -1439,7 +1559,7 @@ class _PlayerPageState extends State<PlayerPage> {
           }
           return KeyEventResult.handled;
         case LiveRemoteAction.ignored:
-          if (focusedOnOsdChild) {
+          if (_showOsd || focusedOnOsdChild) {
             _scheduleOsdAutoHide();
           }
           return KeyEventResult.ignored;
@@ -2010,26 +2130,28 @@ class _PlayerPageState extends State<PlayerPage> {
                     if (widget.liveGroups.length > 1) ...[
                       const SizedBox(height: 10),
                       SizedBox(
-                        height: 36,
+                        height: 44,
                         child: ListView.separated(
                           scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(vertical: 3),
                           itemCount: widget.liveGroups.length,
                           separatorBuilder: (_, _) => const SizedBox(width: 8),
                           itemBuilder: (_, gIdx) {
                             final g = widget.liveGroups[gIdx];
                             final selected = gIdx == activeGroupIdx;
-                            return ChoiceChip(
-                              label: Text('${g.name} (${g.channels.length})'),
+                            return CupoFocusPill(
+                              key: ValueKey('live_drawer_group_$gIdx'),
+                              label: '${g.name} (${g.channels.length})',
                               selected: selected,
-                              selectedColor: CupoColors.red,
+                              autoSelectOnFocus: false,
+                              fontSize: 12.5,
+                              borderRadius: 10,
                               backgroundColor: CupoColors.surfaceElevated,
-                              labelStyle: TextStyle(
-                                color: selected
-                                    ? Colors.white
-                                    : CupoColors.textPrimary,
-                                fontSize: 12,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 7,
                               ),
-                              onSelected: (_) =>
+                              onSelect: () =>
                                   setSheetState(() => activeGroupIdx = gIdx),
                             );
                           },
@@ -2044,18 +2166,19 @@ class _PlayerPageState extends State<PlayerPage> {
                         runSpacing: 8,
                         children: [
                           for (var i = 0; i < currentChannel.urls.length; i++)
-                            ChoiceChip(
-                              label: Text('线路 ${i + 1}'),
+                            CupoFocusPill(
+                              key: ValueKey('live_drawer_line_$i'),
+                              label: '线路 ${i + 1}',
                               selected: i == _liveLineIndex,
-                              selectedColor: CupoColors.red,
+                              autoSelectOnFocus: false,
+                              fontSize: 12.5,
+                              borderRadius: 10,
                               backgroundColor: CupoColors.surfaceElevated,
-                              labelStyle: TextStyle(
-                                color: i == _liveLineIndex
-                                    ? Colors.white
-                                    : CupoColors.textPrimary,
-                                fontSize: 12,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 7,
                               ),
-                              onSelected: (_) {
+                              onSelect: () {
                                 Navigator.of(ctx).pop();
                                 if (!mounted) return;
                                 setState(() => _liveLineIndex = i);
@@ -2075,33 +2198,9 @@ class _PlayerPageState extends State<PlayerPage> {
                           final ch = group.channels[idx];
                           final selected = activeGroupIdx == _liveGroupIndex &&
                               idx == _liveChannelIndex;
-                          return ListTile(
-                            dense: true,
+                          return CupoFocusableBox(
+                            key: ValueKey('live_drawer_ch_${activeGroupIdx}_$idx'),
                             autofocus: selected,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            tileColor: selected
-                                ? CupoColors.red.withValues(alpha: 0.2)
-                                : CupoColors.surfaceElevated,
-                            title: Text(
-                              ch.name,
-                              style: TextStyle(
-                                color: selected
-                                    ? Colors.white
-                                    : CupoColors.textPrimary,
-                                fontWeight: selected
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
-                            ),
-                            trailing: Text(
-                              '${ch.urls.length} 线',
-                              style: const TextStyle(
-                                color: CupoColors.textSecondary,
-                                fontSize: 12,
-                              ),
-                            ),
                             onTap: () {
                               _liveZapDebouncer.cancel();
                               Navigator.of(ctx).pop();
@@ -2113,6 +2212,69 @@ class _PlayerPageState extends State<PlayerPage> {
                               });
                               _loadCurrentLiveChannel();
                             },
+                            builder: (_, focused, hovered) => AnimatedContainer(
+                              duration: const Duration(milliseconds: 140),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 11,
+                              ),
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? CupoColors.red.withValues(alpha: 0.24)
+                                    : (focused || hovered
+                                        ? CupoColors.surfaceElevated
+                                        : CupoColors.surfaceElevated
+                                            .withValues(alpha: 0.65)),
+                                borderRadius: BorderRadius.circular(11),
+                                border: Border.all(
+                                  color: focused
+                                      ? Colors.white
+                                      : (selected
+                                          ? CupoColors.red
+                                          : CupoColors.hairline),
+                                  width: focused ? 2.2 : 1.0,
+                                ),
+                                boxShadow: focused
+                                    ? [
+                                        BoxShadow(
+                                          color: Colors.white
+                                              .withValues(alpha: 0.22),
+                                          blurRadius: 10,
+                                        ),
+                                      ]
+                                    : const [],
+                              ),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      ch.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        color: selected || focused
+                                            ? Colors.white
+                                            : CupoColors.textPrimary,
+                                        fontSize: 13.5,
+                                        fontWeight: selected || focused
+                                            ? FontWeight.w700
+                                            : FontWeight.w500,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    '${ch.urls.length} 线',
+                                    style: TextStyle(
+                                      color: focused
+                                          ? Colors.white
+                                          : CupoColors.textSecondary,
+                                      fontSize: 12,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           );
                         },
                       ),
@@ -2147,9 +2309,19 @@ class _PlayerPageState extends State<PlayerPage> {
   @override
   Widget build(BuildContext context) {
     final screenW = MediaQuery.sizeOf(context).width;
+    final interceptBackToHideLiveOsd =
+        widget.isLiveMode && _showOsd && _errorMessage.isEmpty;
 
-    return Scaffold(
-      backgroundColor: Colors.black,
+    return PopScope(
+      canPop: !interceptBackToHideLiveOsd,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        if (interceptBackToHideLiveOsd) {
+          _hideOsdAndRestoreFocus();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: Colors.black,
       body: Focus(
         focusNode: _keyboardFocusNode,
         autofocus: true,
@@ -2318,25 +2490,59 @@ class _PlayerPageState extends State<PlayerPage> {
                           runSpacing: 8,
                           alignment: WrapAlignment.center,
                           children: [
-                            if (_needsCloudAuth &&
-                                widget.onOpenCloudSettings != null)
-                              FilledButton.icon(
-                                onPressed: () {
-                                  Navigator.of(context).pop();
-                                  widget.onOpenCloudSettings?.call();
-                                },
-                                icon: const Icon(Icons.qr_code_scanner_rounded),
-                                label: const Text('前往设置扫码绑定'),
+                            if (widget.isLiveMode) ...[
+                              if ((_currentLiveChannel?.urls.length ?? 0) > 1)
+                                FilledButton.icon(
+                                  key: const ValueKey('live_error_next_line_btn'),
+                                  autofocus: true,
+                                  onPressed: _switchNextLiveLineFromError,
+                                  icon: const Icon(Icons.alt_route_rounded),
+                                  label: const Text('切换下一线路'),
+                                ),
+                              OutlinedButton.icon(
+                                key: const ValueKey('live_error_retry_btn'),
+                                autofocus:
+                                    (_currentLiveChannel?.urls.length ?? 0) <= 1,
+                                onPressed: _loadCurrentMedia,
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('重试'),
                               ),
-                            OutlinedButton.icon(
-                              onPressed: _loadCurrentMedia,
-                              icon: const Icon(Icons.refresh_rounded),
-                              label: const Text('重试'),
-                            ),
-                            TextButton(
-                              onPressed: () => Navigator.of(context).pop(),
-                              child: const Text('返回'),
-                            ),
+                              OutlinedButton.icon(
+                                key: const ValueKey(
+                                  'live_error_next_channel_btn',
+                                ),
+                                onPressed: _switchNextLiveChannelNow,
+                                icon: const Icon(Icons.skip_next_rounded),
+                                label: const Text('切下一频道'),
+                              ),
+                              TextButton(
+                                onPressed: () => Navigator.of(context).pop(),
+                                child: const Text('返回'),
+                              ),
+                            ] else ...[
+                              if (_needsCloudAuth &&
+                                  widget.onOpenCloudSettings != null)
+                                FilledButton.icon(
+                                  autofocus: true,
+                                  onPressed: () {
+                                    Navigator.of(context).pop();
+                                    widget.onOpenCloudSettings?.call();
+                                  },
+                                  icon: const Icon(Icons.qr_code_scanner_rounded),
+                                  label: const Text('前往设置扫码绑定'),
+                                ),
+                              OutlinedButton.icon(
+                                autofocus: !(_needsCloudAuth &&
+                                    widget.onOpenCloudSettings != null),
+                                onPressed: _loadCurrentMedia,
+                                icon: const Icon(Icons.refresh_rounded),
+                                label: const Text('重试'),
+                              ),
+                              TextButton(
+                                onPressed: () => Navigator.of(context).pop(),
+                                child: const Text('返回'),
+                              ),
+                            ],
                           ],
                         ),
                       ],
@@ -2365,6 +2571,7 @@ class _PlayerPageState extends State<PlayerPage> {
             ],
           ),
         ),
+      ),
       ),
     );
   }
@@ -2630,16 +2837,22 @@ class _PlayerPageState extends State<PlayerPage> {
                               const SizedBox(width: 8),
                             ],
                             _OsdPillButton(
+                              key: const ValueKey('player_osd_tracks_btn'),
                               label: '音轨/字幕',
                               onTap: _showTracksDialog,
                             ),
                             const SizedBox(width: 8),
                             _OsdPillButton(
+                              key: const ValueKey('player_osd_aspect_btn'),
+                              focusNode: _osdAspectFocusNode,
                               label: _aspectLabel,
+                              highlighted: _aspectMode !=
+                                  PlayerAspectSpec.fitOriginal.id,
                               onTap: _cycleAspectRatio,
                             ),
                             const SizedBox(width: 8),
                             _OsdPillButton(
+                              key: const ValueKey('player_osd_drawer_btn'),
                               label: widget.isLiveMode ? '切台/换线' : '选集',
                               onTap: _showEpisodeOrChannelDrawer,
                             ),
@@ -2714,37 +2927,61 @@ class _PlayerPageState extends State<PlayerPage> {
 
 class _OsdPillButton extends StatelessWidget {
   const _OsdPillButton({
+    super.key,
     required this.label,
     required this.onTap,
     this.highlighted = false,
+    this.focusNode,
   });
 
   final String label;
   final VoidCallback onTap;
   final bool highlighted;
+  final FocusNode? focusNode;
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
+    return CupoFocusableBox(
+      focusNode: focusNode,
+      ensureVisibleOnFocus: false,
       onTap: onTap,
-      borderRadius: BorderRadius.circular(8),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        decoration: BoxDecoration(
-          color: highlighted
-              ? CupoColors.red.withValues(alpha: 0.78)
-              : Colors.white.withValues(alpha: 0.12),
-          borderRadius: BorderRadius.circular(8),
-          border: Border.all(
-            color: highlighted ? CupoColors.red : CupoColors.hairline,
+      builder: (_, focused, hovered) => AnimatedScale(
+        scale: focused ? 1.05 : 1.0,
+        duration: const Duration(milliseconds: 120),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 140),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+          decoration: BoxDecoration(
+            color: highlighted
+                ? CupoColors.red.withValues(alpha: focused ? 0.96 : 0.82)
+                : (focused || hovered
+                    ? Colors.white.withValues(alpha: 0.24)
+                    : Colors.white.withValues(alpha: 0.12)),
+            borderRadius: BorderRadius.circular(8),
+            border: Border.all(
+              color: focused
+                  ? Colors.white
+                  : (highlighted ? CupoColors.red : CupoColors.hairline),
+              width: focused ? 2.2 : 1.0,
+            ),
+            boxShadow: focused
+                ? [
+                    BoxShadow(
+                      color: Colors.white.withValues(alpha: 0.28),
+                      blurRadius: 10,
+                    ),
+                  ]
+                : const [],
           ),
-        ),
-        child: Text(
-          label,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
+          child: Text(
+            label,
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: focused || highlighted
+                  ? FontWeight.w700
+                  : FontWeight.w600,
+            ),
           ),
         ),
       ),

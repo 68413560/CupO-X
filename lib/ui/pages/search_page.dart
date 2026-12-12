@@ -12,6 +12,7 @@ import '../../core/utils/device_profile.dart';
 import '../../core/utils/poster_url_sanitizer.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/lan_push_qr_dialog.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 import '../widgets/tv_search_keyboard.dart';
@@ -29,6 +30,7 @@ class SearchPage extends StatefulWidget {
     super.key,
     required this.sourceManager,
     required this.onOpenDetail,
+    this.onGoSettings,
     this.externalQuery,
     this.externalQueryNonce = 0,
     this.scrollController,
@@ -37,6 +39,7 @@ class SearchPage extends StatefulWidget {
 
   final SourceManager sourceManager;
   final ValueChanged<VodItem> onOpenDetail;
+  final VoidCallback? onGoSettings;
   final String? externalQuery;
   final int externalQueryNonce;
   final ScrollController? scrollController;
@@ -66,6 +69,8 @@ class SearchPageState extends State<SearchPage> {
       FocusNode(debugLabel: 'SearchFirstHistory');
   final FocusNode _firstSiteFilterFocusNode =
       FocusNode(debugLabel: 'SearchFirstSiteFilter');
+  final FocusNode _emptyQrFocusNode =
+      FocusNode(debugLabel: 'SearchEmptyQrBtn');
 
   StreamSubscription<SearchChunk>? _searchSub;
   Timer? _suggestDebounce;
@@ -92,10 +97,20 @@ class SearchPageState extends State<SearchPage> {
       widget.forceTvMode ?? CupoDeviceProfile.isTvMode(context);
 
   /// Called by `CupoShell._focusContentFirst` when entering Search tab on TV
-  /// so focus lands straight on letter `A` (or the last active keyboard key)
-  /// instead of a non-editable text box or top bar.
+  /// so focus lands straight on letter `A` (or on the QR onboarding button
+  /// when 0 sites are configured).
   bool focusInitialTvTarget() {
-    if (!mounted || !_isTvMode(context) || _useSystemKeyboardInTv) {
+    if (!mounted || !_isTvMode(context)) {
+      return false;
+    }
+    if (widget.sourceManager.sites.isEmpty) {
+      if (_emptyQrFocusNode.canRequestFocus && _emptyQrFocusNode.context != null) {
+        _emptyQrFocusNode.requestFocus();
+        return true;
+      }
+      return false;
+    }
+    if (_useSystemKeyboardInTv) {
       return false;
     }
     final kbState = _tvKeyboardKey.currentState;
@@ -123,6 +138,7 @@ class SearchPageState extends State<SearchPage> {
     super.initState();
     _ownsScrollController = widget.scrollController == null;
     _scrollController = widget.scrollController ?? ScrollController();
+    widget.sourceManager.addListener(_onManagerChanged);
     if (widget.externalQuery != null &&
         widget.externalQuery!.trim().isNotEmpty) {
       _controller.text = widget.externalQuery!.trim();
@@ -131,6 +147,10 @@ class SearchPageState extends State<SearchPage> {
         _startSearch(_controller.text);
       });
     }
+  }
+
+  void _onManagerChanged() {
+    if (mounted) setState(() {});
   }
 
   @override
@@ -147,6 +167,7 @@ class SearchPageState extends State<SearchPage> {
 
   @override
   void dispose() {
+    widget.sourceManager.removeListener(_onManagerChanged);
     _suggestDebounce?.cancel();
     _tvAutoSearchDebounce?.cancel();
     _searchSub?.cancel();
@@ -154,6 +175,7 @@ class SearchPageState extends State<SearchPage> {
     _firstSuggestionFocusNode.dispose();
     _firstHistoryFocusNode.dispose();
     _firstSiteFilterFocusNode.dispose();
+    _emptyQrFocusNode.dispose();
     _controller.dispose();
     if (_ownsScrollController) {
       _scrollController.dispose();
@@ -527,8 +549,102 @@ class SearchPageState extends State<SearchPage> {
   int get _totalResultCount =>
       _chunks.fold<int>(0, (sum, c) => sum + c.items.length);
 
+  Future<void> _showLanPushDialog() async {
+    await showLanPushQrDialog(
+      context,
+      sourceManager: widget.sourceManager,
+      title: '手机扫码 10 秒导源',
+      readyHint: '手机连同一 Wi-Fi 扫码，即可一键推送 TVBox 订阅、网盘目录站或 CMS 站源',
+      onPushApplied: (_, result) {
+        if (!mounted || !result.ok) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('扫码导源成功：${result.message}')),
+        );
+      },
+    );
+  }
+
+  Widget _buildNoSitesOnboarding(BuildContext context) {
+    final isWide = CupoBreakpoints.isWide(context);
+    final viewPadding = MediaQuery.paddingOf(context);
+    return Center(
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          isWide ? 36 : 20,
+          24 + viewPadding.top,
+          (isWide ? 36 : 20) + viewPadding.right,
+          24 + viewPadding.bottom,
+        ),
+        child: Container(
+          key: const ValueKey('search_empty_no_sites_card'),
+          constraints: const BoxConstraints(maxWidth: 560),
+          padding: EdgeInsets.all(isWide ? 32 : 22),
+          decoration: BoxDecoration(
+            color: CupoColors.surface,
+            borderRadius: BorderRadius.circular(20),
+            border: Border.all(color: CupoColors.hairline),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.manage_search_rounded,
+                size: 46,
+                color: CupoColors.red,
+              ),
+              const SizedBox(height: 12),
+              const Text(
+                '尚未导入影视站源',
+                style: TextStyle(
+                  color: CupoColors.textPrimary,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'CupO-X 公开版为纯本地空壳播放器，不内置任何影视源。手机连同一 Wi-Fi 扫码 10 秒即可导入 TVBox 订阅、网盘站或苹果 CMS 接口，导入后即可全站聚合搜片。',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: CupoColors.textSecondary,
+                  fontSize: 13.5,
+                  height: 1.55,
+                ),
+              ),
+              const SizedBox(height: 20),
+              Wrap(
+                spacing: 12,
+                runSpacing: 10,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    key: const ValueKey('search_empty_qr_btn'),
+                    focusNode: _emptyQrFocusNode,
+                    onPressed: _showLanPushDialog,
+                    icon: const Icon(Icons.qr_code_2_rounded, size: 19),
+                    label: const Text('手机扫码导源'),
+                  ),
+                  if (widget.onGoSettings != null)
+                    OutlinedButton.icon(
+                      key: const ValueKey('search_empty_settings_btn'),
+                      onPressed: widget.onGoSettings,
+                      icon: const Icon(Icons.settings_rounded, size: 18),
+                      label: const Text('前往设置导入'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.sourceManager.sites.isEmpty) {
+      return _buildNoSitesOnboarding(context);
+    }
     if (_isTvMode(context)) {
       return _buildTvSearchLayout(context);
     }

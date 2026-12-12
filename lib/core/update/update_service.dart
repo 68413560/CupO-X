@@ -9,8 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// Current compiled app version metadata (kept in sync with `pubspec.yaml`).
-const String kAppVersion = '1.0.19';
-const int kAppBuildNumber = 20;
+const String kAppVersion = '1.0.20';
+const int kAppBuildNumber = 21;
 
 /// Public community GitHub acceleration mirror or direct origin node.
 class UpdateMirrorNode {
@@ -19,12 +19,14 @@ class UpdateMirrorNode {
     required this.label,
     required this.prefix,
     required this.isMirror,
+    this.supportsApi = true,
   });
 
   final String id;
   final String label;
   final String prefix;
   final bool isMirror;
+  final bool supportsApi;
 
   String wrapUrl(String rawUrl) {
     final trimmed = rawUrl.trim();
@@ -292,32 +294,41 @@ class UpdateService extends ChangeNotifier {
   static const String releasesPageUrl =
       'https://github.com/$repoOwner/$repoName/releases/latest';
 
-  /// Public open-source community China GitHub mirrors + direct GitHub fallback.
+  /// Public open-source community China GitHub mirrors + direct GitHub fallback,
+  /// ordered by real China-direct throughput & latency:
+  /// 1. `hk.gh-proxy.org` (~751 KB/s, avoids legacy `.com` 302 hop)
+  /// 2. `ghfast.top` (fast 1.5s manifest; release files only, skips `api.github.com` 403)
+  /// 3. `gh-proxy.org` (reliable global fallback)
+  /// 4. GitHub direct fallback.
   /// Strictly zero private domains or personal proxies.
   static const List<UpdateMirrorNode> defaultMirrorNodes = [
     UpdateMirrorNode(
-      id: 'gh_proxy_org',
-      label: '国内加速通道 (gh-proxy)',
-      prefix: 'https://gh-proxy.org/',
+      id: 'hk_gh_proxy_org',
+      label: '国内加速通道 (hk-proxy)',
+      prefix: 'https://hk.gh-proxy.org/',
       isMirror: true,
+      supportsApi: true,
     ),
     UpdateMirrorNode(
       id: 'ghfast_top',
       label: '国内加速通道 (ghfast)',
       prefix: 'https://ghfast.top/',
       isMirror: true,
+      supportsApi: false,
     ),
     UpdateMirrorNode(
-      id: 'hk_gh_proxy',
-      label: '国内加速通道 (hk-proxy)',
-      prefix: 'https://hk.gh-proxy.com/',
+      id: 'gh_proxy_org',
+      label: '国内加速通道 (gh-proxy)',
+      prefix: 'https://gh-proxy.org/',
       isMirror: true,
+      supportsApi: true,
     ),
     UpdateMirrorNode(
       id: 'github_direct',
       label: 'GitHub 直连',
       prefix: '',
       isMirror: false,
+      supportsApi: true,
     ),
   ];
 
@@ -332,6 +343,8 @@ class UpdateService extends ChangeNotifier {
   AppReleaseInfo? _latestRelease;
   bool _hasUpdate = false;
   bool _hasCheckedOnce = false;
+  bool _isChecking = false;
+  bool _isDownloading = false;
   double _downloadProgress = 0.0;
   int _downloadedBytes = 0;
   int _totalBytes = 0;
@@ -346,6 +359,8 @@ class UpdateService extends ChangeNotifier {
   bool get hasUpdate => _hasUpdate;
   bool get hasCheckedOnce => _hasCheckedOnce;
   bool get isBusy =>
+      _isChecking ||
+      _isDownloading ||
       _status == UpdateActionStatus.checking ||
       _status == UpdateActionStatus.downloading ||
       _status == UpdateActionStatus.verifying;
@@ -632,46 +647,121 @@ class UpdateService extends ChangeNotifier {
     );
   }
 
+  /// Translates raw Dio / Socket / Format exceptions into concise, readable
+  /// Chinese copy so raw English stack traces never surface in the UI.
+  static String formatFriendlyError(Object error) {
+    if (error is DioException) {
+      final code = error.response?.statusCode;
+      if (code != null) {
+        if (code == 403) return '镜像节点限流或拒绝访问 (HTTP 403)';
+        if (code == 404) return '未找到对应版本文件 (HTTP 404)';
+        if (code >= 500) return '加速节点暂时不可用 (HTTP $code)';
+        return '服务器返回异常状态 (HTTP $code)';
+      }
+      switch (error.type) {
+        case DioExceptionType.connectionTimeout:
+        case DioExceptionType.sendTimeout:
+        case DioExceptionType.receiveTimeout:
+          return '网络连接超时，请稍后重试';
+        case DioExceptionType.connectionError:
+          return '无法连接更新服务器，请检查网络连接';
+        case DioExceptionType.badCertificate:
+          return '安全证书校验失败，请检查设备系统时间或网络环境';
+        case DioExceptionType.cancel:
+          return '更新请求已取消';
+        case DioExceptionType.badResponse:
+          return '更新服务器返回了无效响应';
+        case DioExceptionType.unknown:
+        default:
+          break;
+      }
+    }
+    if (error is TimeoutException) {
+      return '网络连接超时，请稍后重试';
+    }
+    if (error is SocketException) {
+      return '网络连接中断或无法解析服务器地址';
+    }
+    if (error is HandshakeException) {
+      return 'HTTPS 握手失败，请检查设备时间或网络环境';
+    }
+    if (error is FormatException) {
+      return '更新清单格式异常，正在尝试备用通道';
+    }
+    if (error is FileSystemException) {
+      return '本地存储空间不足或写入失败，请清理设备存储后重试';
+    }
+    return '网络波动，请稍后重试';
+  }
+
+  /// Removes stale downloaded `.apk` and `.part` files from `<cache>/updates/`
+  /// so repeated upgrades never accumulate and fill low-storage Android TV flash.
+  Future<int> cleanupStaleApks({
+    Directory? cacheDirectory,
+    String? keepFileName,
+  }) async {
+    var removed = 0;
+    try {
+      final baseDir = cacheDirectory ?? await getTemporaryDirectory();
+      final updatesDir =
+          Directory('${baseDir.path}${Platform.pathSeparator}updates');
+      if (!updatesDir.existsSync()) return 0;
+      final keepLower = (keepFileName ?? '').trim().toLowerCase();
+      for (final entity in updatesDir.listSync()) {
+        if (entity is! File) continue;
+        final name = entity.path.split(Platform.pathSeparator).last;
+        final lower = name.toLowerCase();
+        if (!lower.endsWith('.apk') && !lower.endsWith('.part')) continue;
+        if (keepLower.isNotEmpty && lower == keepLower) continue;
+        try {
+          entity.deleteSync();
+          removed++;
+        } catch (_) {
+          // Ignore locked/already-deleted cache files.
+        }
+      }
+    } catch (_) {
+      // Non-fatal on headless tests or restricted filesystems.
+    }
+    return removed;
+  }
+
+  Future<void> _setKeepScreenOn(bool enabled) async {
+    try {
+      await _channel.invokeMethod<void>(
+        'setKeepScreenOn',
+        {'enabled': enabled},
+      );
+    } catch (_) {
+      // Safe no-op on desktop or headless tests.
+    }
+  }
+
   /// Checks for a newer release.
   /// 1. Tries `latest.json` (<1KB) across public China mirrors first (bypassing
   ///    both GFW and GitHub API 60/hr rate limit).
   /// 2. Falls back to `api.github.com/repos/kbykb/CupO-X/releases/latest` for
-  ///    legacy releases predating `latest.json`.
+  ///    legacy releases predating `latest.json` (skipping mirrors known to
+  ///    reject API requests with HTTP 403).
   Future<AppReleaseInfo?> checkForUpdate({bool silent = false}) async {
-    if (isBusy) return _latestRelease;
-    if (!silent) {
-      _status = UpdateActionStatus.checking;
-      _statusMessage = '正在检测最新版本...';
-      notifyListeners();
-    }
-
-    AppReleaseInfo? fetched;
-    String lastError = '';
-
-    // Stage 1: Fast `latest.json` across China mirrors -> GitHub direct.
-    for (final node in _orderedMirrors) {
-      final url = node.wrapUrl(latestManifestUrl);
-      try {
-        final raw = await _fetchTextDirect(url);
-        final parsed = parseLatestManifest(raw, channelLabel: node.label);
-        if (parsed != null) {
-          fetched = parsed;
-          _preferredMirror = node;
-          _activeChannelLabel = node.label;
-          break;
-        }
-      } catch (e) {
-        lastError = e.toString();
+    if (_isChecking || _isDownloading || isBusy) return _latestRelease;
+    _isChecking = true;
+    try {
+      if (!silent) {
+        _status = UpdateActionStatus.checking;
+        _statusMessage = '正在检测最新版本...';
+        notifyListeners();
       }
-    }
 
-    // Stage 2: Legacy fallback to GitHub Releases API (supports pre-v1.0.19 tags).
-    if (fetched == null) {
+      AppReleaseInfo? fetched;
+      String lastError = '';
+
+      // Stage 1: Fast `latest.json` across China mirrors -> GitHub direct.
       for (final node in _orderedMirrors) {
-        final url = node.wrapUrl(githubApiLatestUrl);
+        final url = node.wrapUrl(latestManifestUrl);
         try {
           final raw = await _fetchTextDirect(url);
-          final parsed = parseGithubApiRelease(raw, channelLabel: node.label);
+          final parsed = parseLatestManifest(raw, channelLabel: node.label);
           if (parsed != null) {
             fetched = parsed;
             _preferredMirror = node;
@@ -679,32 +769,54 @@ class UpdateService extends ChangeNotifier {
             break;
           }
         } catch (e) {
-          lastError = e.toString();
+          lastError = formatFriendlyError(e);
         }
       }
-    }
 
-    _hasCheckedOnce = true;
-
-    if (fetched == null) {
-      if (!silent) {
-        _status = UpdateActionStatus.error;
-        _statusMessage = '检查更新失败，请检查网络后重试（$lastError）';
-        notifyListeners();
+      // Stage 2: Legacy fallback to GitHub Releases API (supports pre-v1.0.19 tags).
+      if (fetched == null) {
+        for (final node in _orderedMirrors.where((n) => n.supportsApi)) {
+          final url = node.wrapUrl(githubApiLatestUrl);
+          try {
+            final raw = await _fetchTextDirect(url);
+            final parsed = parseGithubApiRelease(raw, channelLabel: node.label);
+            if (parsed != null) {
+              fetched = parsed;
+              _preferredMirror = node;
+              _activeChannelLabel = node.label;
+              break;
+            }
+          } catch (e) {
+            lastError = formatFriendlyError(e);
+          }
+        }
       }
-      return null;
-    }
 
-    _latestRelease = fetched;
-    _hasUpdate = isNewerVersion(currentVersion, fetched.version);
-    _status = _hasUpdate
-        ? UpdateActionStatus.updateAvailable
-        : UpdateActionStatus.upToDate;
-    _statusMessage = _hasUpdate
-        ? '发现新版本 v${fetched.version}（当前 v$currentVersion）'
-        : '当前已是最新版本 v$currentVersion';
-    notifyListeners();
-    return fetched;
+      _hasCheckedOnce = true;
+
+      if (fetched == null) {
+        if (!silent) {
+          _status = UpdateActionStatus.error;
+          final reason = lastError.isNotEmpty ? lastError : '请检查网络后重试';
+          _statusMessage = '检查更新失败：$reason';
+          notifyListeners();
+        }
+        return null;
+      }
+
+      _latestRelease = fetched;
+      _hasUpdate = isNewerVersion(currentVersion, fetched.version);
+      _status = _hasUpdate
+          ? UpdateActionStatus.updateAvailable
+          : UpdateActionStatus.upToDate;
+      _statusMessage = _hasUpdate
+          ? '发现新版本 v${fetched.version}（当前 v$currentVersion）'
+          : '当前已是最新版本 v$currentVersion';
+      notifyListeners();
+      return fetched;
+    } finally {
+      _isChecking = false;
+    }
   }
 
   /// Queries Android's primary CPU ABI (e.g. `arm64-v8a` / `armeabi-v7a`).
@@ -770,11 +882,20 @@ class UpdateService extends ChangeNotifier {
 
   /// Downloads the ABI-matched Android APK with multi-mirror failover,
   /// enforces strict full-file SHA-256 verification (auto-deleting & switching
-  /// mirror on any hash mismatch), and invokes native `FileProvider` install.
+  /// mirror on any hash mismatch), cleans up stale old APKs, keeps the screen
+  /// awake during download, and invokes native `FileProvider` install.
   Future<UpdateInstallOutcome> downloadAndInstallAndroidUpdate({
     Directory? cacheDirectory,
     String? abiOverride,
   }) async {
+    if (_isDownloading) {
+      return UpdateInstallOutcome(
+        ok: false,
+        status: _status,
+        message: '正在下载或校验更新包，请稍候...',
+      );
+    }
+
     final release = _latestRelease;
     if (release == null) {
       return const UpdateInstallOutcome(
@@ -784,126 +905,149 @@ class UpdateService extends ChangeNotifier {
       );
     }
 
-    // If we already downloaded & verified this exact tag (e.g. user just
-    // returned from granting unknown-sources permission), launch immediately!
-    if (_verifiedApkPath.isNotEmpty &&
-        _verifiedApkTag == release.tag &&
-        File(_verifiedApkPath).existsSync()) {
-      return _launchApkInstaller(_verifiedApkPath, _activeChannelLabel);
-    }
+    // Atomic re-entrancy lock set synchronously BEFORE any `await` (including
+    // `getPrimaryAbi()`) so rapid TV remote double-taps can never race on `.part`.
+    _isDownloading = true;
+    var keepScreenOnEnabled = false;
+    try {
+      // If we already downloaded & verified this exact tag (e.g. user just
+      // returned from granting unknown-sources permission), launch immediately!
+      if (_verifiedApkPath.isNotEmpty &&
+          _verifiedApkTag == release.tag &&
+          File(_verifiedApkPath).existsSync()) {
+        return await _launchApkInstaller(_verifiedApkPath, _activeChannelLabel);
+      }
 
-    final abi = (abiOverride ?? await getPrimaryAbi()).trim();
-    final asset = selectAndroidApkAsset(release.assets, abi);
-    if (asset == null) {
-      _status = UpdateActionStatus.error;
-      _statusMessage = '未找到适配当前设备架构 (${abi.isEmpty ? '未知' : abi}) 的安装包';
-      notifyListeners();
-      return UpdateInstallOutcome(
-        ok: false,
-        status: UpdateActionStatus.error,
-        message: _statusMessage,
-      );
-    }
+      final abi = (abiOverride ?? await getPrimaryAbi()).trim();
+      final asset = selectAndroidApkAsset(release.assets, abi);
+      if (asset == null) {
+        _status = UpdateActionStatus.error;
+        _statusMessage =
+            '未找到适配当前设备架构 (${abi.isEmpty ? '未知' : abi}) 的安装包';
+        notifyListeners();
+        return UpdateInstallOutcome(
+          ok: false,
+          status: UpdateActionStatus.error,
+          message: _statusMessage,
+        );
+      }
 
-    _status = UpdateActionStatus.verifying;
-    _statusMessage = '正在获取 SHA-256 校验摘要...';
-    _downloadProgress = 0;
-    _downloadedBytes = 0;
-    _totalBytes = asset.size;
-    notifyListeners();
-
-    final expectedSha = await _resolveExpectedSha256(release, asset);
-    if (!isValidSha256Hex(expectedSha)) {
-      _status = UpdateActionStatus.error;
-      _statusMessage = '无法获取有效的 SHA-256 校验摘要，已终止安装以保障安全';
-      notifyListeners();
-      return UpdateInstallOutcome(
-        ok: false,
-        status: UpdateActionStatus.error,
-        message: _statusMessage,
-      );
-    }
-
-    final baseDir = cacheDirectory ?? await getTemporaryDirectory();
-    final updatesDir =
-        Directory('${baseDir.path}${Platform.pathSeparator}updates');
-    if (!updatesDir.existsSync()) {
-      updatesDir.createSync(recursive: true);
-    }
-    final finalFile =
-        File('${updatesDir.path}${Platform.pathSeparator}${asset.name}');
-    final partFile = File('${finalFile.path}.part');
-
-    String lastError = '所有加速节点均下载失败';
-    for (final node in _orderedMirrors) {
-      _activeChannelLabel = node.label;
-      _status = UpdateActionStatus.downloading;
+      _status = UpdateActionStatus.verifying;
+      _statusMessage = '正在获取 SHA-256 校验摘要...';
       _downloadProgress = 0;
       _downloadedBytes = 0;
       _totalBytes = asset.size;
-      _statusMessage = '正在经${node.label}下载 ${asset.name}...';
       notifyListeners();
 
-      if (partFile.existsSync()) {
-        try {
-          partFile.deleteSync();
-        } catch (_) {}
+      final expectedSha = await _resolveExpectedSha256(release, asset);
+      if (!isValidSha256Hex(expectedSha)) {
+        _status = UpdateActionStatus.error;
+        _statusMessage = '无法获取有效的 SHA-256 校验摘要，已终止安装以保障安全';
+        notifyListeners();
+        return UpdateInstallOutcome(
+          ok: false,
+          status: UpdateActionStatus.error,
+          message: _statusMessage,
+        );
       }
 
-      try {
-        await _downloadFileDirect(
-          node.wrapUrl(asset.url),
-          partFile.path,
-          (received, total) {
-            _downloadedBytes = received;
-            _totalBytes = total > 0 ? total : asset.size;
-            _downloadProgress = _totalBytes > 0
-                ? (received / _totalBytes).clamp(0.0, 1.0)
-                : 0.0;
-            notifyListeners();
-          },
-        );
+      final baseDir = cacheDirectory ?? await getTemporaryDirectory();
+      final updatesDir =
+          Directory('${baseDir.path}${Platform.pathSeparator}updates');
+      if (!updatesDir.existsSync()) {
+        updatesDir.createSync(recursive: true);
+      }
 
-        _status = UpdateActionStatus.verifying;
-        _statusMessage = '下载完成，正在校验 SHA-256 完整性...';
+      // Clean up older version APKs & abandoned `.part` files before downloading
+      // so low-storage Android 9 TVs (2GB/8GB flash) never fill up.
+      await cleanupStaleApks(
+        cacheDirectory: baseDir,
+        keepFileName: asset.name,
+      );
+
+      final finalFile =
+          File('${updatesDir.path}${Platform.pathSeparator}${asset.name}');
+      final partFile = File('${finalFile.path}.part');
+
+      await _setKeepScreenOn(true);
+      keepScreenOnEnabled = true;
+
+      String lastError = '所有加速节点均下载失败，请稍后重试';
+      for (final node in _orderedMirrors) {
+        _activeChannelLabel = node.label;
+        _status = UpdateActionStatus.downloading;
+        _downloadProgress = 0;
+        _downloadedBytes = 0;
+        _totalBytes = asset.size;
+        _statusMessage = '正在经${node.label}下载 ${asset.name}...';
         notifyListeners();
 
-        final actualSha = await CupoSha256.hashFile(partFile);
-        if (actualSha.toLowerCase() != expectedSha) {
-          // Security invariant: delete tampered/corrupted file immediately and
-          // fail over to next mirror!
+        if (partFile.existsSync()) {
+          try {
+            partFile.deleteSync();
+          } catch (_) {}
+        }
+
+        try {
+          await _downloadFileDirect(
+            node.wrapUrl(asset.url),
+            partFile.path,
+            (received, total) {
+              _downloadedBytes = received;
+              _totalBytes = total > 0 ? total : asset.size;
+              _downloadProgress = _totalBytes > 0
+                  ? (received / _totalBytes).clamp(0.0, 1.0)
+                  : 0.0;
+              notifyListeners();
+            },
+          );
+
+          _status = UpdateActionStatus.verifying;
+          _statusMessage = '下载完成，正在校验 SHA-256 完整性...';
+          notifyListeners();
+
+          final actualSha = await CupoSha256.hashFile(partFile);
+          if (actualSha.toLowerCase() != expectedSha) {
+            // Security invariant: delete tampered/corrupted file immediately and
+            // fail over to next mirror!
+            try {
+              if (partFile.existsSync()) partFile.deleteSync();
+            } catch (_) {}
+            lastError =
+                '${node.label} 安装包 SHA-256 校验失败（已自动删除并切换下一节点）';
+            continue;
+          }
+
+          if (finalFile.existsSync()) {
+            finalFile.deleteSync();
+          }
+          partFile.renameSync(finalFile.path);
+          _preferredMirror = node;
+          _verifiedApkPath = finalFile.path;
+          _verifiedApkTag = release.tag;
+          return await _launchApkInstaller(finalFile.path, node.label);
+        } catch (e) {
           try {
             if (partFile.existsSync()) partFile.deleteSync();
           } catch (_) {}
-          lastError =
-              '${node.label} 安装包 SHA-256 校验失败（已自动删除并切换下一节点）';
-          continue;
+          lastError = '${node.label} 下载失败：${formatFriendlyError(e)}';
         }
+      }
 
-        if (finalFile.existsSync()) {
-          finalFile.deleteSync();
-        }
-        partFile.renameSync(finalFile.path);
-        _preferredMirror = node;
-        _verifiedApkPath = finalFile.path;
-        _verifiedApkTag = release.tag;
-        return await _launchApkInstaller(finalFile.path, node.label);
-      } catch (e) {
-        try {
-          if (partFile.existsSync()) partFile.deleteSync();
-        } catch (_) {}
-        lastError = '${node.label} 下载异常：$e';
+      _status = UpdateActionStatus.error;
+      _statusMessage = '安装包下载或校验失败：$lastError';
+      notifyListeners();
+      return UpdateInstallOutcome(
+        ok: false,
+        status: UpdateActionStatus.error,
+        message: _statusMessage,
+      );
+    } finally {
+      _isDownloading = false;
+      if (keepScreenOnEnabled) {
+        await _setKeepScreenOn(false);
       }
     }
-
-    _status = UpdateActionStatus.error;
-    _statusMessage = '安装包下载或校验失败：$lastError';
-    notifyListeners();
-    return UpdateInstallOutcome(
-      ok: false,
-      status: UpdateActionStatus.error,
-      message: _statusMessage,
-    );
   }
 
   Future<UpdateInstallOutcome> _launchApkInstaller(

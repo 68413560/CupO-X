@@ -8,6 +8,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
+import '../widgets/lan_push_qr_dialog.dart';
 import '../widgets/poster_card.dart';
 
 /// Cinema Home Page: top `CinemaBackdrop` hero stage (live-updated on hover/focus),
@@ -97,6 +98,21 @@ class _HomePageState extends State<HomePage> {
     if (notify && mounted) setState(() {});
   }
 
+  Future<void> _showLanPushQrDialog() async {
+    await showLanPushQrDialog(
+      context,
+      sourceManager: widget.sourceManager,
+      title: '手机扫码 10 秒导源',
+      readyHint: '手机连同一 Wi-Fi 扫码，即可一键推送 TVBox 订阅、网盘站、直播源或网盘 Cookie',
+      onPushApplied: (_, result) {
+        if (!mounted || !result.ok) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('扫码导源成功：${result.message}')),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final manager = widget.sourceManager;
@@ -166,13 +182,19 @@ class _HomePageState extends State<HomePage> {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       const Text(
-                        '欢迎来到 CupO-X 私人影院 · 当前正在浏览豆瓣热播榜单，导入订阅后点片即搜即播',
+                        '欢迎来到 CupO-X 私人影院 · 公开版零内置源，手机扫码 10 秒导源后点片即搜即播',
                         style: TextStyle(
                           color: CupoColors.textSecondary,
                           fontSize: 13,
                         ),
                       ),
                       FilledButton.icon(
+                        key: const ValueKey('home_lan_push_btn'),
+                        onPressed: _showLanPushQrDialog,
+                        icon: const Icon(Icons.qr_code_2_rounded, size: 16),
+                        label: const Text('手机扫码导源'),
+                      ),
+                      OutlinedButton.icon(
                         onPressed: widget.onGoSettings,
                         icon: const Icon(Icons.link_rounded, size: 16),
                         label: const Text('导入订阅'),
@@ -558,7 +580,7 @@ class _HomePageState extends State<HomePage> {
               ),
               const SizedBox(height: 10),
               const Text(
-                '当前尚未导入任何站源。你可以一键导入跨平台 TVBox JSON 订阅、手动添加网盘目录站或苹果 CMS 接口，并扫码绑定夸克 / UC 网盘畅享无损 4K 原画硬解播放。',
+                '当前尚未导入任何站源（公开版为纯本地空壳播放器）。点击下方「手机扫码导源」10 秒即可通过手机浏览器推送 TVBox JSON 订阅、网盘目录站或 M3U/TXT 直播源，也可扫码绑定夸克 / 百度 / UC 网盘畅享无损 4K 原画硬解播放。',
                 style: TextStyle(
                   color: CupoColors.textSecondary,
                   fontSize: 14,
@@ -571,14 +593,15 @@ class _HomePageState extends State<HomePage> {
                 runSpacing: 12,
                 children: [
                   FilledButton.icon(
-                    onPressed: widget.onGoSettings,
-                    icon: const Icon(Icons.link_rounded, size: 19),
-                    label: const Text('导入订阅'),
+                    key: const ValueKey('home_onboarding_lan_push_btn'),
+                    onPressed: _showLanPushQrDialog,
+                    icon: const Icon(Icons.qr_code_2_rounded, size: 19),
+                    label: const Text('手机扫码导源'),
                   ),
                   OutlinedButton.icon(
                     onPressed: widget.onGoSettings,
-                    icon: const Icon(Icons.add_circle_outline_rounded, size: 19),
-                    label: const Text('添加网盘站'),
+                    icon: const Icon(Icons.link_rounded, size: 19),
+                    label: const Text('导入订阅'),
                   ),
                   OutlinedButton.icon(
                     onPressed: widget.onGoSettings,

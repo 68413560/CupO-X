@@ -8,6 +8,7 @@ import '../models/media_meta.dart';
 import '../models/playback_models.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
+import '../utils/gbk_decoder.dart';
 
 /// Cross-platform persistence and local JSON disk cache layer backed by
 /// [SharedPreferences] + `path_provider` (`getApplicationSupportDirectory()`).
@@ -183,13 +184,14 @@ class StorageService {
     );
   }
 
-  /// Reads the UTF-8 contents of a persisted `local://pushed_lives/...` file.
+  /// Reads the contents of a persisted `local://pushed_lives/...` file with
+  /// smart UTF-8 / GBK auto-decoding.
   Future<String> readLocalLivePlaylist(String localUrl) async {
     final file = await resolveLocalLivePlaylistFile(localUrl);
     if (!file.existsSync()) {
       throw FileSystemException('本地直播源文件不存在', file.path);
     }
-    return file.readAsStringSync();
+    return CupoTextDecoder.decodeBytes(file.readAsBytesSync());
   }
 
   /// Removes a persisted `local://pushed_lives/...` file if it exists.

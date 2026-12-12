@@ -8,6 +8,13 @@
 
 </div>
 
+> [!IMPORTANT]
+> **首次上手必看（4 条高频避坑）**
+> 1. **电视 / 盒子怎么选 APK**：海信 / 小米 / 当贝等**老款 32 位系统 Android TV** 请下载 `CupO-X-v1.0.20-android-armeabi_v7a.apk`（选错 `arm64_v8a` 会提示解析失败 / 应用未安装）；新款手机与 64 位 TV 盒子下载 `arm64_v8a.apk`。
+> 2. **为什么打开没有片源 & 10 秒扫码导源**：公开版为纯净开源空壳，**0 内置影视/直播源**；首次打开后在**首页 / 搜索 / 直播 / 设置**点击「**手机扫码导源**」，手机连同一 Wi-Fi 扫码即可 10 秒推送 TVBox JSON 订阅、网盘站或 M3U / TXT 直播源（原生兼容 UTF-8 与 GBK 编码）。
+> 3. **想跑 Android 传统 `.jar` 源**：CupO-X 专注跨平台原生引擎（不支持安卓 `.jar`/`.dex` 爬虫）；若需运行 `.jar` 加密源或 2GB 小内存老电视专属优化，请移步隔壁原生 Android TV 仓库 **[kbykb/CupO](https://github.com/kbykb/CupO)**。
+> 4. **老版本升级提示（固定正式签名）**：`v1.0.19+` 起 Android / TV 端已启用**永久固定正式签名**；若您之前安装过 `v1.0.18` 及更早版本，首次升级需**先卸载旧版安装一次**，后续全版本均支持在「设置 → 检查更新」经国内加速镜像一键覆盖更新。
+
 <p align="center">
   <img src="docs/assets/01_hero_cover.png" alt="CupO-X 全端影院视图" width="100%" />
 </p>
@@ -48,11 +55,11 @@ CupO-X 是 [CupO](https://github.com/kbykb/CupO) 家族的现代全平台统一�
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | `CupO-X-v1.0.19-macos-arm64.dmg` | 拖入「应用程序」即可使用（首次运行若提示未公证，右键选择打开或在系统设置中放行） |
-| **Windows (x64)** | `CupO-X-v1.0.19-windows-x64.zip` | 便携免安装版，解压后直接运行 `CupO-X.exe` |
-| **iPhone / iPad (iOS)** | `CupO-X-v1.0.19-ios-unsigned.ipa` | 纯净无签名 IPA，可使用自签工具（如 LCSign / AltStore / TrollStore）安装 |
-| **Android 手机 / 64 位 TV** | `CupO-X-v1.0.19-android-arm64_v8a.apk` | 独立包名 `com.cupo.x`，自带电视桌面横幅，可与 `CupO` 并存 |
-| **Android 32 位兼容** | `CupO-X-v1.0.19-android-armeabi_v7a.apk` | 适用于 32 位 Android 设备 |
+| **macOS (Apple Silicon)** | `CupO-X-v1.0.20-macos-arm64.dmg` | 拖入「应用程序」即可使用（首次运行若提示未公证，右键选择打开或在系统设置中放行） |
+| **Windows (x64)** | `CupO-X-v1.0.20-windows-x64.zip` | 便携免安装版，解压后直接运行 `CupO-X.exe` |
+| **iPhone / iPad (iOS)** | `CupO-X-v1.0.20-ios-unsigned.ipa` | 纯净无签名 IPA，可使用自签工具（如 LCSign / AltStore / TrollStore）安装 |
+| **Android 手机 / 64 位 TV** | `CupO-X-v1.0.20-android-arm64_v8a.apk` | 独立包名 `com.cupo.x`，自带电视桌面横幅，可与 `CupO` 并存 |
+| **Android 32 位兼容（老电视必选）** | `CupO-X-v1.0.20-android-armeabi_v7a.apk` | 适用于海信 / 小米 / 当贝等 32 位 Android TV 及旧设备 |
 
 - **空壳说明**：CupO-X 为纯本地播放器与界面壳，不内置、不提供任何影视或直播源；首次使用请在「设置」通过订阅链接、粘贴 JSON 或手机扫码局域网推送导入配置，或扫码绑定个人网盘。
 

@@ -170,7 +170,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.19 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.20 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -2694,6 +2694,243 @@ http://127.0.0.1/live/cctv6.m3u8
       5,
     );
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'Zero-source SearchPage renders friendly QR & Settings onboarding (TV focus lands on QR button) and auto-unlocks search after importing a site',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_zero_search_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    final manager = SourceManager(storage: storage);
+    await manager.init();
+
+    var wentSettings = false;
+    final searchKey = GlobalKey<SearchPageState>();
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: SearchPage(
+            key: searchKey,
+            sourceManager: manager,
+            forceTvMode: true,
+            onOpenDetail: (_) {},
+            onGoSettings: () => wentSettings = true,
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+
+    expect(
+      find.byKey(const ValueKey('search_empty_no_sites_card')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('search_empty_qr_btn')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('search_empty_settings_btn')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('可按右键点选上方中文联想片名'), findsNothing);
+
+    // TV initial focus targets QR onboarding button directly
+    expect(searchKey.currentState!.focusInitialTvTarget(), isTrue);
+    await tester.pump();
+
+    await tester.tap(find.byKey(const ValueKey('search_empty_settings_btn')));
+    await tester.pump();
+    expect(wentSettings, isTrue);
+
+    // Once a site is added, SearchPage immediately switches to the TV keyboard search UI
+    await tester.runAsync(() async {
+      await manager.addCustomSite(
+        const SiteConfig(
+          key: 'demo_cms',
+          name: '演示影视',
+          type: SiteType.cmsJson,
+          apiUrl: 'https://demo.example.com/api.php/provide/vod',
+        ),
+      );
+    });
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('search_empty_no_sites_card')),
+      findsNothing,
+    );
+    expect(find.byKey(const ValueKey('tv_search_display')), findsOneWidget);
+  });
+
+  testWidgets(
+      'SettingsPage promotes top update banner on first screen and keeps update button focused without dropping TV focus while busy',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_set_upd_focus_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+
+    var checkCount = 0;
+    final secondCheckGate = Completer<String>();
+    final updater = UpdateService(
+      currentVersion: '1.0.19',
+      textFetcher: (_) {
+        checkCount++;
+        if (checkCount == 1) {
+          return Future.value(
+            jsonEncode({
+              'version': '1.0.20',
+              'build': 21,
+              'tag': 'v1.0.20',
+              'notes': 'v1.0.20 全面排雷升级',
+              'assets': [
+                {
+                  'name': 'CupO-X-v1.0.20-android-arm64_v8a.apk',
+                  'sha256':
+                      'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+                  'size': 2048,
+                  'url':
+                      'https://github.com/kbykb/CupO-X/releases/download/v1.0.20/CupO-X-v1.0.20-android-arm64_v8a.apk',
+                },
+              ],
+            }),
+          );
+        }
+        return secondCheckGate.future;
+      },
+    );
+
+    final manager = SourceManager(storage: storage, updateService: updater);
+    await manager.init();
+    await tester.runAsync(() => updater.checkForUpdate(silent: true));
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(body: SettingsPage(sourceManager: manager)),
+      ),
+    );
+    await tester.pump();
+
+    // Top banner appears immediately above the TV Quick Actions card!
+    final bannerFinder = find.byKey(const ValueKey('settings_top_update_banner'));
+    final quickCardFinder = find.byKey(const ValueKey('settings_quick_quark_qr'));
+    expect(bannerFinder, findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('settings_top_install_update_btn')),
+      findsOneWidget,
+    );
+    expect(
+      tester.getTopLeft(bannerFinder).dy,
+      lessThan(tester.getTopLeft(quickCardFinder).dy),
+    );
+
+    // Focus bottom check-update button, press Enter -> busy state must NOT drop focus!
+    final checkBtnFinder = find.byKey(const ValueKey('settings_check_update_btn'));
+    await tester.ensureVisible(checkBtnFinder);
+    await tester.pumpAndSettle();
+
+    final btnFocus = Focus.of(
+      tester.element(
+        find.descendant(of: checkBtnFinder, matching: find.text('检查更新')),
+      ),
+    );
+    btnFocus.requestFocus();
+    await tester.pump();
+    expect(btnFocus.hasFocus, isTrue);
+
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(updater.isBusy, isTrue);
+    expect(find.text('正在检查...'), findsOneWidget);
+    expect(btnFocus.hasFocus, isTrue);
+    expect(FocusManager.instance.primaryFocus, equals(btnFocus));
+
+    secondCheckGate.complete(
+      jsonEncode({
+        'version': '1.0.20',
+        'tag': 'v1.0.20',
+        'assets': const [],
+      }),
+    );
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets(
+      'HomePage zero-source onboarding includes direct QR push button and LivePage load-error state shows focusable Retry + QR buttons',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_home_live_err_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    final manager = SourceManager(storage: storage);
+    await manager.init();
+
+    // 1. HomePage zero-source onboarding exposes direct QR push CTA
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: HomePage(
+            sourceManager: manager,
+            onOpenDetail: (_) {},
+            onPlayItem: (_) {},
+            onResumeHistory: (_) {},
+            onGoSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('home_onboarding_lan_push_btn')),
+      findsOneWidget,
+    );
+
+    // 2. LivePage load error state exposes Retry & QR buttons
+    await tester.runAsync(() async {
+      await manager.addCustomLiveSource(
+        const LiveSourceConfig(
+          name: '坏链直播源',
+          url: 'file:///nonexistent_cupox_live_playlist_12345.m3u',
+        ),
+      );
+    });
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: LivePage(
+            sourceManager: manager,
+            onGoSettings: () {},
+          ),
+        ),
+      ),
+    );
+    await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 50)));
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('live_error_retry_load_btn')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('live_error_scan_btn')), findsOneWidget);
   });
 }
 
