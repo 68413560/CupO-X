@@ -1036,6 +1036,17 @@ class UpdateService extends ChangeNotifier {
 
       _status = UpdateActionStatus.error;
       _statusMessage = '安装包下载或校验失败：$lastError';
+      _isDownloading = false;
+      notifyListeners();
+      return UpdateInstallOutcome(
+        ok: false,
+        status: UpdateActionStatus.error,
+        message: _statusMessage,
+      );
+    } catch (e) {
+      _status = UpdateActionStatus.error;
+      _statusMessage = '更新准备失败：${formatFriendlyError(e)}';
+      _isDownloading = false;
       notifyListeners();
       return UpdateInstallOutcome(
         ok: false,

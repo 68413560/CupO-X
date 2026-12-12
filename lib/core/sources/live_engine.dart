@@ -7,14 +7,15 @@ import '../models/live_models.dart';
 import '../utils/gbk_decoder.dart';
 import '../utils/http_client.dart';
 
-/// Top-level isolate entry for background parsing of large M3U / TXT playlists.
+/// Top-level isolate entry for background parsing of large M3U / TXT playlists
+/// (pure static call: zero `LiveEngine` / `Dio` allocation in worker isolate).
 List<LiveGroup> _parseLivePlaylistIsolate(String rawContent) {
-  return LiveEngine().parse(rawContent);
+  return LiveEngine.parseStatic(rawContent);
 }
 
 ({List<LiveGroup> groups, int channelCount, bool isM3u})
     _parseValidatedLiveIsolate(String rawContent) {
-  return LiveEngine().parseValidated(rawContent);
+  return LiveEngine.parseValidatedStatic(rawContent);
 }
 
 /// Live TV playlist engine supporting both `#EXTM3U` and TVBox `#genre#` `.txt`
@@ -158,20 +159,26 @@ class LiveEngine {
     return validGroups;
   }
 
-  /// Parses [rawContent] and filters strictly to valid playable channels.
-  ({List<LiveGroup> groups, int channelCount, bool isM3u}) parseValidated(
-    String rawContent,
-  ) {
+  /// Parses [rawContent] and filters strictly to valid playable channels
+  /// without instantiating an HTTP client (safe for `compute()` isolates).
+  static ({List<LiveGroup> groups, int channelCount, bool isM3u})
+      parseValidatedStatic(String rawContent) {
     final m3u = isM3uContent(rawContent);
-    final groups = filterValidGroups(parse(rawContent));
+    final groups = filterValidGroups(parseStatic(rawContent));
     final channelCount =
         groups.fold<int>(0, (sum, g) => sum + g.channels.length);
     return (groups: groups, channelCount: channelCount, isM3u: m3u);
   }
 
-  /// Auto-detects `#EXTM3U` vs `#genre#` `.txt` format and parses into grouped
-  /// channels with aggregated backup stream URLs and per-line headers.
-  List<LiveGroup> parse(String rawContent) {
+  /// Parses [rawContent] and filters strictly to valid playable channels.
+  ({List<LiveGroup> groups, int channelCount, bool isM3u}) parseValidated(
+    String rawContent,
+  ) =>
+      parseValidatedStatic(rawContent);
+
+  /// Pure static playlist parser (auto-detects `#EXTM3U` vs `#genre#` `.txt`)
+  /// with zero `Dio`/`HttpClient` allocation.
+  static List<LiveGroup> parseStatic(String rawContent) {
     var text = rawContent;
     if (text.startsWith('\uFEFF')) {
       text = text.substring(1);
@@ -180,10 +187,14 @@ class LiveEngine {
     if (trimmed.isEmpty) return const [];
 
     if (trimmed.startsWith('#EXTM3U') || trimmed.contains('#EXTINF:')) {
-      return parseM3u(trimmed);
+      return parseM3uStatic(trimmed);
     }
-    return parseGenreTxt(trimmed);
+    return parseGenreTxtStatic(trimmed);
   }
+
+  /// Auto-detects `#EXTM3U` vs `#genre#` `.txt` format and parses into grouped
+  /// channels with aggregated backup stream URLs and per-line headers.
+  List<LiveGroup> parse(String rawContent) => parseStatic(rawContent);
 
   /// Splits `#EXTINF:` body into `(metaPart, displayName)` at the first comma
   /// OUTSIDE double-quoted attribute values so channel names containing commas
@@ -206,7 +217,9 @@ class LiveEngine {
     return (metaPart: body, displayName: '');
   }
 
-  List<LiveGroup> parseM3u(String content) {
+  List<LiveGroup> parseM3u(String content) => parseM3uStatic(content);
+
+  static List<LiveGroup> parseM3uStatic(String content) {
     final groups = <String, _GroupBuilder>{};
     final lines = const LineSplitter().convert(content);
 
@@ -307,7 +320,9 @@ class LiveEngine {
     return groups.values.map((b) => b.build()).toList();
   }
 
-  List<LiveGroup> parseGenreTxt(String content) {
+  List<LiveGroup> parseGenreTxt(String content) => parseGenreTxtStatic(content);
+
+  static List<LiveGroup> parseGenreTxtStatic(String content) {
     final groups = <String, _GroupBuilder>{};
     final lines = const LineSplitter().convert(content);
     var currentGroup = '默认分组';

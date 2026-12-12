@@ -5567,6 +5567,47 @@ CCTV-1,http://127.0.0.1/live/cctv1.m3u8
       expect(oldPart.existsSync(), isFalse);
       expect(keepScreenStates, [true, false]);
     });
+
+    test('recovers cleanly from FileSystemException (low-storage/read-only cacheDir) without permanently locking isBusy', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tempDir = Directory.systemTemp.createTempSync('cupox_fs_err_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      // Create a regular file where `<cache>/updates` directory would be created
+      // so `updatesDir.createSync(recursive: true)` deterministically throws FileSystemException.
+      final blockingFile = File('${tempDir.path}/updates')..writeAsStringSync('not_a_dir');
+      expect(blockingFile.existsSync(), isTrue);
+
+      final validSha = CupoSha256.hashBytes(utf8.encode('APK'));
+      final service = UpdateService(
+        currentVersion: '1.0.20',
+        textFetcher: (_) async => jsonEncode({
+          'version': '1.0.21',
+          'tag': 'v1.0.21',
+          'assets': [
+            {
+              'name': 'CupO-X-v1.0.21-android-arm64_v8a.apk',
+              'sha256': validSha,
+              'size': 3,
+              'url':
+                  'https://github.com/kbykb/CupO-X/releases/download/v1.0.21/CupO-X-v1.0.21-android-arm64_v8a.apk',
+            },
+          ],
+        }),
+      );
+      await service.checkForUpdate();
+
+      final outcome = await service.downloadAndInstallAndroidUpdate(
+        cacheDirectory: tempDir,
+        abiOverride: 'arm64-v8a',
+      );
+      expect(outcome.ok, isFalse);
+      expect(outcome.status, UpdateActionStatus.error);
+      expect(outcome.message, contains('存储空间不足'));
+      // Critical invariant: isBusy & status must NEVER stay stuck at verifying/true!
+      expect(service.isBusy, isFalse);
+      expect(service.status, UpdateActionStatus.error);
+    });
   });
 
   group('v1.0.20 Red-Team Hardening (GBK live, per-line headers, pipe headers, 8MB LanPush, TV Live OSD & failover)', () {
@@ -5663,6 +5704,11 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
       expect(bigTxt.length, greaterThan(LiveEngine.backgroundParseThresholdChars));
       final bigParsed = await engine.parseValidatedAsync(bigTxt);
       expect(bigParsed.channelCount, 4500);
+
+      // Pure static entrypoints work directly without instantiating LiveEngine/Dio
+      final staticParsed = LiveEngine.parseValidatedStatic(playlist);
+      expect(staticParsed.channelCount, 1);
+      expect(staticParsed.groups.single.channels.single.name, 'CCTV-1 综合,高清');
     });
 
     test('LanPushServer raises cap to 8MB and serves GB18030 ArrayBuffer file decoder in Web UI', () async {
@@ -5686,8 +5732,48 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
       }, _DirectLoopbackHttpOverrides());
     });
 
-    test('LiveChannelNavigator routes OSD focus traversal, Back-to-hide OSD, error card keys, and anti-loop multi-line failover', () {
-      // OSD visible -> arrows/select/enter pass through to OSD pills, Escape hides OSD
+    test('LiveChannelNavigator routes OSD focus traversal, initial 3.5s OK-opens-drawer, Back-to-hide OSD, error card keys, and anti-loop multi-line failover', () {
+      // Initial 3.5s auto-OSD visible while focus is still on player root
+      // (`focusedOnOsdChild == false`): OK/Enter/Left MUST still open drawer,
+      // Up/Down zap channels, and Right hands focus into OSD controls!
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.select,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          osdVisible: true,
+        ),
+        LiveRemoteAction.openDrawer,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.enter,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          osdVisible: true,
+        ),
+        LiveRemoteAction.openDrawer,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.arrowUp,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          osdVisible: true,
+        ),
+        LiveRemoteAction.zapPrev,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.arrowRight,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          osdVisible: true,
+        ),
+        LiveRemoteAction.toggleOsd,
+      );
+
+      // Focus INSIDE OSD (`focusedOnOsdChild == true`) -> arrows/select/enter pass through to OSD pills, Escape hides OSD
       for (final key in const [
         LogicalKeyboardKey.arrowLeft,
         LogicalKeyboardKey.arrowRight,
@@ -5700,7 +5786,7 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
           LiveChannelNavigator.routeLiveKey(
             key,
             drawerOpen: false,
-            focusedOnOsdChild: false,
+            focusedOnOsdChild: true,
             osdVisible: true,
           ),
           LiveRemoteAction.ignored,

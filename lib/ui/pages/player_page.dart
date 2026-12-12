@@ -136,6 +136,7 @@ class _PlayerPageState extends State<PlayerPage> {
   String _errorMessage = '';
   bool _needsCloudAuth = false;
   bool _showOsd = true;
+  bool _osdChildFocused = false;
   String _centerHudHint = '';
 
   // Dolby Vision dual-engine (Apple native AVPlayerLayer EDR + cross-platform GPU shader)
@@ -742,6 +743,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Future<void> _togglePlayOrPause() async {
+    _liveConnectWatchdog?.cancel();
     if (_isNativeEdrActive) {
       try {
         await _nativeEdrChannel.invokeMethod<void>(_isPlaying ? 'pause' : 'play');
@@ -795,8 +797,11 @@ class _PlayerPageState extends State<PlayerPage> {
   ///      variant directly (`upstreamUrl` + `upstreamHeaders`) once.
   ///   2. If direct playback also fails and a fallback quality variant exists
   ///      (e.g. `4K 流畅` / `2K` / `超清` HLS), switch automatically with a light HUD hint.
-  bool _tryAutoFallbackOnError(String err) {
+  bool _tryAutoFallbackOnError(String err, {bool fromOpenCatch = false}) {
     if (widget.isLiveMode) {
+      // Ignore asynchronous duplicate mpv errors while actively switching
+      // live lines or channels so a stale error never kills the new line.
+      if (_isResolving && !fromOpenCatch) return true;
       final ch = _currentLiveChannel;
       if (ch == null || ch.urls.length <= 1) return false;
       final currentIdx = _liveLineIndex.clamp(0, ch.urls.length - 1);
@@ -1309,7 +1314,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     } catch (e) {
       if (!mounted || seq != _loadSeq) return;
-      if (_tryAutoFallbackOnError(e.toString())) {
+      if (_tryAutoFallbackOnError(e.toString(), fromOpenCatch: true)) {
         return;
       }
       setState(() {
@@ -1500,10 +1505,16 @@ class _PlayerPageState extends State<PlayerPage> {
       delta: delta,
     );
     if (next == null) return;
+    // Immediately invalidate any in-flight live load / timeout watchdog so a
+    // previous dead line cannot fire during the 180ms zap debounce window and
+    // cross-talk into the newly selected channel.
+    _liveConnectWatchdog?.cancel();
+    _loadSeq++;
     setState(() {
       _liveGroupIndex = next.groupIndex;
       _liveChannelIndex = next.channelIndex;
       _liveLineIndex = 0;
+      _errorMessage = '';
     });
     _showHudHint(next.hudLabel);
     _liveZapDebouncer.schedule(() {
@@ -1541,7 +1552,16 @@ class _PlayerPageState extends State<PlayerPage> {
           _showLiveChannelDrawer();
           return KeyEventResult.handled;
         case LiveRemoteAction.toggleOsd:
-          _toggleOsd(focusOsdOnOpen: true);
+          if (_showOsd && !focusedOnOsdChild) {
+            // OSD is already visible (e.g. initial 3.5s banner) while focus is
+            // still on the player root: hand focus straight into the OSD bar.
+            _scheduleOsdAutoHide();
+            if (_osdAspectFocusNode.canRequestFocus) {
+              _osdAspectFocusNode.requestFocus();
+            }
+          } else {
+            _toggleOsd(focusOsdOnOpen: true);
+          }
           return KeyEventResult.handled;
         case LiveRemoteAction.hideOsd:
           _hideOsdAndRestoreFocus();
@@ -2181,7 +2201,11 @@ class _PlayerPageState extends State<PlayerPage> {
                               onSelect: () {
                                 Navigator.of(ctx).pop();
                                 if (!mounted) return;
-                                setState(() => _liveLineIndex = i);
+                                _liveConnectWatchdog?.cancel();
+                                setState(() {
+                                  _liveLineIndex = i;
+                                  _errorMessage = '';
+                                });
                                 _loadCurrentLiveChannel();
                               },
                             ),
@@ -2203,12 +2227,14 @@ class _PlayerPageState extends State<PlayerPage> {
                             autofocus: selected,
                             onTap: () {
                               _liveZapDebouncer.cancel();
+                              _liveConnectWatchdog?.cancel();
                               Navigator.of(ctx).pop();
                               if (!mounted) return;
                               setState(() {
                                 _liveGroupIndex = activeGroupIdx;
                                 _liveChannelIndex = idx;
                                 _liveLineIndex = 0;
+                                _errorMessage = '';
                               });
                               _loadCurrentLiveChannel();
                             },
@@ -2310,7 +2336,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Widget build(BuildContext context) {
     final screenW = MediaQuery.sizeOf(context).width;
     final interceptBackToHideLiveOsd =
-        widget.isLiveMode && _showOsd && _errorMessage.isEmpty;
+        widget.isLiveMode && _showOsd && _osdChildFocused && _errorMessage.isEmpty;
 
     return PopScope(
       canPop: !interceptBackToHideLiveOsd,
@@ -2551,19 +2577,28 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
 
               // Cinema OSD Overlay
-              ExcludeFocus(
-                excluding: !_showOsd,
-                child: IgnorePointer(
-                  ignoring: !_showOsd,
-                  child: AnimatedOpacity(
-                    opacity: _showOsd ? 1.0 : 0.0,
-                    duration: const Duration(milliseconds: 220),
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        _buildTopBar(),
-                        _buildBottomBar(),
-                      ],
+              Focus(
+                canRequestFocus: false,
+                skipTraversal: true,
+                onFocusChange: (hasFocus) {
+                  if (_osdChildFocused != hasFocus && mounted) {
+                    setState(() => _osdChildFocused = hasFocus);
+                  }
+                },
+                child: ExcludeFocus(
+                  excluding: !_showOsd,
+                  child: IgnorePointer(
+                    ignoring: !_showOsd,
+                    child: AnimatedOpacity(
+                      opacity: _showOsd ? 1.0 : 0.0,
+                      duration: const Duration(milliseconds: 220),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          _buildTopBar(),
+                          _buildBottomBar(),
+                        ],
+                      ),
                     ),
                   ),
                 ),

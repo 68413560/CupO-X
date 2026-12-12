@@ -182,7 +182,7 @@ abstract final class LiveChannelNavigator {
       return LiveRemoteAction.ignored;
     }
 
-    if (osdVisible || focusedOnOsdChild) {
+    if (focusedOnOsdChild) {
       if (key == LogicalKeyboardKey.channelUp) return LiveRemoteAction.zapPrev;
       if (key == LogicalKeyboardKey.channelDown) {
         return LiveRemoteAction.zapNext;
