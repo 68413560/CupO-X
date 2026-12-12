@@ -62,6 +62,7 @@ Future<void> main() async {
   }
 
   unawaited(sourceManager.loadHome());
+  unawaited(sourceManager.updateService.checkForUpdate(silent: true));
 
   if (bootstrap.isEnabled) {
     unawaited(

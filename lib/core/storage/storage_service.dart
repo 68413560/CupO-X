@@ -40,6 +40,8 @@ class StorageService {
   static const String _kHardwareDecode = 'cupox.player.hardware_decode';
   static const String _kDefaultSpeed = 'cupox.player.default_speed';
   static const String _kAspectRatioMode = 'cupox.player.aspect_ratio_mode';
+  static const String _kLiveAutoPlayOnEnter = 'cupox.live.auto_play_on_enter';
+  static const String _kLastLiveChannelJson = 'cupox.live.last_channel_json';
 
   SharedPreferences? _prefs;
   Directory? _supportDir;
@@ -187,7 +189,7 @@ class StorageService {
     if (!file.existsSync()) {
       throw FileSystemException('本地直播源文件不存在', file.path);
     }
-    return file.readAsString();
+    return file.readAsStringSync();
   }
 
   /// Removes a persisted `local://pushed_lives/...` file if it exists.
@@ -455,6 +457,51 @@ class StorageService {
 
   Future<void> setAspectRatioMode(String mode) async {
     await _requirePrefs.setString(_kAspectRatioMode, mode.trim());
+  }
+
+  /// Whether entering the Live tab automatically opens playback for the last
+  /// watched (or first) live channel. Defaults to `true`.
+  bool get liveAutoPlayOnEnter =>
+      _requirePrefs.getBool(_kLiveAutoPlayOnEnter) ?? true;
+
+  Future<void> setLiveAutoPlayOnEnter(bool enabled) async {
+    await _requirePrefs.setBool(_kLiveAutoPlayOnEnter, enabled);
+  }
+
+  ({String sourceUrl, String groupName, String channelName})?
+      getLastLiveChannel() {
+    final raw = _requirePrefs.getString(_kLastLiveChannelJson);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final channelName = (decoded['channelName'] ?? '').toString().trim();
+      if (channelName.isEmpty) return null;
+      return (
+        sourceUrl: (decoded['sourceUrl'] ?? '').toString().trim(),
+        groupName: (decoded['groupName'] ?? '').toString().trim(),
+        channelName: channelName,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> setLastLiveChannel({
+    required String sourceUrl,
+    required String groupName,
+    required String channelName,
+  }) async {
+    final ch = channelName.trim();
+    if (ch.isEmpty) return;
+    await _requirePrefs.setString(
+      _kLastLiveChannelJson,
+      jsonEncode({
+        'sourceUrl': sourceUrl.trim(),
+        'groupName': groupName.trim(),
+        'channelName': ch,
+      }),
+    );
   }
 
   // ---------------------------------------------------------------------------

@@ -10,6 +10,7 @@ import '../models/playback_models.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
+import '../update/update_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
@@ -36,6 +37,7 @@ class SourceManager extends ChangeNotifier {
     MediaMetaService? mediaMetaService,
     DoubanDiscoveryEngine? doubanDiscoveryEngine,
     PinyinSuggestService? pinyinSuggestService,
+    UpdateService? updateService,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _panResolver = panResolver ??
@@ -57,6 +59,7 @@ class SourceManager extends ChangeNotifier {
         doubanDiscoveryEngine ?? DoubanDiscoveryEngine(httpClient: _http);
     _pinyinSuggest =
         pinyinSuggestService ?? PinyinSuggestService(httpClient: _http);
+    _updateService = updateService ?? UpdateService();
   }
 
   final StorageService storage;
@@ -69,6 +72,7 @@ class SourceManager extends ChangeNotifier {
   late final MediaMetaService _mediaMetaService;
   late final DoubanDiscoveryEngine _doubanDiscovery;
   late final PinyinSuggestService _pinyinSuggest;
+  late final UpdateService _updateService;
 
   List<SiteConfig> _sites = const [];
   List<LiveSourceConfig> _liveSources = const [];
@@ -85,6 +89,7 @@ class SourceManager extends ChangeNotifier {
   MediaMetaService get mediaMetaService => _mediaMetaService;
   SubscriptionLoader get subscriptionLoader => _subscriptionLoader;
   PinyinSuggestService get pinyinSuggest => _pinyinSuggest;
+  UpdateService get updateService => _updateService;
 
   List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
 

@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:io' show Platform;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -7,9 +9,11 @@ import 'package:qr_flutter/qr_flutter.dart';
 import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
+import '../../core/player/player_aspect_mode.dart';
 import '../../core/sources/lan_push_server.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/storage/storage_service.dart';
+import '../../core/update/update_service.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/lan_push_qr_dialog.dart';
 import '../widgets/tv_focusable.dart';
@@ -57,12 +61,14 @@ class _SettingsPageState extends State<SettingsPage> {
       _loadAsyncStatuses();
     }
     widget.sourceManager.addListener(_onManagerChanged);
+    widget.sourceManager.updateService.addListener(_onManagerChanged);
     FocusManager.instance.addListener(_onGlobalFocusChanged);
   }
 
   @override
   void dispose() {
     FocusManager.instance.removeListener(_onGlobalFocusChanged);
+    widget.sourceManager.updateService.removeListener(_onManagerChanged);
     widget.sourceManager.removeListener(_onManagerChanged);
     _settingsRootFocus.dispose();
     _subUrlController.dispose();
@@ -905,6 +911,16 @@ class _SettingsPageState extends State<SettingsPage> {
                         if (mounted) setState(() {});
                       },
                     ),
+                    const SizedBox(height: 8),
+                    _TvSwitchTile(
+                      key: const ValueKey('settings_live_autoplay_switch'),
+                      title: '进入直播页自动开播（续播上次频道，返回后留在列表）',
+                      value: initialized ? storage.liveAutoPlayOnEnter : true,
+                      onChanged: (v) async {
+                        await storage.setLiveAutoPlayOnEnter(v);
+                        if (mounted) setState(() {});
+                      },
+                    ),
                     const SizedBox(height: 10),
                     Row(
                       crossAxisAlignment: CrossAxisAlignment.center,
@@ -969,16 +985,11 @@ class _SettingsPageState extends State<SettingsPage> {
                               runSpacing: 8,
                               alignment: WrapAlignment.end,
                               children: [
-                                for (final mode in const [
-                                  ('fit', '适应'),
-                                  ('cover', '铺满'),
-                                  ('16:9', '16:9'),
-                                  ('4:3', '4:3'),
-                                ])
+                                for (final spec in PlayerAspectSpec.cycleOrder)
                                   CupoFocusPill(
-                                    label: mode.$2,
+                                    label: spec.shortLabel,
                                     selected: initialized &&
-                                        storage.aspectRatioMode == mode.$1,
+                                        storage.aspectRatioMode == spec.id,
                                     fontSize: 12,
                                     borderRadius: 10,
                                     backgroundColor: CupoColors.surfaceElevated,
@@ -987,7 +998,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       vertical: 6,
                                     ),
                                     onSelect: () async {
-                                      await storage.setAspectRatioMode(mode.$1);
+                                      await storage.setAspectRatioMode(spec.id);
                                       if (mounted) setState(() {});
                                     },
                                   ),
@@ -998,24 +1009,7 @@ class _SettingsPageState extends State<SettingsPage> {
                       ],
                     ),
                     const Divider(height: 28, color: CupoColors.hairline),
-                    const Row(
-                      children: [
-                        CupoBrandMark(logoSize: 28, fontSize: 16),
-                        SizedBox(width: 12),
-                        Expanded(
-                          child: Text(
-                            'CupO-X v1.0.18 · 跨平台原生 4K 影院',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            textAlign: TextAlign.end,
-                            style: TextStyle(
-                              color: CupoColors.textSecondary,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                        ),
-                      ],
-                    ),
+                    _buildAboutAndUpdateCard(),
                   ],
                 ),
               ),
@@ -1024,6 +1018,245 @@ class _SettingsPageState extends State<SettingsPage> {
         ),
       ),
     ),
+    );
+  }
+
+  Future<void> _handleCheckUpdate() async {
+    final updateService = widget.sourceManager.updateService;
+    await updateService.checkForUpdate(silent: false);
+    if (!mounted) return;
+    if (updateService.statusMessage.isNotEmpty) {
+      _toast(updateService.statusMessage);
+    }
+  }
+
+  Future<void> _handleInstallOrOpenUpdate() async {
+    final updateService = widget.sourceManager.updateService;
+    if (!kIsWeb && Platform.isAndroid) {
+      final outcome = await updateService.downloadAndInstallAndroidUpdate();
+      if (!mounted) return;
+      _toast(outcome.message);
+      return;
+    }
+
+    final url = updateService.latestRelease?.releaseUrl ??
+        UpdateService.releasesPageUrl;
+    final opened = await updateService.openReleasePage(url);
+    if (!mounted) return;
+    if (opened) {
+      _toast('已在浏览器打开最新版下载页');
+    } else {
+      await Clipboard.setData(ClipboardData(text: url));
+      _toast('已复制更新链接：$url');
+    }
+  }
+
+  Widget _buildAboutAndUpdateCard() {
+    final updater = widget.sourceManager.updateService;
+    final latest = updater.latestRelease;
+    final isAndroid = !kIsWeb && Platform.isAndroid;
+    final showProgress = updater.status == UpdateActionStatus.downloading ||
+        updater.status == UpdateActionStatus.verifying;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const CupoBrandMark(logoSize: 28, fontSize: 16),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                'CupO-X v${updater.currentVersion} · 跨平台原生 4K 影院',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                textAlign: TextAlign.end,
+                style: const TextStyle(
+                  color: CupoColors.textSecondary,
+                  fontSize: 12.5,
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 14),
+        Container(
+          key: const ValueKey('settings_about_update_card'),
+          width: double.infinity,
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: CupoColors.surfaceElevated,
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: updater.hasUpdate
+                  ? CupoColors.red.withValues(alpha: 0.55)
+                  : CupoColors.hairline,
+            ),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    updater.hasUpdate
+                        ? Icons.system_update_rounded
+                        : Icons.verified_outlined,
+                    size: 18,
+                    color: updater.hasUpdate
+                        ? CupoColors.red
+                        : CupoColors.textSecondary,
+                  ),
+                  const SizedBox(width: 8),
+                  const Text(
+                    '关于与更新',
+                    style: TextStyle(
+                      color: CupoColors.textPrimary,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  if (updater.hasUpdate && latest != null)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: CupoColors.red,
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        '新版 v${latest.version}',
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  const Spacer(),
+                  if (updater.activeChannelLabel.isNotEmpty)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        updater.activeChannelLabel,
+                        style: const TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Text(
+                updater.statusMessage.isNotEmpty
+                    ? updater.statusMessage
+                    : '当前版本 v${updater.currentVersion} · 支持国内多镜像加速检测与 SHA-256 校验更新',
+                style: const TextStyle(
+                  color: CupoColors.textSecondary,
+                  fontSize: 12.5,
+                  height: 1.45,
+                ),
+              ),
+              if (updater.hasUpdate &&
+                  latest != null &&
+                  latest.notes.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: CupoColors.surface,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: CupoColors.hairline),
+                  ),
+                  child: Text(
+                    latest.notes,
+                    maxLines: 5,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: CupoColors.textMuted,
+                      fontSize: 12,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+              if (showProgress) ...[
+                const SizedBox(height: 10),
+                LinearProgressIndicator(
+                  value: updater.status == UpdateActionStatus.verifying
+                      ? null
+                      : updater.downloadProgress.clamp(0.0, 1.0),
+                  color: CupoColors.red,
+                  backgroundColor: Colors.white.withValues(alpha: 0.12),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  updater.status == UpdateActionStatus.verifying
+                      ? '正在校验安装包 SHA-256 完整性...'
+                      : '下载进度 ${(updater.downloadProgress * 100).round()}%'
+                          '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
+                  style: const TextStyle(
+                    color: CupoColors.textMuted,
+                    fontSize: 11.5,
+                    fontFeatures: [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    key: const ValueKey('settings_check_update_btn'),
+                    onPressed: updater.isBusy ? null : _handleCheckUpdate,
+                    icon: updater.status == UpdateActionStatus.checking
+                        ? const SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: CupoColors.red,
+                            ),
+                          )
+                        : const Icon(Icons.refresh_rounded, size: 17),
+                    label: const Text('检查更新'),
+                  ),
+                  if (updater.hasUpdate)
+                    FilledButton.icon(
+                      key: const ValueKey('settings_install_update_btn'),
+                      onPressed:
+                          updater.isBusy ? null : _handleInstallOrOpenUpdate,
+                      icon: Icon(
+                        isAndroid
+                            ? Icons.download_for_offline_rounded
+                            : Icons.open_in_new_rounded,
+                        size: 17,
+                      ),
+                      label: Text(
+                        updater.status == UpdateActionStatus.permissionRequired
+                            ? '已授权，立即安装'
+                            : (isAndroid ? '立即更新' : '前往下载新版'),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -1222,6 +1455,7 @@ class _TvQuickActionTile extends StatelessWidget {
 
 class _TvSwitchTile extends StatelessWidget {
   const _TvSwitchTile({
+    super.key,
     required this.title,
     this.subtitle,
     required this.value,

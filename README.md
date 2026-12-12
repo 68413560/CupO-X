@@ -48,11 +48,11 @@ CupO-X 是 [CupO](https://github.com/kbykb/CupO) 家族的现代全平台统一�
 
 | 平台 | 安装包 | 说明 |
 | --- | --- | --- |
-| **macOS (Apple Silicon)** | `CupO-X-v1.0.18-macos-arm64.dmg` | 拖入「应用程序」即可使用（首次运行若提示未公证，右键选择打开或在系统设置中放行） |
-| **Windows (x64)** | `CupO-X-v1.0.18-windows-x64.zip` | 便携免安装版，解压后直接运行 `CupO-X.exe` |
-| **iPhone / iPad (iOS)** | `CupO-X-v1.0.18-ios-unsigned.ipa` | 纯净无签名 IPA，可使用自签工具（如 LCSign / AltStore / TrollStore）安装 |
-| **Android 手机 / 64 位 TV** | `CupO-X-v1.0.18-android-arm64_v8a.apk` | 独立包名 `com.cupo.x`，自带电视桌面横幅，可与 `CupO` 并存 |
-| **Android 32 位兼容** | `CupO-X-v1.0.18-android-armeabi_v7a.apk` | 适用于 32 位 Android 设备 |
+| **macOS (Apple Silicon)** | `CupO-X-v1.0.19-macos-arm64.dmg` | 拖入「应用程序」即可使用（首次运行若提示未公证，右键选择打开或在系统设置中放行） |
+| **Windows (x64)** | `CupO-X-v1.0.19-windows-x64.zip` | 便携免安装版，解压后直接运行 `CupO-X.exe` |
+| **iPhone / iPad (iOS)** | `CupO-X-v1.0.19-ios-unsigned.ipa` | 纯净无签名 IPA，可使用自签工具（如 LCSign / AltStore / TrollStore）安装 |
+| **Android 手机 / 64 位 TV** | `CupO-X-v1.0.19-android-arm64_v8a.apk` | 独立包名 `com.cupo.x`，自带电视桌面横幅，可与 `CupO` 并存 |
+| **Android 32 位兼容** | `CupO-X-v1.0.19-android-armeabi_v7a.apk` | 适用于 32 位 Android 设备 |
 
 - **空壳说明**：CupO-X 为纯本地播放器与界面壳，不内置、不提供任何影视或直播源；首次使用请在「设置」通过订阅链接、粘贴 JSON 或手机扫码局域网推送导入配置，或扫码绑定个人网盘。
 

@@ -2,23 +2,28 @@ package com.cupo.cupo_x
 
 import android.app.UiModeManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import androidx.core.content.FileProvider
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 import kotlin.math.roundToInt
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val DEVICE_CHANNEL = "com.cupo.x/device"
         private const val PLAYER_CONTROLS_CHANNEL = "com.cupo.x/player_controls"
+        private const val UPDATER_CHANNEL = "com.cupo.x/updater"
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -56,6 +61,106 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, UPDATER_CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "getPrimaryAbi" -> {
+                        val abi = Build.SUPPORTED_ABIS.firstOrNull() ?: ""
+                        result.success(abi)
+                    }
+                    "canRequestPackageInstalls" -> {
+                        val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            packageManager.canRequestPackageInstalls()
+                        } else {
+                            true
+                        }
+                        result.success(allowed)
+                    }
+                    "openUnknownSourcesSettings" -> {
+                        openUnknownSourcesSettings()
+                        result.success(true)
+                    }
+                    "installApk" -> {
+                        val path = (call.argument<String>("path") ?: "").trim()
+                        result.success(installApkFile(path))
+                    }
+                    "openUrl" -> {
+                        val url = (call.argument<String>("url") ?: "").trim()
+                        result.success(openExternalUrl(url))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+    }
+
+    private fun openUnknownSourcesSettings() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:$packageName")
+            ).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+        } catch (_: Throwable) {
+            // Fallback to general app details if OEM TV lacks unknown-sources intent.
+            try {
+                val fallback = Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                ).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(fallback)
+            } catch (_: Throwable) {
+                // Ignore if device blocks settings intents.
+            }
+        }
+    }
+
+    private fun installApkFile(path: String): String {
+        if (path.isEmpty()) return "invalid_path"
+        val apkFile = File(path)
+        if (!apkFile.isFile) return "file_not_found"
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            !packageManager.canRequestPackageInstalls()
+        ) {
+            openUnknownSourcesSettings()
+            return "permission_required"
+        }
+
+        return try {
+            val uri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                apkFile
+            )
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(intent)
+            "launched"
+        } catch (e: Throwable) {
+            "error:${e.message ?: "unknown"}"
+        }
+    }
+
+    private fun openExternalUrl(url: String): Boolean {
+        if (url.isEmpty()) return false
+        return try {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(intent)
+            true
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun readScreenBrightness(): Double {

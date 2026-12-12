@@ -1,8 +1,48 @@
+import java.io.File
+import java.io.FileInputStream
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     // The Flutter Gradle Plugin must be applied after the Android and Kotlin Gradle plugins.
     id("dev.flutter.flutter-gradle-plugin")
 }
+
+val releaseSigningProps = Properties().apply {
+    val envPath = System.getenv("ANDROID_KEYSTORE_PATH")?.trim().orEmpty()
+    val envStorePass = System.getenv("ANDROID_KEYSTORE_PASSWORD")?.trim().orEmpty()
+    val envAlias = System.getenv("ANDROID_KEY_ALIAS")?.trim().orEmpty()
+    val envKeyPass = System.getenv("ANDROID_KEY_PASSWORD")?.trim().orEmpty()
+    if (envPath.isNotEmpty() && envStorePass.isNotEmpty() && envAlias.isNotEmpty() && envKeyPass.isNotEmpty()) {
+        setProperty("storeFile", envPath)
+        setProperty("storePassword", envStorePass)
+        setProperty("keyAlias", envAlias)
+        setProperty("keyPassword", envKeyPass)
+    } else {
+        val candidateFiles = listOf(
+            rootProject.file("key.properties"),
+            File(System.getProperty("user.home"), ".local/share/cupo-x-signing/key.properties"),
+        )
+        val propsFile = candidateFiles.firstOrNull { it.isFile }
+        if (propsFile != null) {
+            FileInputStream(propsFile).use { load(it) }
+        }
+    }
+}
+
+val releaseKeystoreFile: File? = releaseSigningProps.getProperty("storeFile")
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?.let { path ->
+        val f = File(path)
+        if (f.isAbsolute) f else rootProject.file(path)
+    }
+    ?.takeIf { it.isFile }
+
+val hasReleaseSigning = releaseKeystoreFile != null &&
+    !releaseSigningProps.getProperty("storePassword").isNullOrBlank() &&
+    !releaseSigningProps.getProperty("keyAlias").isNullOrBlank() &&
+    !releaseSigningProps.getProperty("keyPassword").isNullOrBlank()
 
 android {
     namespace = "com.cupo.cupo_x"
@@ -29,10 +69,27 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseKeystoreFile
+                storePassword = releaseSigningProps.getProperty("storePassword")
+                keyAlias = releaseSigningProps.getProperty("keyAlias")
+                keyPassword = releaseSigningProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // Signing with the debug keys for local release distribution.
-            signingConfig = signingConfigs.getByName("debug")
+            // Uses permanent release keystore when configured via CI secrets or
+            // local ~/.local/share/cupo-x-signing/key.properties; falls back
+            // gracefully to debug signing for open-source community builds.
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

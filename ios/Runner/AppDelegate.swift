@@ -7,6 +7,7 @@ import UIKit
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private var nativeEdrController: CupoNativeEdrController?
   private var playerControlsController: CupoPlayerControlsController?
+  private var updaterChannel: FlutterMethodChannel?
 
   override func application(
     _ application: UIApplication,
@@ -31,6 +32,28 @@ import UIKit
       self.playerControlsController = CupoPlayerControlsController(
         messenger: controlsRegistrar.messenger()
       )
+    }
+
+    if let updaterRegistrar = engineBridge.pluginRegistry.registrar(forPlugin: "CupoUpdaterPlugin") {
+      let channel = FlutterMethodChannel(
+        name: "com.cupo.x/updater",
+        binaryMessenger: updaterRegistrar.messenger()
+      )
+      channel.setMethodCallHandler { call, result in
+        if call.method == "openUrl",
+           let args = call.arguments as? [String: Any],
+           let raw = args["url"] as? String,
+           let url = URL(string: raw) {
+          DispatchQueue.main.async {
+            UIApplication.shared.open(url, options: [:]) { ok in
+              result(ok)
+            }
+          }
+        } else {
+          result(FlutterMethodNotImplemented)
+        }
+      }
+      self.updaterChannel = channel
     }
   }
 }
@@ -179,7 +202,14 @@ private final class CupoNativeEdrController: NSObject {
       result(nil)
     case "setVideoGravity":
       let mode = (args?["mode"] as? String) ?? "fit"
-      currentGravity = (mode == "cover") ? .resizeAspectFill : .resizeAspect
+      switch mode {
+      case "cover":
+        currentGravity = .resizeAspectFill
+      case "fill":
+        currentGravity = .resize
+      default:
+        currentGravity = .resizeAspect
+      }
       attachedLayer?.videoGravity = currentGravity
       result(nil)
     case "dispose":

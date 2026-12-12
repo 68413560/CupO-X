@@ -133,6 +133,7 @@ class _CupoShellState extends State<CupoShell> {
     CupoFocusNavigationTracker.ensureInitialized();
     _syncRailFocusLock();
     widget.sourceManager.addListener(_onManagerChanged);
+    widget.sourceManager.updateService.addListener(_onUpdateChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _focusContentFirst();
     });
@@ -155,6 +156,7 @@ class _CupoShellState extends State<CupoShell> {
     _tabFocusTimer?.cancel();
     _exitPromptTimer?.cancel();
     widget.sourceManager.removeListener(_onManagerChanged);
+    widget.sourceManager.updateService.removeListener(_onUpdateChanged);
     for (final node in _railItemNodes) {
       node.dispose();
     }
@@ -162,6 +164,11 @@ class _CupoShellState extends State<CupoShell> {
     _railScopeNode.dispose();
     _contentScopeNode.dispose();
     super.dispose();
+  }
+
+  void _onUpdateChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
   void _onManagerChanged() {
@@ -812,6 +819,7 @@ class _CupoShellState extends State<CupoShell> {
       ),
       LivePage(
         sourceManager: widget.sourceManager,
+        isActiveTab: _selectedIndex == 4,
         onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
       ),
       SettingsPage(
@@ -986,6 +994,9 @@ class _CupoShellState extends State<CupoShell> {
                                 itemBuilder: (_, idx) {
                                   final dest = _destinations[idx];
                                   final selected = idx == _selectedIndex;
+                                  final showDot = idx == 5 &&
+                                      widget.sourceManager.updateService
+                                          .hasUpdate;
                                   return _RailNavTile(
                                     focusNode: _railItemNodes[idx],
                                     canRequestFocus: _railFocusable,
@@ -996,6 +1007,7 @@ class _CupoShellState extends State<CupoShell> {
                                     label: dest.label,
                                     selected: selected,
                                     expanded: _railExpanded,
+                                    showBadgeDot: showDot,
                                     onFocusGained: () =>
                                         _scheduleTabAutoSwitch(idx),
                                     onTap: () => _selectTab(
@@ -1140,6 +1152,8 @@ class _CupoShellState extends State<CupoShell> {
                             : _destinations[i].icon,
                         label: _destinations[i].label,
                         selected: i == _selectedIndex,
+                        showBadgeDot: i == 5 &&
+                            widget.sourceManager.updateService.hasUpdate,
                         onTap: () => _selectTab(i),
                       ),
                   ],
@@ -1165,6 +1179,7 @@ class _RailNavTile extends StatefulWidget {
     required this.onTap,
     this.onFocusGained,
     this.accentIconColor,
+    this.showBadgeDot = false,
   });
 
   final FocusNode focusNode;
@@ -1177,6 +1192,7 @@ class _RailNavTile extends StatefulWidget {
   final VoidCallback onTap;
   final VoidCallback? onFocusGained;
   final Color? accentIconColor;
+  final bool showBadgeDot;
 
   @override
   State<_RailNavTile> createState() => _RailNavTileState();
@@ -1244,15 +1260,34 @@ class _RailNavTileState extends State<_RailNavTile> {
                         ? MainAxisAlignment.start
                         : MainAxisAlignment.center,
                     children: [
-                      Icon(
-                        widget.icon,
-                        size: 22,
-                        color: widget.selected
-                            ? CupoColors.red
-                            : (_focused
-                                ? Colors.white
-                                : (widget.accentIconColor ??
-                                    CupoColors.textSecondary)),
+                      Stack(
+                        clipBehavior: Clip.none,
+                        children: [
+                          Icon(
+                            widget.icon,
+                            size: 22,
+                            color: widget.selected
+                                ? CupoColors.red
+                                : (_focused
+                                    ? Colors.white
+                                    : (widget.accentIconColor ??
+                                        CupoColors.textSecondary)),
+                          ),
+                          if (widget.showBadgeDot)
+                            Positioned(
+                              right: -2,
+                              top: -2,
+                              child: Container(
+                                key: const ValueKey('settings_update_dot'),
+                                width: 8,
+                                height: 8,
+                                decoration: const BoxDecoration(
+                                  color: CupoColors.red,
+                                  shape: BoxShape.circle,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                       if (showLabel) ...[
                         const SizedBox(width: 14),
@@ -1291,12 +1326,14 @@ class _MobileBottomItem extends StatelessWidget {
     required this.label,
     required this.selected,
     required this.onTap,
+    this.showBadgeDot = false,
   });
 
   final IconData icon;
   final String label;
   final bool selected;
   final VoidCallback onTap;
+  final bool showBadgeDot;
 
   @override
   Widget build(BuildContext context) {
@@ -1306,10 +1343,29 @@ class _MobileBottomItem extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(
-              icon,
-              size: 22,
-              color: selected ? CupoColors.red : CupoColors.textSecondary,
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Icon(
+                  icon,
+                  size: 22,
+                  color: selected ? CupoColors.red : CupoColors.textSecondary,
+                ),
+                if (showBadgeDot)
+                  Positioned(
+                    right: -3,
+                    top: -2,
+                    child: Container(
+                      key: const ValueKey('settings_update_dot'),
+                      width: 8,
+                      height: 8,
+                      decoration: const BoxDecoration(
+                        color: CupoColors.red,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                  ),
+              ],
             ),
             const SizedBox(height: 3),
             Text(

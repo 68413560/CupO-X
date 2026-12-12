@@ -14,6 +14,8 @@ import '../../core/models/live_models.dart';
 import '../../core/models/playback_models.dart' hide SubtitleTrack;
 import '../../core/models/vod_item.dart';
 import '../../core/player/dovi_p5_shader.dart';
+import '../../core/player/live_channel_navigator.dart';
+import '../../core/player/player_aspect_mode.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -35,7 +37,8 @@ class PlayerPage extends StatefulWidget {
   })  : liveGroups = const [],
         initialLiveGroupIndex = 0,
         initialLiveChannelIndex = 0,
-        initialLiveLineIndex = 0;
+        initialLiveLineIndex = 0,
+        liveSourceUrl = '';
 
   const PlayerPage.live({
     super.key,
@@ -44,6 +47,7 @@ class PlayerPage extends StatefulWidget {
     this.initialLiveGroupIndex = 0,
     this.initialLiveChannelIndex = 0,
     this.initialLiveLineIndex = 0,
+    this.liveSourceUrl = '',
   })  : vod = null,
         initialRouteIndex = 0,
         initialEpisodeIndex = 0,
@@ -61,6 +65,7 @@ class PlayerPage extends StatefulWidget {
   final int initialLiveGroupIndex;
   final int initialLiveChannelIndex;
   final int initialLiveLineIndex;
+  final String liveSourceUrl;
 
   bool get isLiveMode => vod == null;
 
@@ -70,15 +75,10 @@ class PlayerPage extends StatefulWidget {
 
 class _PlayerPageState extends State<PlayerPage> {
   static const List<double> _speedOptions = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
-  static const List<({String id, String label})> _aspectOptions = [
-    (id: 'fit', label: '适应'),
-    (id: 'cover', label: '铺满'),
-    (id: '16:9', label: '16:9'),
-    (id: '4:3', label: '4:3'),
-  ];
 
   late final Player _player;
   late final VideoController _videoController;
+  final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode();
 
   final List<StreamSubscription<dynamic>> _subs = [];
@@ -104,6 +104,7 @@ class _PlayerPageState extends State<PlayerPage> {
   late int _liveGroupIndex;
   late int _liveChannelIndex;
   late int _liveLineIndex;
+  bool _isLiveDrawerOpen = false;
 
   // Playback telemetry
   bool _isPlaying = false;
@@ -220,6 +221,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (platform is! NativePlayer) return;
 
       final hwdec = hardwareDecode ? 'auto-safe' : 'no';
+      final spec = _aspectSpec;
       final properties = <String, String>{
         'cache': 'yes',
         'cache-secs': '60',
@@ -231,6 +233,9 @@ class _PlayerPageState extends State<PlayerPage> {
             'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
         'hwdec': hwdec,
         'hr-seek': 'no',
+        'video-aspect-override': spec.mpvAspectOverride,
+        'keepaspect': spec.mpvKeepAspect,
+        'panscan': spec.mpvPanscan,
       };
 
       for (final entry in properties.entries) {
@@ -506,7 +511,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     try {
       await _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
-        'mode': _aspectMode == 'cover' ? 'cover' : 'fit',
+        'mode': _aspectSpec.appleVideoGravity,
       });
       await _nativeEdrChannel.invokeMethod<void>('open', {
         'url': streamUrl,
@@ -1211,6 +1216,18 @@ class _PlayerPageState extends State<PlayerPage> {
 
     final lineIdx = _liveLineIndex.clamp(0, ch.urls.length - 1);
     final url = ch.urls[lineIdx];
+    final currentGroup = widget.liveGroups.isNotEmpty
+        ? widget.liveGroups[_liveGroupIndex.clamp(0, widget.liveGroups.length - 1)]
+        : null;
+    if (currentGroup != null && widget.sourceManager.storage.isInitialized) {
+      unawaited(
+        widget.sourceManager.storage.setLastLiveChannel(
+          sourceUrl: widget.liveSourceUrl,
+          groupName: currentGroup.name,
+          channelName: ch.name,
+        ),
+      );
+    }
     setState(() {
       _isResolving = true;
       _errorMessage = '';
@@ -1354,6 +1371,23 @@ class _PlayerPageState extends State<PlayerPage> {
     _wakeOsd();
   }
 
+  void _zapLiveChannel(int delta) {
+    final next = LiveChannelNavigator.step(
+      widget.liveGroups,
+      groupIndex: _liveGroupIndex,
+      channelIndex: _liveChannelIndex,
+      delta: delta,
+    );
+    if (next == null) return;
+    setState(() {
+      _liveGroupIndex = next.groupIndex;
+      _liveChannelIndex = next.channelIndex;
+      _liveLineIndex = 0;
+    });
+    _showHudHint(next.hudLabel);
+    unawaited(_loadCurrentLiveChannel());
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
@@ -1363,6 +1397,46 @@ class _PlayerPageState extends State<PlayerPage> {
     final focusedOnOsdChild = _showOsd &&
         FocusManager.instance.primaryFocus != null &&
         FocusManager.instance.primaryFocus != _keyboardFocusNode;
+
+    if (widget.isLiveMode) {
+      final action = LiveChannelNavigator.routeLiveKey(
+        key,
+        drawerOpen: _isLiveDrawerOpen,
+        focusedOnOsdChild: focusedOnOsdChild,
+      );
+      switch (action) {
+        case LiveRemoteAction.zapPrev:
+          _zapLiveChannel(-1);
+          return KeyEventResult.handled;
+        case LiveRemoteAction.zapNext:
+          _zapLiveChannel(1);
+          return KeyEventResult.handled;
+        case LiveRemoteAction.openDrawer:
+          _showLiveChannelDrawer();
+          return KeyEventResult.handled;
+        case LiveRemoteAction.toggleOsd:
+          _toggleOsd();
+          return KeyEventResult.handled;
+        case LiveRemoteAction.playPause:
+          unawaited(_togglePlayOrPause());
+          _showHudHint(_isPlaying ? '暂停' : '播放');
+          _wakeOsd();
+          return KeyEventResult.handled;
+        case LiveRemoteAction.back:
+          if (_isDesktop && _isDesktopFullscreen) {
+            _toggleDesktopFullscreen();
+          } else {
+            Navigator.of(context).maybePop();
+          }
+          return KeyEventResult.handled;
+        case LiveRemoteAction.ignored:
+          if (focusedOnOsdChild) {
+            _scheduleOsdAutoHide();
+          }
+          return KeyEventResult.ignored;
+      }
+    }
+
     if (focusedOnOsdChild &&
         (key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight ||
@@ -1762,17 +1836,44 @@ class _PlayerPageState extends State<PlayerPage> {
     return '';
   }
 
-  void _cycleAspectRatio() {
-    final idx = _aspectOptions.indexWhere((e) => e.id == _aspectMode);
-    final next = _aspectOptions[(idx + 1) % _aspectOptions.length];
-    setState(() => _aspectMode = next.id);
-    if (_isNativeEdrActive) {
-      unawaited(
-        _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
-          'mode': next.id == 'cover' ? 'cover' : 'fit',
-        }).catchError((_) {}),
-      );
+  void _syncVideoViewAspectParameters(PlayerAspectSpec spec) {
+    final videoState = _videoKey.currentState;
+    if (videoState == null) return;
+    final current = videoState.videoViewParametersNotifier.value;
+    final next = PlayerAspectSpec.buildVideoViewParameters(current, spec);
+    if (next != current) {
+      videoState.videoViewParametersNotifier.value = next;
     }
+  }
+
+  Future<void> _applyAspectToUnderlyingEngines(PlayerAspectSpec spec) async {
+    if (_isNativeEdrActive) {
+      try {
+        await _nativeEdrChannel.invokeMethod<void>('setVideoGravity', {
+          'mode': spec.appleVideoGravity,
+        });
+      } catch (_) {}
+      return;
+    }
+    final platform = _player.platform;
+    if (platform is NativePlayer) {
+      await PlayerAspectSpec.applyToMpv(platform.setProperty, spec);
+    }
+  }
+
+  void _cycleAspectRatio() {
+    final next = PlayerAspectSpec.nextOf(_aspectMode);
+    setState(() => _aspectMode = next.id);
+    // Run after VideoState.didUpdateWidget's own post-frame callback so we
+    // explicitly reset aspectRatio back to null (bypassing media_kit_video's
+    // VideoViewParameters.copyWith null-coalescing bug).
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      Future<void>.microtask(() {
+        if (!mounted) return;
+        _syncVideoViewAspectParameters(_aspectSpec);
+      });
+    });
+    unawaited(_applyAspectToUnderlyingEngines(next));
     _showHudHint('画面：${next.label}');
     _wakeOsd();
   }
@@ -1866,133 +1967,172 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  void _showLiveChannelDrawer() {
-    if (widget.liveGroups.isEmpty) return;
-    final safeGroupIdx = _liveGroupIndex.clamp(0, widget.liveGroups.length - 1);
-    final group = widget.liveGroups[safeGroupIdx];
+  Future<void> _showLiveChannelDrawer() async {
+    if (widget.liveGroups.isEmpty || _isLiveDrawerOpen) return;
+    _isLiveDrawerOpen = true;
+    var activeGroupIdx = _liveGroupIndex.clamp(0, widget.liveGroups.length - 1);
     final currentChannel = _currentLiveChannel;
 
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      isScrollControlled: true,
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.6,
-        maxChildSize: 0.85,
-        builder: (_, scrollCtrl) => Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '切台与换线 · ${group.name}',
-                style: const TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              if (currentChannel != null && currentChannel.urls.length > 1) ...[
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        isScrollControlled: true,
+        builder: (ctx) => StatefulBuilder(
+          builder: (ctx, setSheetState) {
+            final group = widget.liveGroups[activeGroupIdx];
+            return DraggableScrollableSheet(
+              expand: false,
+              initialChildSize: 0.65,
+              maxChildSize: 0.85,
+              builder: (_, scrollCtrl) => Padding(
+                padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    for (var i = 0; i < currentChannel.urls.length; i++)
-                      ChoiceChip(
-                        label: Text('线路 ${i + 1}'),
-                        selected: i == _liveLineIndex,
-                        selectedColor: CupoColors.red,
-                        backgroundColor: CupoColors.surfaceElevated,
-                        labelStyle: TextStyle(
-                          color: i == _liveLineIndex
-                              ? Colors.white
-                              : CupoColors.textPrimary,
-                          fontSize: 12,
+                    Text(
+                      '切台与换线 · ${group.name}',
+                      style: const TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (widget.liveGroups.length > 1) ...[
+                      const SizedBox(height: 10),
+                      SizedBox(
+                        height: 36,
+                        child: ListView.separated(
+                          scrollDirection: Axis.horizontal,
+                          itemCount: widget.liveGroups.length,
+                          separatorBuilder: (_, _) => const SizedBox(width: 8),
+                          itemBuilder: (_, gIdx) {
+                            final g = widget.liveGroups[gIdx];
+                            final selected = gIdx == activeGroupIdx;
+                            return ChoiceChip(
+                              label: Text('${g.name} (${g.channels.length})'),
+                              selected: selected,
+                              selectedColor: CupoColors.red,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              labelStyle: TextStyle(
+                                color: selected
+                                    ? Colors.white
+                                    : CupoColors.textPrimary,
+                                fontSize: 12,
+                              ),
+                              onSelected: (_) =>
+                                  setSheetState(() => activeGroupIdx = gIdx),
+                            );
+                          },
                         ),
-                        onSelected: (_) {
-                          Navigator.of(ctx).pop();
-                          if (!mounted) return;
-                          setState(() => _liveLineIndex = i);
-                          _loadCurrentLiveChannel();
+                      ),
+                    ],
+                    if (currentChannel != null &&
+                        currentChannel.urls.length > 1) ...[
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (var i = 0; i < currentChannel.urls.length; i++)
+                            ChoiceChip(
+                              label: Text('线路 ${i + 1}'),
+                              selected: i == _liveLineIndex,
+                              selectedColor: CupoColors.red,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              labelStyle: TextStyle(
+                                color: i == _liveLineIndex
+                                    ? Colors.white
+                                    : CupoColors.textPrimary,
+                                fontSize: 12,
+                              ),
+                              onSelected: (_) {
+                                Navigator.of(ctx).pop();
+                                if (!mounted) return;
+                                setState(() => _liveLineIndex = i);
+                                _loadCurrentLiveChannel();
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 14),
+                    Expanded(
+                      child: ListView.separated(
+                        controller: scrollCtrl,
+                        itemCount: group.channels.length,
+                        separatorBuilder: (_, _) => const SizedBox(height: 6),
+                        itemBuilder: (_, idx) {
+                          final ch = group.channels[idx];
+                          final selected = activeGroupIdx == _liveGroupIndex &&
+                              idx == _liveChannelIndex;
+                          return ListTile(
+                            dense: true,
+                            autofocus: selected,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                            tileColor: selected
+                                ? CupoColors.red.withValues(alpha: 0.2)
+                                : CupoColors.surfaceElevated,
+                            title: Text(
+                              ch.name,
+                              style: TextStyle(
+                                color: selected
+                                    ? Colors.white
+                                    : CupoColors.textPrimary,
+                                fontWeight: selected
+                                    ? FontWeight.w700
+                                    : FontWeight.w500,
+                              ),
+                            ),
+                            trailing: Text(
+                              '${ch.urls.length} 线',
+                              style: const TextStyle(
+                                color: CupoColors.textSecondary,
+                                fontSize: 12,
+                              ),
+                            ),
+                            onTap: () {
+                              Navigator.of(ctx).pop();
+                              if (!mounted) return;
+                              setState(() {
+                                _liveGroupIndex = activeGroupIdx;
+                                _liveChannelIndex = idx;
+                                _liveLineIndex = 0;
+                              });
+                              _loadCurrentLiveChannel();
+                            },
+                          );
                         },
                       ),
+                    ),
                   ],
                 ),
-              ],
-              const SizedBox(height: 14),
-              Expanded(
-                child: ListView.separated(
-                  controller: scrollCtrl,
-                  itemCount: group.channels.length,
-                  separatorBuilder: (_, _) => const SizedBox(height: 6),
-                  itemBuilder: (_, idx) {
-                    final ch = group.channels[idx];
-                    final selected = idx == _liveChannelIndex;
-                    return ListTile(
-                      dense: true,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
-                      ),
-                      tileColor: selected
-                          ? CupoColors.red.withValues(alpha: 0.2)
-                          : CupoColors.surfaceElevated,
-                      title: Text(
-                        ch.name,
-                        style: TextStyle(
-                          color:
-                              selected ? Colors.white : CupoColors.textPrimary,
-                          fontWeight:
-                              selected ? FontWeight.w700 : FontWeight.w500,
-                        ),
-                      ),
-                      trailing: Text(
-                        '${ch.urls.length} 线',
-                        style: const TextStyle(
-                          color: CupoColors.textSecondary,
-                          fontSize: 12,
-                        ),
-                      ),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        if (!mounted) return;
-                        setState(() {
-                          _liveChannelIndex = idx;
-                          _liveLineIndex = 0;
-                        });
-                        _loadCurrentLiveChannel();
-                      },
-                    );
-                  },
-                ),
               ),
-            ],
-          ),
+            );
+          },
         ),
-      ),
-    );
+      );
+    } finally {
+      _isLiveDrawerOpen = false;
+      if (mounted) {
+        _keyboardFocusNode.requestFocus();
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------
   // Build
   // ---------------------------------------------------------------------------
 
-  BoxFit get _videoBoxFit =>
-      _aspectMode == 'cover' ? BoxFit.cover : BoxFit.contain;
+  PlayerAspectSpec get _aspectSpec => PlayerAspectSpec.fromId(_aspectMode);
 
-  double? get _videoAspectRatio => switch (_aspectMode) {
-        '16:9' => 16 / 9,
-        '4:3' => 4 / 3,
-        _ => null,
-      };
+  BoxFit get _videoBoxFit => _aspectSpec.fit;
 
-  String get _aspectLabel => _aspectOptions
-      .firstWhere(
-        (e) => e.id == _aspectMode,
-        orElse: () => _aspectOptions.first,
-      )
-      .label;
+  double? get _videoAspectRatio => _aspectSpec.aspectRatio;
+
+  String get _aspectLabel => _aspectSpec.shortLabel;
 
   @override
   Widget build(BuildContext context) {
@@ -2014,6 +2154,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 child: _isNativeEdrActive
                     ? _buildNativeAppleEdrSurface()
                     : Video(
+                        key: _videoKey,
                         controller: _videoController,
                         controls: NoVideoControls,
                         fit: _videoBoxFit,

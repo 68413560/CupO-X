@@ -184,8 +184,28 @@ jobs:
       - name: Install dependencies
         run: flutter pub get
 
+      - name: Decode permanent Android Release keystore (when configured)
+        env:
+          ANDROID_KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ANDROID_KEYSTORE_B64:-}" ]; then
+            KS_PATH="${RUNNER_TEMP}/cupo-x-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            chmod 600 "$KS_PATH"
+            echo "ANDROID_KEYSTORE_PATH=${KS_PATH}" >> "$GITHUB_ENV"
+          fi
+
       - name: Build split-ABI Android Release APKs
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: flutter build apk --release --split-per-abi
+
+      - name: Cleanup temporary Android keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/cupo-x-release.jks"
 
       - name: Collect ABI release APKs
         run: |
@@ -219,15 +239,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (for pubspec version metadata)
+        uses: actions/checkout@v4
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-artifacts
           merge-multiple: true
 
-      - name: Verify artifacts and generate SHA256SUMS.txt
+      - name: Verify artifacts and generate SHA256SUMS.txt + latest.json
         run: |
           set -euo pipefail
+          PUBSPEC_PATH="$(pwd)/pubspec.yaml"
           cd release-artifacts
           EXPECTED_FILES=(
             "CupO-X-${RELEASE_TAG}-windows-x64.zip"
@@ -240,8 +264,41 @@ jobs:
             test -f "$f" || { echo "Missing expected artifact: $f" >&2; exit 1; }
           done
           sha256sum "${EXPECTED_FILES[@]}" > SHA256SUMS.txt
+          python3 - "$PUBSPEC_PATH" "$RELEASE_TAG" "$GITHUB_REPOSITORY" << 'PYEOF'
+          import datetime, json, os, re, sys
+          pubspec_path, tag, repo = sys.argv[1], sys.argv[2], sys.argv[3]
+          pubspec = open(pubspec_path, encoding='utf-8').read()
+          m = re.search(r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)(?:\+([0-9]+))?', pubspec, re.M)
+          version = m.group(1) if m else tag.lstrip('vV')
+          build = int(m.group(2)) if (m and m.group(2)) else 0
+          sha_map = {}
+          for line in open('SHA256SUMS.txt', encoding='utf-8'):
+              parts = line.strip().split()
+              if len(parts) >= 2:
+                  sha_map[parts[1].lstrip('*')] = parts[0].lower()
+          assets = []
+          for name, digest in sha_map.items():
+              assets.append({
+                  'name': name,
+                  'sha256': digest,
+                  'size': os.path.getsize(name),
+                  'url': f'https://github.com/{repo}/releases/download/{tag}/{name}',
+              })
+          manifest = {
+              'version': version,
+              'build': build,
+              'tag': tag,
+              'publishedAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+              'releaseUrl': f'https://github.com/{repo}/releases/tag/{tag}',
+              'notes': f'CupO-X {tag} 跨平台正式版本，支持 Android/TV 应用内覆盖更新与 SHA-256 校验。',
+              'assets': assets,
+          }
+          with open('latest.json', 'w', encoding='utf-8') as f:
+              json.dump(manifest, f, ensure_ascii=False, separators=(',', ':'))
+          PYEOF
           ls -lh
           cat SHA256SUMS.txt
+          cat latest.json
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -255,3 +312,4 @@ jobs:
             release-artifacts/CupO-X-*-android-arm64_v8a.apk
             release-artifacts/CupO-X-*-android-armeabi_v7a.apk
             release-artifacts/SHA256SUMS.txt
+            release-artifacts/latest.json

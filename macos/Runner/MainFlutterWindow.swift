@@ -162,7 +162,14 @@ private final class CupoMacNativeEdrController: NSObject {
       result(nil)
     case "setVideoGravity":
       let mode = (args?["mode"] as? String) ?? "fit"
-      currentGravity = (mode == "cover") ? .resizeAspectFill : .resizeAspect
+      switch mode {
+      case "cover":
+        currentGravity = .resizeAspectFill
+      case "fill":
+        currentGravity = .resize
+      default:
+        currentGravity = .resizeAspect
+      }
       attachedLayer?.videoGravity = currentGravity
       result(nil)
     case "dispose":

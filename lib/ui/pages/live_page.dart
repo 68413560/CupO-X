@@ -1,24 +1,39 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
 import '../../core/models/live_models.dart';
 import '../../core/models/site_config.dart';
+import '../../core/player/live_channel_navigator.dart';
 import '../../core/sources/source_manager.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/lan_push_qr_dialog.dart';
 import '../widgets/tv_focusable.dart';
 import 'player_page.dart';
 
+typedef LivePlayerLauncher = Future<void> Function(
+  List<LiveGroup> groups,
+  int groupIndex,
+  int channelIndex,
+  String sourceUrl,
+);
+
 /// Live TV Page: source selector, group bar, multi-line channel grid, and
-/// direct entry into `PlayerPage.live` with in-player channel/line switching.
+/// direct entry into `PlayerPage.live` with automatic first-visit playback
+/// (with anti-loop guard on back) and in-player remote channel/line switching.
 class LivePage extends StatefulWidget {
   const LivePage({
     super.key,
     required this.sourceManager,
     required this.onGoSettings,
+    this.isActiveTab = false,
+    this.onOpenLivePlayer,
   });
 
   final SourceManager sourceManager;
   final VoidCallback onGoSettings;
+  final bool isActiveTab;
+  final LivePlayerLauncher? onOpenLivePlayer;
 
   @override
   State<LivePage> createState() => _LivePageState();
@@ -30,6 +45,9 @@ class _LivePageState extends State<LivePage> {
   int _requestSeq = 0;
   int _loadedRevision = -1;
   bool _isLoading = false;
+  bool _autoPlayArmedForVisit = false;
+  bool _isPlayerRouteOpen = false;
+  bool _didRestoreInitialSource = false;
   String _error = '';
   List<LiveGroup> _groups = const [];
   String _loadedUrl = '';
@@ -37,8 +55,23 @@ class _LivePageState extends State<LivePage> {
   @override
   void initState() {
     super.initState();
+    _autoPlayArmedForVisit = widget.isActiveTab;
     widget.sourceManager.addListener(_onManagerChanged);
     _syncAndLoad();
+  }
+
+  @override
+  void didUpdateWidget(covariant LivePage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!oldWidget.isActiveTab && widget.isActiveTab) {
+      // User just navigated into the Live tab from another tab: arm one-shot
+      // auto-play for this visit.
+      _autoPlayArmedForVisit = true;
+      _maybeAutoPlayOnEnter();
+    } else if (oldWidget.isActiveTab && !widget.isActiveTab) {
+      // Leaving Live tab disarms pending auto-play until next entry.
+      _autoPlayArmedForVisit = false;
+    }
   }
 
   @override
@@ -68,6 +101,16 @@ class _LivePageState extends State<LivePage> {
     }
 
     var targetIdx = _selectedSourceIndex.clamp(0, sources.length - 1);
+    if (!_didRestoreInitialSource && widget.sourceManager.storage.isInitialized) {
+      _didRestoreInitialSource = true;
+      final last = widget.sourceManager.storage.getLastLiveChannel();
+      if (last != null && last.sourceUrl.isNotEmpty) {
+        final savedIdx = sources.indexWhere((s) => s.url == last.sourceUrl);
+        if (savedIdx >= 0) {
+          targetIdx = savedIdx;
+        }
+      }
+    }
     final revisionChanged = rev != _loadedRevision;
     if (revisionChanged) {
       final latestUrl = widget.sourceManager.lastImportedLiveUrl;
@@ -118,6 +161,7 @@ class _LivePageState extends State<LivePage> {
         _groups = groups;
         _isLoading = false;
       });
+      _maybeAutoPlayOnEnter();
     } catch (e) {
       if (!mounted || seq != _requestSeq) return;
       setState(() {
@@ -128,17 +172,80 @@ class _LivePageState extends State<LivePage> {
     }
   }
 
-  void _openLivePlayer(int groupIndex, int channelIndex) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => PlayerPage.live(
-          sourceManager: widget.sourceManager,
-          liveGroups: _groups,
-          initialLiveGroupIndex: groupIndex,
-          initialLiveChannelIndex: channelIndex,
-        ),
-      ),
+  void _maybeAutoPlayOnEnter() {
+    if (!mounted ||
+        !widget.isActiveTab ||
+        !_autoPlayArmedForVisit ||
+        _isPlayerRouteOpen ||
+        _isLoading ||
+        _groups.isEmpty) {
+      return;
+    }
+    final storage = widget.sourceManager.storage;
+    if (!storage.isInitialized || !storage.liveAutoPlayOnEnter) {
+      _autoPlayArmedForVisit = false;
+      return;
+    }
+
+    final last = storage.getLastLiveChannel();
+    final target = LiveChannelNavigator.resolveInitialChannel(
+      _groups,
+      preferredGroupName: last?.groupName ?? '',
+      preferredChannelName: last?.channelName ?? '',
     );
+    if (target == null) return;
+
+    // Disarm immediately BEFORE pushing so pressing Back from PlayerPage
+    // stays peacefully on the channel grid instead of re-entering in a loop.
+    _autoPlayArmedForVisit = false;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !widget.isActiveTab || _isPlayerRouteOpen) return;
+      unawaited(_openLivePlayer(target.groupIndex, target.channelIndex));
+    });
+  }
+
+  Future<void> _openLivePlayer(int groupIndex, int channelIndex) async {
+    if (_isPlayerRouteOpen || _groups.isEmpty) return;
+    _isPlayerRouteOpen = true;
+    _autoPlayArmedForVisit = false;
+
+    final safeGroupIdx = groupIndex.clamp(0, _groups.length - 1);
+    final group = _groups[safeGroupIdx];
+    if (group.channels.isNotEmpty) {
+      final safeChIdx = channelIndex.clamp(0, group.channels.length - 1);
+      final ch = group.channels[safeChIdx];
+      if (widget.sourceManager.storage.isInitialized) {
+        unawaited(
+          widget.sourceManager.storage.setLastLiveChannel(
+            sourceUrl: _loadedUrl,
+            groupName: group.name,
+            channelName: ch.name,
+          ),
+        );
+      }
+      try {
+        final launcher = widget.onOpenLivePlayer;
+        if (launcher != null) {
+          await launcher(_groups, safeGroupIdx, safeChIdx, _loadedUrl);
+        } else if (mounted) {
+          await Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => PlayerPage.live(
+                sourceManager: widget.sourceManager,
+                liveGroups: _groups,
+                initialLiveGroupIndex: safeGroupIdx,
+                initialLiveChannelIndex: safeChIdx,
+                liveSourceUrl: _loadedUrl,
+              ),
+            ),
+          );
+        }
+      } finally {
+        _isPlayerRouteOpen = false;
+      }
+    } else {
+      _isPlayerRouteOpen = false;
+    }
   }
 
   @override

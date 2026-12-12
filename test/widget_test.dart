@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -6,6 +7,7 @@ import 'package:cupo_x/core/cloud/baidu_drive.dart';
 import 'package:cupo_x/core/cloud/pan_resolver.dart';
 import 'package:cupo_x/core/cloud/quark_drive.dart';
 import 'package:cupo_x/core/metadata/media_meta_service.dart';
+import 'package:cupo_x/core/models/live_models.dart';
 import 'package:cupo_x/core/models/media_meta.dart';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
@@ -18,6 +20,7 @@ import 'package:cupo_x/core/sources/pan_site_engine.dart';
 import 'package:cupo_x/core/sources/pinyin_suggest_service.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:cupo_x/core/update/update_service.dart';
 import 'package:cupo_x/core/utils/device_profile.dart';
 import 'package:cupo_x/core/utils/http_client.dart';
 import 'package:cupo_x/core/utils/title_cleaner.dart';
@@ -167,7 +170,7 @@ void main() {
     expect(find.text('TV / 快捷操作'), findsOneWidget);
     expect(find.text('站源与订阅'), findsOneWidget);
     expect(find.text('网盘绑定 (夸克 / UC / 百度)'), findsOneWidget);
-    expect(find.text('CupO-X v1.0.18 · 跨平台原生 4K 影院'), findsOneWidget);
+    expect(find.text('CupO-X v1.0.19 · 跨平台原生 4K 影院'), findsOneWidget);
   });
 
   testWidgets('CupoXApp renders mobile bottom bar on narrow screen',
@@ -2478,6 +2481,168 @@ http://127.0.0.1/live/cctv6.m3u8
       calls.where((c) => c.method == 'setBrightness').length,
       setCountBeforeRace,
     );
+  });
+
+  testWidgets(
+      'LivePage auto-plays last watched channel on first entry, stays on list after Back (no loop), and re-arms only after leaving & re-entering tab',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_live_auto_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+    final manager = SourceManager(storage: storage);
+    await manager.init();
+
+    const sampleM3u = '''
+#EXTM3U
+#EXTINF:-1 group-title="央视",CCTV-1
+http://127.0.0.1/live/cctv1.m3u8
+#EXTINF:-1 group-title="央视",CCTV-6
+http://127.0.0.1/live/cctv6.m3u8
+''';
+    await tester.runAsync(() async {
+      final imported = await manager.importLivePlaylistText(
+        sampleM3u,
+        name: '家庭直播',
+      );
+      await storage.setLastLiveChannel(
+        sourceUrl: imported.source.url,
+        groupName: '央视',
+        channelName: 'CCTV-6',
+      );
+    });
+
+    final launched = <({int groupIndex, int channelIndex, String channelName})>[];
+    Completer<void>? activePlayerRoute;
+
+    Future<void> launchMockPlayer(
+      List<LiveGroup> groups,
+      int gIdx,
+      int cIdx,
+      String sourceUrl,
+    ) {
+      launched.add((
+        groupIndex: gIdx,
+        channelIndex: cIdx,
+        channelName: groups[gIdx].channels[cIdx].name,
+      ));
+      activePlayerRoute = Completer<void>();
+      return activePlayerRoute!.future;
+    }
+
+    Widget buildHost(bool isActive) => MaterialApp(
+          theme: CupoTheme.build(),
+          home: Scaffold(
+            body: LivePage(
+              sourceManager: manager,
+              isActiveTab: isActive,
+              onGoSettings: () {},
+              onOpenLivePlayer: launchMockPlayer,
+            ),
+          ),
+        );
+
+    // 1. Entering Live tab directly auto-plays saved last channel (CCTV-6).
+    await tester.pumpWidget(buildHost(true));
+    await tester.runAsync(() async {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+    });
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('CCTV-1'), findsOneWidget);
+    expect(launched, hasLength(1));
+    expect(launched.single.channelName, 'CCTV-6');
+
+    // 2. User presses Back from PlayerPage -> returns to Live channel list without looping!
+    activePlayerRoute!.complete();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(launched, hasLength(1));
+    expect(find.text('CCTV-1'), findsOneWidget);
+
+    // 3. Switching away to another tab and coming back re-arms auto-play cleanly.
+    await tester.pumpWidget(buildHost(false));
+    await tester.pump();
+    await tester.pumpWidget(buildHost(true));
+    await tester.pump();
+    await tester.pump();
+    expect(launched, hasLength(2));
+    activePlayerRoute!.complete();
+    await tester.pump();
+
+    // 4. Disabling liveAutoPlayOnEnter prevents auto-play on next tab entry.
+    await storage.setLiveAutoPlayOnEnter(false);
+    await tester.pumpWidget(buildHost(false));
+    await tester.pump();
+    await tester.pumpWidget(buildHost(true));
+    await tester.pump();
+    await tester.pump();
+    expect(launched, hasLength(2));
+  });
+
+  testWidgets(
+      'CupoShell lights red dot on Settings when silent update check finds newer release and SettingsPage displays update card',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupox_update_ui_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+
+    final storage = StorageService(supportDirectory: tempDir);
+    await storage.init();
+
+    final updater = UpdateService(
+      currentVersion: '1.0.19',
+      textFetcher: (_) async => jsonEncode({
+        'version': '1.0.20',
+        'build': 21,
+        'tag': 'v1.0.20',
+        'notes': '新版本带来更快直播起播与画幅记忆',
+        'assets': [
+          {
+            'name': 'CupO-X-v1.0.20-android-arm64_v8a.apk',
+            'sha256':
+                'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+            'size': 1024,
+            'url':
+                'https://github.com/kbykb/CupO-X/releases/download/v1.0.20/CupO-X-v1.0.20-android-arm64_v8a.apk',
+          },
+        ],
+      }),
+    );
+
+    final manager = SourceManager(
+      storage: storage,
+      updateService: updater,
+    );
+    await manager.init();
+
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: manager));
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('settings_update_dot')), findsNothing);
+
+    await tester.runAsync(() => updater.checkForUpdate(silent: true));
+    await tester.pump();
+
+    // Red dot appears on Settings nav icon in CupoShell without interrupting dialog!
+    expect(find.byKey(const ValueKey('settings_update_dot')), findsOneWidget);
+
+    // Navigate to Settings and verify About & Update card renders new version + channel
+    await tester.tap(find.text('导入订阅'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(find.byKey(const ValueKey('settings_about_update_card')), findsOneWidget);
+    expect(find.text('新版 v1.0.20'), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings_check_update_btn')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings_install_update_btn')), findsOneWidget);
   });
 }
 

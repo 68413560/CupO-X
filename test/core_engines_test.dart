@@ -11,12 +11,18 @@ import 'package:cupo_x/core/cloud/pan_resolver.dart';
 import 'package:cupo_x/core/cloud/quark_drive.dart';
 import 'package:cupo_x/core/cloud/uc_drive.dart';
 import 'package:cupo_x/core/metadata/media_meta_service.dart';
+import 'package:cupo_x/core/models/live_models.dart';
 import 'package:cupo_x/core/models/media_meta.dart';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
 import 'package:cupo_x/core/player/dovi_p5_shader.dart';
+import 'package:cupo_x/core/player/live_channel_navigator.dart';
+import 'package:cupo_x/core/player/player_aspect_mode.dart';
 import 'package:cupo_x/core/player/player_device_controls.dart';
+import 'package:cupo_x/core/update/update_service.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:media_kit_video/media_kit_video.dart';
 import 'package:cupo_x/core/sources/cms_source_engine.dart';
 import 'package:cupo_x/core/sources/default_subscription_bootstrap.dart';
 import 'package:cupo_x/core/sources/douban_discovery_engine.dart';
@@ -5029,6 +5035,381 @@ CCTV-1,http://127.0.0.1/live/cctv1.m3u8
         expect(file2.existsSync(), isTrue);
         expect(manager.liveSources, hasLength(2));
       }, _DirectLoopbackHttpOverrides());
+    });
+  });
+
+  group('PlayerAspectSpec (P0 aspect ratio cycle reset)', () {
+    test('cycles fit -> cover -> fill -> 16:9 -> 4:3 -> fit and cleanly clears VideoViewParameters.aspectRatio back to null', () async {
+      final visitedIds = <String>[];
+      var current = PlayerAspectSpec.fitOriginal;
+      for (var i = 0; i < 6; i++) {
+        visitedIds.add(current.id);
+        current = PlayerAspectSpec.nextOf(current.id);
+      }
+      expect(visitedIds, ['fit', 'cover', 'fill', '16:9', '4:3', 'fit']);
+
+      // Simulate VideoState parameters going from fit -> 16:9 -> 4:3 -> fit.
+      var params = VideoViewParameters(
+        width: null,
+        height: null,
+        fit: BoxFit.contain,
+        fill: Colors.black,
+        alignment: Alignment.center,
+        aspectRatio: null,
+        filterQuality: FilterQuality.low,
+        controls: NoVideoControls,
+        subtitleViewConfiguration: const SubtitleViewConfiguration(),
+      );
+
+      params = PlayerAspectSpec.buildVideoViewParameters(
+        params,
+        PlayerAspectSpec.ratio16x9,
+      );
+      expect(params.aspectRatio, closeTo(16 / 9, 0.0001));
+      expect(params.fit, BoxFit.contain);
+
+      params = PlayerAspectSpec.buildVideoViewParameters(
+        params,
+        PlayerAspectSpec.ratio4x3,
+      );
+      expect(params.aspectRatio, closeTo(4 / 3, 0.0001));
+
+      // Cycling back to fit MUST clear aspectRatio to null (not stay stuck at 4:3!).
+      params = PlayerAspectSpec.buildVideoViewParameters(
+        params,
+        PlayerAspectSpec.fitOriginal,
+      );
+      expect(params.aspectRatio, isNull);
+      expect(params.fit, BoxFit.contain);
+
+      // Verify libmpv properties reset cleanly on cycle return to fit.
+      final mpvProps = <String, String>{};
+      Future<void> mockSetProp(String k, String v) async {
+        mpvProps[k] = v;
+      }
+
+      await PlayerAspectSpec.applyToMpv(mockSetProp, PlayerAspectSpec.stretchFullscreen);
+      expect(mpvProps['keepaspect'], 'no');
+      await PlayerAspectSpec.applyToMpv(mockSetProp, PlayerAspectSpec.ratio4x3);
+      expect(mpvProps['video-aspect-override'], '4:3');
+      await PlayerAspectSpec.applyToMpv(mockSetProp, PlayerAspectSpec.fitOriginal);
+      expect(mpvProps['video-aspect-override'], '-1');
+      expect(mpvProps['keepaspect'], 'yes');
+      expect(mpvProps['panscan'], '0');
+      expect(PlayerAspectSpec.fitOriginal.appleVideoGravity, 'fit');
+      expect(PlayerAspectSpec.coverFullscreen.appleVideoGravity, 'cover');
+      expect(PlayerAspectSpec.stretchFullscreen.appleVideoGravity, 'fill');
+    });
+  });
+
+  group('LiveChannelNavigator (TV remote zapping & drawer isolation)', () {
+    const groups = [
+      LiveGroup(
+        name: '央视',
+        channels: [
+          LiveChannel(name: 'CCTV-1', urls: ['http://a/1.m3u8']),
+          LiveChannel(name: 'CCTV-6', urls: ['http://a/6.m3u8']),
+        ],
+      ),
+      LiveGroup(
+        name: '卫视',
+        channels: [
+          LiveChannel(name: '湖南卫视', urls: ['http://a/hn.m3u8']),
+        ],
+      ),
+    ];
+
+    test('wraps seamlessly across groups on ArrowUp/ArrowDown/ChannelUp/ChannelDown and ignores keys when drawer is open', () {
+      // Wrap backward from first channel -> last channel in last group
+      final prev = LiveChannelNavigator.step(
+        groups,
+        groupIndex: 0,
+        channelIndex: 0,
+        delta: -1,
+      )!;
+      expect(prev.groupIndex, 1);
+      expect(prev.channelIndex, 0);
+      expect(prev.channel.name, '湖南卫视');
+      expect(prev.hudLabel, '03 · 湖南卫视');
+
+      // Wrap forward from last channel -> first channel
+      final next = LiveChannelNavigator.step(
+        groups,
+        groupIndex: 1,
+        channelIndex: 0,
+        delta: 1,
+      )!;
+      expect(next.groupIndex, 0);
+      expect(next.channelIndex, 0);
+      expect(next.channel.name, 'CCTV-1');
+      expect(next.hudLabel, '01 · CCTV-1');
+
+      // Preferred last channel lookup
+      final resumed = LiveChannelNavigator.resolveInitialChannel(
+        groups,
+        preferredGroupName: '央视',
+        preferredChannelName: 'CCTV-6',
+      )!;
+      expect(resumed.groupIndex, 0);
+      expect(resumed.channelIndex, 1);
+
+      // Key routing when drawer is closed
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.arrowUp,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+        ),
+        LiveRemoteAction.zapPrev,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.channelUp,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+        ),
+        LiveRemoteAction.zapPrev,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.arrowDown,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+        ),
+        LiveRemoteAction.zapNext,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.channelDown,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+        ),
+        LiveRemoteAction.zapNext,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.select,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+        ),
+        LiveRemoteAction.openDrawer,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.arrowLeft,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+        ),
+        LiveRemoteAction.openDrawer,
+      );
+
+      // Drawer open -> ALL navigation keys ignored so drawer owns D-Pad
+      for (final key in const [
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.arrowDown,
+        LogicalKeyboardKey.channelUp,
+        LogicalKeyboardKey.channelDown,
+        LogicalKeyboardKey.select,
+        LogicalKeyboardKey.enter,
+      ]) {
+        expect(
+          LiveChannelNavigator.routeLiveKey(
+            key,
+            drawerOpen: true,
+            focusedOnOsdChild: false,
+          ),
+          LiveRemoteAction.ignored,
+        );
+      }
+    });
+  });
+
+  group('UpdateService (SemVer, ABI match, multi-mirror failover & SHA-256 verification)', () {
+    test('computes NIST SHA-256, compares semver, parses latest.json & SHA256SUMS, and matches Android ABI', () {
+      expect(
+        CupoSha256.hashBytes(const []),
+        'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855',
+      );
+      expect(
+        CupoSha256.hashBytes(utf8.encode('abc')),
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      );
+
+      expect(UpdateService.isNewerVersion('1.0.19', '1.0.20'), isTrue);
+      expect(UpdateService.isNewerVersion('1.0.2', '1.0.10'), isTrue);
+      expect(UpdateService.isNewerVersion('1.0.19-beta.1', '1.0.19'), isTrue);
+      expect(UpdateService.isNewerVersion('1.0.19', 'v1.0.19+20'), isFalse);
+      expect(UpdateService.isNewerVersion('1.0.20', '1.0.19'), isFalse);
+
+      const assets = [
+        ReleaseAssetInfo(
+          name: 'CupO-X-v1.0.20-android-arm64_v8a.apk',
+          url: 'https://github.com/kbykb/CupO-X/releases/download/v1.0.20/CupO-X-v1.0.20-android-arm64_v8a.apk',
+        ),
+        ReleaseAssetInfo(
+          name: 'CupO-X-v1.0.20-android-armeabi_v7a.apk',
+          url: 'https://github.com/kbykb/CupO-X/releases/download/v1.0.20/CupO-X-v1.0.20-android-armeabi_v7a.apk',
+        ),
+      ];
+      expect(
+        UpdateService.selectAndroidApkAsset(assets, 'arm64-v8a')?.name,
+        'CupO-X-v1.0.20-android-arm64_v8a.apk',
+      );
+      expect(
+        UpdateService.selectAndroidApkAsset(assets, 'armeabi-v7a')?.name,
+        'CupO-X-v1.0.20-android-armeabi_v7a.apk',
+      );
+
+      final sums = UpdateService.parseSha256Sums(
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  CupO-X-v1.0.20-android-arm64_v8a.apk\n',
+      );
+      expect(
+        sums['CupO-X-v1.0.20-android-arm64_v8a.apk'],
+        'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad',
+      );
+    });
+
+    test('fails over across mirrors on checkForUpdate, blocks corrupted APK via SHA-256, and retries next mirror to install cleanly', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tempDir = Directory.systemTemp.createTempSync('cupox_update_test_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final validApkBytes = utf8.encode('VALID_CUPO_X_APK_BINARY_PAYLOAD');
+      final validSha = CupoSha256.hashBytes(validApkBytes);
+      final manifestJson = jsonEncode({
+        'version': '1.0.20',
+        'build': 21,
+        'tag': 'v1.0.20',
+        'notes': '支持国内多镜像应用内更新与 SHA-256 校验',
+        'assets': [
+          {
+            'name': 'CupO-X-v1.0.20-android-arm64_v8a.apk',
+            'sha256': validSha,
+            'size': validApkBytes.length,
+            'url':
+                'https://github.com/kbykb/CupO-X/releases/download/v1.0.20/CupO-X-v1.0.20-android-arm64_v8a.apk',
+          },
+        ],
+      });
+
+      final fetchedUrls = <String>[];
+      final downloadedUrls = <String>[];
+      final nativeCalls = <MethodCall>[];
+      const testChannel = MethodChannel('com.cupo.x/updater_test_1');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+        nativeCalls.add(call);
+        if (call.method == 'getPrimaryAbi') return 'arm64-v8a';
+        if (call.method == 'installApk') return 'launched';
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, null);
+      });
+
+      final service = UpdateService(
+        currentVersion: '1.0.19',
+        nativeChannel: testChannel,
+        textFetcher: (url) async {
+          fetchedUrls.add(url);
+          // Mirror 1 fails, Mirror 2 succeeds!
+          if (url.startsWith('https://gh-proxy.org/')) {
+            throw const SocketException('mirror 1 timeout');
+          }
+          if (url.startsWith('https://ghfast.top/')) {
+            return manifestJson;
+          }
+          throw StateError('unexpected fetch $url');
+        },
+        fileDownloader: (url, savePath, onProgress) async {
+          downloadedUrls.add(url);
+          if (url.startsWith('https://ghfast.top/')) {
+            // Mirror 2 returns a CORRUPTED/TAMPERED payload -> must be rejected & deleted!
+            File(savePath).writeAsBytesSync(utf8.encode('TAMPERED_GARBAGE'));
+            onProgress(16, 16);
+            return;
+          }
+          // Next mirror (gh-proxy.org) returns valid payload matching SHA-256!
+          File(savePath).writeAsBytesSync(validApkBytes);
+          onProgress(validApkBytes.length, validApkBytes.length);
+        },
+      );
+
+      final info = await service.checkForUpdate();
+      expect(info, isNotNull);
+      expect(service.hasUpdate, isTrue);
+      expect(service.latestRelease?.version, '1.0.20');
+      expect(service.activeChannelLabel, contains('ghfast'));
+      expect(fetchedUrls, hasLength(2));
+
+      final outcome = await service.downloadAndInstallAndroidUpdate(
+        cacheDirectory: tempDir,
+      );
+      expect(outcome.ok, isTrue);
+      expect(outcome.status, UpdateActionStatus.readyToInstall);
+      // Tried ghfast first (corrupted SHA -> rejected & deleted), failed over to next mirror!
+      expect(downloadedUrls.length, greaterThanOrEqualTo(2));
+      expect(downloadedUrls.first, startsWith('https://ghfast.top/'));
+      expect(
+        nativeCalls.where((c) => c.method == 'installApk'),
+        hasLength(1),
+      );
+      expect(File(outcome.apkPath).existsSync(), isTrue);
+      expect(File('${outcome.apkPath}.part').existsSync(), isFalse);
+    });
+
+    test('refuses to launch installer when every mirror fails SHA-256 verification', () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      final tempDir = Directory.systemTemp.createTempSync('cupox_update_bad_');
+      addTearDown(() => tempDir.deleteSync(recursive: true));
+
+      final expectedSha = CupoSha256.hashBytes(utf8.encode('GOOD_BYTES'));
+      final manifestJson = jsonEncode({
+        'version': '1.0.20',
+        'tag': 'v1.0.20',
+        'assets': [
+          {
+            'name': 'CupO-X-v1.0.20-android-arm64_v8a.apk',
+            'sha256': expectedSha,
+            'size': 10,
+            'url': 'https://github.com/kbykb/CupO-X/releases/download/v1.0.20/CupO-X-v1.0.20-android-arm64_v8a.apk',
+          },
+        ],
+      });
+
+      var installInvoked = false;
+      const testChannel = MethodChannel('com.cupo.x/updater_test_bad');
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+        if (call.method == 'getPrimaryAbi') return 'arm64-v8a';
+        if (call.method == 'installApk') {
+          installInvoked = true;
+          return 'launched';
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, null);
+      });
+
+      final service = UpdateService(
+        currentVersion: '1.0.19',
+        nativeChannel: testChannel,
+        textFetcher: (_) async => manifestJson,
+        fileDownloader: (_, savePath, _) async {
+          File(savePath).writeAsBytesSync(utf8.encode('BAD_BYTES'));
+        },
+      );
+
+      await service.checkForUpdate();
+      final outcome = await service.downloadAndInstallAndroidUpdate(
+        cacheDirectory: tempDir,
+      );
+      expect(outcome.ok, isFalse);
+      expect(outcome.status, UpdateActionStatus.error);
+      expect(installInvoked, isFalse);
     });
   });
 }
