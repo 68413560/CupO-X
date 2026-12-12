@@ -4961,6 +4961,75 @@ CCTV-1,http://127.0.0.1/txt/cctv1_main.m3u8#http://127.0.0.1/txt/cctv1_bak.m3u8
         expect(fileUriGroups[0].channels.single.name, 'CCTV-13');
       }, _DirectLoopbackHttpOverrides());
     });
+
+    test('loadLivePlaylist filters non-URL fake channels and overwrite subscription cleans orphaned local live files', () async {
+      await HttpOverrides.runWithHttpOverrides(() async {
+        SharedPreferences.setMockInitialValues({});
+        final tempDir = Directory.systemTemp.createTempSync('cupox_live_hygiene_');
+        addTearDown(() => tempDir.deleteSync(recursive: true));
+
+        final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+        addTearDown(() => upstream.close(force: true));
+        const mixedRemoteTxt = '''
+免责声明,#genre#
+声明,免费分享请勿倒卖
+公告,严禁商用
+央视频道,#genre#
+声明,测试失效说明
+CCTV-1,http://127.0.0.1/live/cctv1.m3u8
+''';
+        upstream.listen((req) async {
+          req.response.statusCode = HttpStatus.ok;
+          req.response.write(mixedRemoteTxt);
+          await req.response.close();
+        });
+
+        final storage = StorageService(supportDirectory: tempDir);
+        await storage.init();
+        final manager = SourceManager(storage: storage);
+        await manager.init();
+
+        // 1. Remote live source with fake `声明,非URL` rows must be filtered cleanly.
+        final remoteUrl = 'http://127.0.0.1:${upstream.port}/mixed.txt';
+        final remoteGroups = await manager.loadLivePlaylist(
+          LiveSourceConfig(name: '混合远程源', url: remoteUrl),
+        );
+        expect(remoteGroups, hasLength(1));
+        expect(remoteGroups.single.name, '央视频道');
+        expect(remoteGroups.single.channels.map((c) => c.name).toList(), ['CCTV-1']);
+
+        // 2. Local pushed TXT with fake rows must also be filtered identically.
+        final local1 = await manager.importLivePlaylistText(
+          mixedRemoteTxt,
+          name: '本地源1',
+        );
+        final local2 = await manager.importLivePlaylistText(
+          '卫视,#genre#\n湖南卫视,https://live.example.invalid/hn.m3u8\n',
+          name: '本地源2',
+        );
+        final file1 = await storage.resolveLocalLivePlaylistFile(local1.source.url);
+        final file2 = await storage.resolveLocalLivePlaylistFile(local2.source.url);
+        expect(file1.existsSync(), isTrue);
+        expect(file2.existsSync(), isTrue);
+
+        final localLoaded = await manager.loadLivePlaylist(local1.source);
+        expect(localLoaded, hasLength(1));
+        expect(localLoaded.single.channels.map((c) => c.name).toList(), ['CCTV-1']);
+
+        // 3. Overwrite subscription keeping only local2 + a remote URL -> deletes orphaned file1, keeps file2.
+        await manager.applySubscriptionResult(
+          SubscriptionImportResult(
+            lives: [
+              LiveSourceConfig(name: '远程新源', url: remoteUrl),
+              local2.source,
+            ],
+          ),
+        );
+        expect(file1.existsSync(), isFalse);
+        expect(file2.existsSync(), isTrue);
+        expect(manager.liveSources, hasLength(2));
+      }, _DirectLoopbackHttpOverrides());
+    });
   });
 }
 

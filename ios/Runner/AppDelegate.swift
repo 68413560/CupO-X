@@ -341,6 +341,12 @@ private final class CupoNativeEdrController: NSObject {
 private final class CupoPlayerControlsController: NSObject {
   private let channel: FlutterMethodChannel
   private var hiddenVolumeView: MPVolumeView?
+  private var sessionActive = false
+  private var savedSystemBrightness: CGFloat?
+  private var sessionCustomBrightness: CGFloat?
+  private var suspendedForInactive = false
+  private var willResignObserver: NSObjectProtocol?
+  private var didBecomeActiveObserver: NSObjectProtocol?
 
   init(messenger: FlutterBinaryMessenger) {
     self.channel = FlutterMethodChannel(
@@ -368,6 +374,61 @@ private final class CupoPlayerControlsController: NSObject {
   private func activeWindow() -> UIWindow? {
     guard let scene = activeWindowScene() else { return nil }
     return scene.windows.first(where: { $0.isKeyWindow }) ?? scene.windows.first
+  }
+
+  private func installLifecycleObservers() {
+    if willResignObserver == nil {
+      willResignObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.willResignActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        self?.handleWillResignActive()
+      }
+    }
+    if didBecomeActiveObserver == nil {
+      didBecomeActiveObserver = NotificationCenter.default.addObserver(
+        forName: UIApplication.didBecomeActiveNotification,
+        object: nil,
+        queue: .main
+      ) { [weak self] _ in
+        self?.handleDidBecomeActive()
+      }
+    }
+  }
+
+  private func removeLifecycleObservers() {
+    if let obs = willResignObserver {
+      NotificationCenter.default.removeObserver(obs)
+      willResignObserver = nil
+    }
+    if let obs = didBecomeActiveObserver {
+      NotificationCenter.default.removeObserver(obs)
+      didBecomeActiveObserver = nil
+    }
+  }
+
+  private func handleWillResignActive() {
+    guard sessionActive, sessionCustomBrightness != nil, !suspendedForInactive else {
+      return
+    }
+    suspendedForInactive = true
+    if let baseline = savedSystemBrightness {
+      activeScreen()?.brightness = baseline
+    }
+  }
+
+  private func handleDidBecomeActive() {
+    guard sessionActive else { return }
+    if suspendedForInactive {
+      // Capture fresh system brightness adjusted via Control Center while
+      // backgrounded; Dart's resumed handler reads this updated value before
+      // optionally re-applying the player's custom brightness.
+      if let current = activeScreen()?.brightness {
+        savedSystemBrightness = current
+      }
+      suspendedForInactive = false
+    }
   }
 
   private func ensureHiddenVolumeView() -> MPVolumeView? {
@@ -407,12 +468,30 @@ private final class CupoPlayerControlsController: NSObject {
     switch call.method {
     case "beginSession":
       DispatchQueue.main.async { [weak self] in
-        _ = self?.ensureHiddenVolumeView()
+        guard let self else {
+          result(nil)
+          return
+        }
+        self.sessionActive = true
+        self.suspendedForInactive = false
+        self.savedSystemBrightness = self.activeScreen()?.brightness
+        self.sessionCustomBrightness = nil
+        self.installLifecycleObservers()
+        _ = self.ensureHiddenVolumeView()
         result(nil)
       }
     case "endSession":
       DispatchQueue.main.async { [weak self] in
-        self?.detachHiddenVolumeView()
+        guard let self else {
+          result(nil)
+          return
+        }
+        self.sessionActive = false
+        self.suspendedForInactive = false
+        self.savedSystemBrightness = nil
+        self.sessionCustomBrightness = nil
+        self.removeLifecycleObservers()
+        self.detachHiddenVolumeView()
         result(nil)
       }
     case "getBrightness":
@@ -427,14 +506,31 @@ private final class CupoPlayerControlsController: NSObject {
       let raw = (args?["brightness"] as? NSNumber)?.doubleValue ?? 0.5
       let clamped = max(0.0, min(1.0, raw))
       DispatchQueue.main.async { [weak self] in
-        self?.activeScreen()?.brightness = CGFloat(clamped)
+        guard let self else {
+          result(nil)
+          return
+        }
+        if self.savedSystemBrightness == nil {
+          self.savedSystemBrightness = self.activeScreen()?.brightness
+        }
+        self.suspendedForInactive = false
+        self.sessionCustomBrightness = CGFloat(clamped)
+        self.activeScreen()?.brightness = CGFloat(clamped)
         result(nil)
       }
     case "resetBrightness":
       let restore = (args?["brightness"] as? NSNumber)?.doubleValue
       DispatchQueue.main.async { [weak self] in
-        if let value = restore {
-          self?.activeScreen()?.brightness = CGFloat(max(0.0, min(1.0, value)))
+        guard let self else {
+          result(nil)
+          return
+        }
+        if !self.suspendedForInactive {
+          if let value = restore {
+            self.activeScreen()?.brightness = CGFloat(max(0.0, min(1.0, value)))
+          } else if let saved = self.savedSystemBrightness {
+            self.activeScreen()?.brightness = saved
+          }
         }
         result(nil)
       }
@@ -469,7 +565,15 @@ private final class CupoPlayerControlsController: NSObject {
   }
 
   deinit {
+    let resignObs = willResignObserver
+    let activeObs = didBecomeActiveObserver
     let view = hiddenVolumeView
+    if let resignObs {
+      NotificationCenter.default.removeObserver(resignObs)
+    }
+    if let activeObs {
+      NotificationCenter.default.removeObserver(activeObs)
+    }
     if Thread.isMainThread {
       view?.removeFromSuperview()
     } else if let view {

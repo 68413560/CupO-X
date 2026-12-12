@@ -605,11 +605,10 @@ class SourceManager extends ChangeNotifier {
   }
 
   Future<List<LiveGroup>> loadLivePlaylist(LiveSourceConfig source) async {
-    if (StorageService.isLocalLiveSourceUrl(source.url)) {
-      final text = await storage.readLocalLivePlaylist(source.url);
-      return _liveEngine.parse(text);
-    }
-    return _liveEngine.fetchFromUrl(source.url);
+    final rawGroups = StorageService.isLocalLiveSourceUrl(source.url)
+        ? _liveEngine.parse(await storage.readLocalLivePlaylist(source.url))
+        : await _liveEngine.fetchFromUrl(source.url);
+    return LiveEngine.filterValidGroups(rawGroups);
   }
 
   /// Concurrent multi-site real-time aggregate search.
@@ -981,9 +980,21 @@ class SourceManager extends ChangeNotifier {
       }
     }
     if (result.lives.isNotEmpty) {
+      final previousLiveUrls = _liveSources.map((l) => l.url).toList();
+      final nextLiveUrls = result.lives.map((l) => l.url).toSet();
       _liveSources = result.lives;
+      if (_lastImportedLiveUrl.isNotEmpty &&
+          !nextLiveUrls.contains(_lastImportedLiveUrl)) {
+        _lastImportedLiveUrl = '';
+      }
       _liveSourcesRevision++;
       await storage.saveLiveSources(_liveSources);
+      for (final oldUrl in previousLiveUrls) {
+        if (StorageService.isLocalLiveSourceUrl(oldUrl) &&
+            !nextLiveUrls.contains(oldUrl)) {
+          await storage.deleteLocalLivePlaylist(oldUrl);
+        }
+      }
     }
     notifyListeners();
   }

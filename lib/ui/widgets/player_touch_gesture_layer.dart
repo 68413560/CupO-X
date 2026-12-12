@@ -73,10 +73,12 @@ class PlayerTouchGestureLayer extends StatefulWidget {
       _PlayerTouchGestureLayerState();
 }
 
-class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer> {
+class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
+    with WidgetsBindingObserver {
   bool _sessionStarted = false;
   double? _initialBrightness;
   bool _didModifyBrightness = false;
+  bool _brightnessSuspendedForBackground = false;
 
   double _currentBrightness = 0.5;
   double _currentVolume = 0.5;
@@ -99,11 +101,58 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer> {
   Timer? _hudFadeTimer;
 
   @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (!_sessionStarted && CupoDeviceProfile.isMobileTouch(context)) {
       _sessionStarted = true;
       unawaited(_initMobileSession());
+    }
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_sessionStarted) return;
+    switch (state) {
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        if (_didModifyBrightness && !_brightnessSuspendedForBackground) {
+          _brightnessSuspendedForBackground = true;
+          unawaited(
+            widget.deviceControls.resetBrightness(
+              restoreBrightness: _initialBrightness,
+            ),
+          );
+        }
+      case AppLifecycleState.resumed:
+        unawaited(_handleAppResumed());
+    }
+  }
+
+  Future<void> _handleAppResumed() async {
+    final wasSuspended = _brightnessSuspendedForBackground;
+    _brightnessSuspendedForBackground = false;
+
+    final sampled = await widget.deviceControls.getBrightness();
+    if (!mounted) return;
+    if (sampled != null) {
+      // Refresh baseline to respect any brightness changes made outside the
+      // app (e.g. Control Center / Quick Settings) while backgrounded.
+      _initialBrightness = sampled;
+      if (!_didModifyBrightness && _activeAxis != _TouchDragAxis.brightness) {
+        _currentBrightness = sampled;
+      }
+    }
+
+    if (wasSuspended && _didModifyBrightness) {
+      await widget.deviceControls.setBrightness(_currentBrightness);
     }
   }
 
@@ -151,9 +200,10 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _hudFadeTimer?.cancel();
     if (_sessionStarted) {
-      if (_didModifyBrightness) {
+      if (_didModifyBrightness && !_brightnessSuspendedForBackground) {
         unawaited(
           widget.deviceControls.resetBrightness(
             restoreBrightness: _initialBrightness,
@@ -253,6 +303,7 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer> {
       final next = (_currentBrightness + deltaFraction).clamp(0.0, 1.0);
       _currentBrightness = next;
       _didModifyBrightness = true;
+      _brightnessSuspendedForBackground = false;
       unawaited(widget.deviceControls.setBrightness(next));
       setState(() {
         _hudType = PlayerGestureHudType.brightness;

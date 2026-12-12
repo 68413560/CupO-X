@@ -2305,6 +2305,105 @@ http://127.0.0.1/live/cctv6.m3u8
     expect(find.text('湖南卫视'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'PlayerTouchGestureLayer: restores brightness on background, resamples updated system brightness on resume, and never clobbers new brightness on exit',
+      (WidgetTester tester) async {
+    CupoDeviceProfile.debugOverrideIsMobileTouch = true;
+    addTearDown(CupoDeviceProfile.resetForTesting);
+
+    var mockSystemBrightness = 0.35;
+    final calls = <MethodCall>[];
+    const channel = MethodChannel(PlayerDeviceControls.channelName);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'getBrightness':
+          return mockSystemBrightness;
+        case 'getVolume':
+          return 0.50;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: PlayerTouchGestureLayer(
+            onTap: () {},
+            onDoubleTapDown: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+
+    // 1. User swipes left half upward to set custom playback brightness.
+    await tester.dragFrom(const Offset(180, 260), const Offset(0, -100));
+    await tester.pump(const Duration(milliseconds: 800));
+    final setBeforeBg =
+        calls.where((c) => c.method == 'setBrightness').toList();
+    expect(setBeforeBg, isNotEmpty);
+    final customBrightness =
+        ((setBeforeBg.last.arguments as Map)['brightness'] as num).toDouble();
+    expect(customBrightness, greaterThan(0.65));
+
+    // 2. App transitions to inactive -> paused: restores initial 0.35 once (no duplicate on paused).
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+
+    final resetOnBg =
+        calls.where((c) => c.method == 'resetBrightness').toList();
+    expect(resetOnBg, hasLength(1));
+    expect(
+      ((resetOnBg.single.arguments as Map)['brightness'] as num).toDouble(),
+      closeTo(0.35, 0.001),
+    );
+
+    // 3. User raises system brightness in Control Center to 0.85 while backgrounded,
+    //    then returns to app -> resamples 0.85 baseline & re-applies custom playback brightness.
+    mockSystemBrightness = 0.85;
+    final setCountBeforeResume =
+        calls.where((c) => c.method == 'setBrightness').length;
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    final setAfterResume =
+        calls.where((c) => c.method == 'setBrightness').toList();
+    expect(setAfterResume.length, greaterThan(setCountBeforeResume));
+    expect(
+      ((setAfterResume.last.arguments as Map)['brightness'] as num).toDouble(),
+      closeTo(customBrightness, 0.001),
+    );
+
+    // 4. Exiting player restores the NEW 0.85 baseline (never clobbering with stale 0.35!).
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(milliseconds: 100));
+
+    final allResets =
+        calls.where((c) => c.method == 'resetBrightness').toList();
+    expect(allResets, hasLength(2));
+    expect(
+      ((allResets.last.arguments as Map)['brightness'] as num).toDouble(),
+      closeTo(0.85, 0.001),
+    );
+  });
 }
 
 class _MockTvAutoSearchCmsEngine extends CmsSourceEngine {
