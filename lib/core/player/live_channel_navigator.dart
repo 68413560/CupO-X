@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 
 import '../models/live_models.dart';
@@ -162,5 +164,29 @@ abstract final class LiveChannelNavigator {
       return LiveRemoteAction.back;
     }
     return LiveRemoteAction.ignored;
+  }
+}
+
+/// 180ms debouncer for rapid TV remote `ArrowUp/Down` & `ChannelUp/Down`
+/// channel zapping so the OSD updates immediately on every press while stream
+/// `open()` and last-channel persistence only execute once pressing settles.
+class LiveZapDebouncer {
+  LiveZapDebouncer({
+    this.delay = const Duration(milliseconds: 180),
+  });
+
+  final Duration delay;
+  Timer? _timer;
+
+  bool get isPending => _timer?.isActive ?? false;
+
+  void schedule(void Function() action) {
+    _timer?.cancel();
+    _timer = Timer(delay, action);
+  }
+
+  void cancel() {
+    _timer?.cancel();
+    _timer = null;
   }
 }

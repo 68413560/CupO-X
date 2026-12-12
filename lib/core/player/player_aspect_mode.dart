@@ -72,7 +72,7 @@ class PlayerAspectSpec {
     mpvAspectOverride: '16:9',
     mpvKeepAspect: 'yes',
     mpvPanscan: '0',
-    appleVideoGravity: 'fit',
+    appleVideoGravity: 'fill',
   );
 
   static const PlayerAspectSpec ratio4x3 = PlayerAspectSpec(
@@ -84,7 +84,7 @@ class PlayerAspectSpec {
     mpvAspectOverride: '4:3',
     mpvKeepAspect: 'yes',
     mpvPanscan: '0',
-    appleVideoGravity: 'fit',
+    appleVideoGravity: 'fill',
   );
 
   static const List<PlayerAspectSpec> cycleOrder = [

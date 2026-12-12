@@ -819,7 +819,7 @@ class _CupoShellState extends State<CupoShell> {
       ),
       LivePage(
         sourceManager: widget.sourceManager,
-        isActiveTab: _selectedIndex == 4,
+        isActiveTab: _selectedIndex == 4 && !_railFocused,
         onGoSettings: () => _selectTab(5, closeRail: true, focusContent: true),
       ),
       SettingsPage(

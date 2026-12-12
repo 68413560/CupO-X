@@ -87,6 +87,7 @@ class _PlayerPageState extends State<PlayerPage> {
   Timer? _progressSaveTimer;
   Timer? _hudHintTimer;
   Timer? _statsTimer;
+  final LiveZapDebouncer _liveZapDebouncer = LiveZapDebouncer();
 
   // VOD state
   late int _routeIndex;
@@ -557,6 +558,8 @@ class _PlayerPageState extends State<PlayerPage> {
       if (!mounted) return;
       await _player.setRate(_speed);
       await _player.setVolume(_volume);
+      await _applyAspectToUnderlyingEngines(_aspectSpec);
+      _syncVideoViewAspectParameters(_aspectSpec);
     }
     if (!mounted) return;
     _showHudHint(reason);
@@ -605,6 +608,8 @@ class _PlayerPageState extends State<PlayerPage> {
         if (!mounted) return;
         await _player.setRate(_speed);
         await _player.setVolume(_volume);
+        await _applyAspectToUnderlyingEngines(_aspectSpec);
+        _syncVideoViewAspectParameters(_aspectSpec);
       }
     }
 
@@ -876,6 +881,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
     _statsTimer?.cancel();
+    _liveZapDebouncer.cancel();
     _nativeEdrTimeoutTimer?.cancel();
     _persistWatchProgress();
     if (_isApple) {
@@ -1385,7 +1391,10 @@ class _PlayerPageState extends State<PlayerPage> {
       _liveLineIndex = 0;
     });
     _showHudHint(next.hudLabel);
-    unawaited(_loadCurrentLiveChannel());
+    _liveZapDebouncer.schedule(() {
+      if (!mounted) return;
+      unawaited(_loadCurrentLiveChannel());
+    });
   }
 
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
@@ -2094,6 +2103,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               ),
                             ),
                             onTap: () {
+                              _liveZapDebouncer.cancel();
                               Navigator.of(ctx).pop();
                               if (!mounted) return;
                               setState(() {
@@ -2335,17 +2345,20 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
 
               // Cinema OSD Overlay
-              IgnorePointer(
-                ignoring: !_showOsd,
-                child: AnimatedOpacity(
-                  opacity: _showOsd ? 1.0 : 0.0,
-                  duration: const Duration(milliseconds: 220),
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      _buildTopBar(),
-                      _buildBottomBar(),
-                    ],
+              ExcludeFocus(
+                excluding: !_showOsd,
+                child: IgnorePointer(
+                  ignoring: !_showOsd,
+                  child: AnimatedOpacity(
+                    opacity: _showOsd ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 220),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        _buildTopBar(),
+                        _buildBottomBar(),
+                      ],
+                    ),
                   ),
                 ),
               ),

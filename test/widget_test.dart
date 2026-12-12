@@ -2644,6 +2644,57 @@ http://127.0.0.1/live/cctv6.m3u8
     expect(find.byKey(const ValueKey('settings_check_update_btn')), findsOneWidget);
     expect(find.byKey(const ValueKey('settings_install_update_btn')), findsOneWidget);
   });
+
+  testWidgets(
+      'TV CupoShell rail traversal past Live (4) to Settings (5) never triggers LivePage fullscreen auto-play while rail is focused',
+      (WidgetTester tester) async {
+    final env = await _createSeededTvEnv(tester);
+    addTearDown(() => env.tempDir.deleteSync(recursive: true));
+
+    await tester.runAsync(() async {
+      await env.manager.importLivePlaylistText(
+        '#EXTM3U\n#EXTINF:-1 group-title="央视",CCTV-1\nhttp://127.0.0.1/cctv1.m3u8\n',
+        name: '客厅直播',
+      );
+    });
+
+    tester.view.physicalSize = const Size(1280, 720);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(CupoXApp(sourceManager: env.manager));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // Open left rail -> step down to Live (index 4) and pause > 120ms so rail
+    // auto-switches tab index to 4 while _railFocused is still true.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    for (var i = 0; i < 4; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pump(const Duration(milliseconds: 40));
+    }
+    await tester.pump(const Duration(milliseconds: 200));
+
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      4,
+    );
+    // LivePage must NOT be marked active while rail is focused -> zero fullscreen hijack!
+    final liveWidget = tester.widget<LivePage>(find.byType(LivePage));
+    expect(liveWidget.isActiveTab, isFalse);
+
+    // Step down once more to Settings (index 5) smoothly.
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(
+      tester.widget<IndexedStack>(find.byType(IndexedStack)).index,
+      5,
+    );
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _MockTvAutoSearchCmsEngine extends CmsSourceEngine {

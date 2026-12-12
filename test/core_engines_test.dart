@@ -5099,6 +5099,8 @@ CCTV-1,http://127.0.0.1/live/cctv1.m3u8
       expect(PlayerAspectSpec.fitOriginal.appleVideoGravity, 'fit');
       expect(PlayerAspectSpec.coverFullscreen.appleVideoGravity, 'cover');
       expect(PlayerAspectSpec.stretchFullscreen.appleVideoGravity, 'fill');
+      expect(PlayerAspectSpec.ratio16x9.appleVideoGravity, 'fill');
+      expect(PlayerAspectSpec.ratio4x3.appleVideoGravity, 'fill');
     });
   });
 
@@ -5221,6 +5223,31 @@ CCTV-1,http://127.0.0.1/live/cctv1.m3u8
           LiveRemoteAction.ignored,
         );
       }
+    });
+
+    test('LiveZapDebouncer collapses rapid consecutive channel zaps into a single stream open after 180ms and cancels cleanly', () async {
+      final debouncer = LiveZapDebouncer(
+        delay: const Duration(milliseconds: 60),
+      );
+      final opened = <String>[];
+
+      debouncer.schedule(() => opened.add('CCTV-1'));
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      debouncer.schedule(() => opened.add('CCTV-2'));
+      await Future<void>.delayed(const Duration(milliseconds: 15));
+      debouncer.schedule(() => opened.add('CCTV-6'));
+      expect(opened, isEmpty);
+      expect(debouncer.isPending, isTrue);
+
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      expect(opened, ['CCTV-6']);
+      expect(debouncer.isPending, isFalse);
+
+      // Cancel before timer fires prevents stale open after page dispose
+      debouncer.schedule(() => opened.add('湖南卫视'));
+      debouncer.cancel();
+      await Future<void>.delayed(const Duration(milliseconds: 90));
+      expect(opened, ['CCTV-6']);
     });
   });
 
