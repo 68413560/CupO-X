@@ -141,7 +141,7 @@ class _PlayerTouchGestureLayerState extends State<PlayerTouchGestureLayer>
     _brightnessSuspendedForBackground = false;
 
     final sampled = await widget.deviceControls.getBrightness();
-    if (!mounted) return;
+    if (!mounted || _brightnessSuspendedForBackground) return;
     if (sampled != null) {
       // Refresh baseline to respect any brightness changes made outside the
       // app (e.g. Control Center / Quick Settings) while backgrounded.

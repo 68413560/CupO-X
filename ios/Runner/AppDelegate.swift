@@ -420,10 +420,11 @@ private final class CupoPlayerControlsController: NSObject {
 
   private func handleDidBecomeActive() {
     guard sessionActive else { return }
-    if suspendedForInactive {
+    if suspendedForInactive || sessionCustomBrightness == nil {
       // Capture fresh system brightness adjusted via Control Center while
-      // backgrounded; Dart's resumed handler reads this updated value before
-      // optionally re-applying the player's custom brightness.
+      // backgrounded (both when suspended and before the first custom swipe);
+      // Dart's resumed handler reads this updated value before optionally
+      // re-applying the player's custom brightness.
       if let current = activeScreen()?.brightness {
         savedSystemBrightness = current
       }
@@ -510,7 +511,7 @@ private final class CupoPlayerControlsController: NSObject {
           result(nil)
           return
         }
-        if self.savedSystemBrightness == nil {
+        if self.sessionCustomBrightness == nil {
           self.savedSystemBrightness = self.activeScreen()?.brightness
         }
         self.suspendedForInactive = false

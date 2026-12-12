@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -2402,6 +2403,80 @@ http://127.0.0.1/live/cctv6.m3u8
     expect(
       ((allResets.last.arguments as Map)['brightness'] as num).toDouble(),
       closeTo(0.85, 0.001),
+    );
+  });
+
+  testWidgets(
+      'PlayerTouchGestureLayer: rapid resumed->inactive while getBrightness is in flight never writes custom brightness back in background',
+      (WidgetTester tester) async {
+    CupoDeviceProfile.debugOverrideIsMobileTouch = true;
+    addTearDown(CupoDeviceProfile.resetForTesting);
+
+    Completer<double?>? pendingResumeSample;
+    final calls = <MethodCall>[];
+    const channel = MethodChannel(PlayerDeviceControls.channelName);
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      switch (call.method) {
+        case 'getBrightness':
+          if (pendingResumeSample != null) {
+            return pendingResumeSample.future;
+          }
+          return 0.40;
+        case 'getVolume':
+          return 0.50;
+        default:
+          return null;
+      }
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    tester.view.physicalSize = const Size(844, 390);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: Scaffold(
+          body: PlayerTouchGestureLayer(
+            onTap: () {},
+            onDoubleTapDown: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 20));
+
+    // User adjusts custom brightness, then backgrounds the app.
+    await tester.dragFrom(const Offset(180, 260), const Offset(0, -100));
+    await tester.pump(const Duration(milliseconds: 800));
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+
+    // App briefly resumes (getBrightness in flight), then immediately goes inactive again.
+    final setCountBeforeRace =
+        calls.where((c) => c.method == 'setBrightness').length;
+    pendingResumeSample = Completer<double?>();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    await tester.pump();
+
+    // Now the stale getBrightness completes while already backgrounded -> must NOT call setBrightness!
+    pendingResumeSample.complete(0.90);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+
+    expect(
+      calls.where((c) => c.method == 'setBrightness').length,
+      setCountBeforeRace,
     );
   });
 }
