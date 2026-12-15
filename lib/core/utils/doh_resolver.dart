@@ -570,7 +570,7 @@ class DohResolver {
       Future<Socket> attemptDial(
         Object connectHost, {
         InternetAddress? sourceAddress,
-        Duration timeout = const Duration(seconds: 6),
+        Duration timeout = const Duration(milliseconds: 3500),
       }) async {
         if (cancelled) {
           throw const SocketException('Connection cancelled');
@@ -588,8 +588,16 @@ class DohResolver {
             throw const SocketException('Connection cancelled');
           }
           if (!isHttps) return sock;
-          final tls = await SecureSocket.secure(sock, host: host)
-              .timeout(timeout);
+          final Socket tls;
+          try {
+            tls = await SecureSocket.secure(sock, host: host)
+                .timeout(timeout);
+          } catch (_) {
+            try {
+              sock.destroy();
+            } catch (_) {}
+            rethrow;
+          }
           if (cancelled) {
             tls.destroy();
             throw const SocketException('Connection cancelled');
