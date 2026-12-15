@@ -219,7 +219,7 @@ class LanPushServer {
               statusCode: HttpStatus.badRequest,
             );
           }
-          await manager.applySubscriptionResult(res);
+          await manager.applySubscriptionResult(res, activateFirstSite: true);
           if (res.sites.isNotEmpty) {
             unawaited(manager.loadHome(forceRefresh: true));
           }
@@ -923,7 +923,7 @@ class LanPushServer {
   <div class="card">
     <div id="panel-url" class="panel active">
       <h2>推送在线订阅 URL</h2>
-      <p class="desc">支持 CatVodOpen 猫源 (.js / config.json)、TVBox JSON 订阅链接、单站 CMS 或网盘目录站地址，推送后设备自动导入并刷新首页。</p>
+      <p class="desc">支持 CatVodNode 聚合包 (<code>index.js.md5</code> / <code>index.js</code>，兼容 <code>user:pass@</code> Basic Auth)、CatVodOpen 单站 (.js / config.json)、TVBox JSON 订阅或单站 CMS/网盘地址，推送后设备自动导入、切换并刷新首页。</p>
       <label for="subUrl">订阅地址 (http / https)</label>
       <input id="subUrl" type="text" placeholder="https://.../cupo_x_sources.json" autocomplete="off" />
       <button class="primary" onclick="pushData('subscription_url', document.getElementById('subUrl').value, this)">一键推送订阅</button>

@@ -150,8 +150,17 @@ class SourceManager extends ChangeNotifier {
     return DoubanDiscoveryEngine.virtualSite;
   }
 
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
+
   @override
   void dispose() {
+    _disposed = true;
     unawaited(_catvodJsEngine.dispose());
     super.dispose();
   }
@@ -186,22 +195,39 @@ class SourceManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Imports a remote subscription / single CMS / Pan HTML URL, persists sites
-  /// and live sources, and activates the top-priority site.
+  /// Imports a remote subscription / CatVodNode `*.js.md5` / single `.js` /
+  /// CMS / Pan HTML URL, persists sites and live sources, and activates the
+  /// first playable imported site immediately.
   Future<SubscriptionImportResult> importSubscription(String url) async {
     final result = await _subscriptionLoader.loadFromUrl(url);
-    await _applyImportResult(result, subscriptionUrl: url);
+    await _applyImportResult(
+      result,
+      subscriptionUrl: url,
+      activateFirstSite: true,
+    );
     return result;
   }
 
-  /// Imports from raw JSON subscription text directly.
+  /// Re-fetches the currently persisted subscription URL (e.g. on manual refresh).
+  Future<SubscriptionImportResult?> refreshSubscription() async {
+    final url = storage.subscriptionUrl.trim();
+    if (url.isEmpty) return null;
+    return importSubscription(url);
+  }
+
+  /// Imports from raw JSON subscription text directly and activates the first
+  /// imported site.
   Future<SubscriptionImportResult> importSubscriptionText(
     String rawText, {
     String? baseUrl,
   }) async {
     final result =
         _subscriptionLoader.parseSubscriptionText(rawText, baseUrl: baseUrl);
-    await _applyImportResult(result, subscriptionUrl: baseUrl);
+    await _applyImportResult(
+      result,
+      subscriptionUrl: baseUrl,
+      activateFirstSite: true,
+    );
     return result;
   }
 
@@ -210,8 +236,13 @@ class SourceManager extends ChangeNotifier {
   Future<void> applySubscriptionResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
+    bool activateFirstSite = false,
   }) =>
-      _applyImportResult(result, subscriptionUrl: subscriptionUrl);
+      _applyImportResult(
+        result,
+        subscriptionUrl: subscriptionUrl,
+        activateFirstSite: activateFirstSite,
+      );
 
   /// Merges updated built-in sites/lives during app upgrades while preserving
   /// the user's current `activeSiteKey` and any custom sites/lives.
@@ -246,9 +277,12 @@ class SourceManager extends ChangeNotifier {
     updated.insert(0, site);
     _sites = updated;
     await storage.saveSites(_sites);
-    if (_activeSiteKey.isEmpty) {
+    if (_activeSiteKey.isEmpty ||
+        DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey)) {
       _activeSiteKey = site.key;
       await storage.setActiveSiteKey(_activeSiteKey);
+      _homeData = const HomePageData();
+      _homeError = '';
     }
     notifyListeners();
   }
@@ -1074,9 +1108,30 @@ class SourceManager extends ChangeNotifier {
         TitleCleaner.isPanPreferredSite(site.name, site.key);
   }
 
+  static bool _isUtilityOnlySite(SiteConfig site) {
+    final low = '${site.key} ${site.name}'.toLowerCase();
+    return low.contains('baseset') ||
+        low.contains('配置') ||
+        low.contains('update_date') ||
+        low.contains('gengxin') ||
+        low.contains('日期') ||
+        low.contains('qrcode') ||
+        low.contains('webdav');
+  }
+
+  static SiteConfig _pickInitialActiveSite(List<SiteConfig> sites) {
+    final enabled = sites.where((s) => s.enabled).toList();
+    final pool = enabled.isNotEmpty ? enabled : sites;
+    for (final s in pool) {
+      if (!_isUtilityOnlySite(s)) return s;
+    }
+    return pool.first;
+  }
+
   Future<void> _applyImportResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
+    bool activateFirstSite = false,
   }) async {
     if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
@@ -1089,7 +1144,13 @@ class SourceManager extends ChangeNotifier {
             .toList(),
       );
       await storage.saveSites(_sites);
-      if (_activeSiteKey.isEmpty) {
+      if (activateFirstSite && _sites.isNotEmpty) {
+        final chosen = _pickInitialActiveSite(_sites);
+        _activeSiteKey = chosen.key;
+        await storage.setActiveSiteKey(_activeSiteKey);
+        _homeData = const HomePageData();
+        _homeError = '';
+      } else if (_activeSiteKey.isEmpty) {
         _activeSiteKey = DoubanDiscoveryEngine.siteKey;
         await storage.setActiveSiteKey(_activeSiteKey);
       } else if (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&

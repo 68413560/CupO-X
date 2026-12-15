@@ -457,6 +457,9 @@ class SubscriptionLoader {
     );
   }
 
+  /// Returns `true` when [raw] looks like a `.js` / `.mjs` script path or URL.
+  static bool isJsPath(String raw) => _isJsPath(raw);
+
   static bool _isJsPath(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return false;

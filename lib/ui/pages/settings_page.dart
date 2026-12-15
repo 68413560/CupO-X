@@ -10,10 +10,13 @@ import '../../core/cloud/baidu_drive.dart';
 import '../../core/cloud/quark_drive.dart';
 import '../../core/models/site_config.dart';
 import '../../core/player/player_aspect_mode.dart';
+import '../../core/sources/catpaw_bundle_host.dart';
 import '../../core/sources/lan_push_server.dart';
 import '../../core/sources/source_manager.dart';
+import '../../core/sources/subscription_loader.dart';
 import '../../core/storage/storage_service.dart';
 import '../../core/update/update_service.dart';
+import '../../core/utils/http_client.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/lan_push_qr_dialog.dart';
 import '../widgets/tv_focusable.dart';
@@ -187,14 +190,45 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (!mounted || result == null) return;
 
+    final rawUrl = result.url.trim();
+    final isBundleCandidate = CatPawBundleHost.isJsMd5Url(rawUrl) ||
+        ((result.type == SiteType.catvodJs ||
+                SubscriptionLoader.isJsPath(rawUrl)) &&
+            CatPawBundleHost.isLikelyBundleEntryFilename(rawUrl));
+
+    if (isBundleCandidate) {
+      setState(() => _isImporting = true);
+      try {
+        final imported = await widget.sourceManager.importSubscription(rawUrl);
+        if (!mounted) return;
+        _subUrlController.text = widget.sourceManager.storage.subscriptionUrl;
+        _toast('已自动解析聚合猫源，导入 ${imported.sites.length} 个站源');
+        if (imported.sites.isNotEmpty) {
+          unawaited(widget.sourceManager.loadHome(forceRefresh: true));
+        }
+      } catch (e) {
+        if (mounted) _toast('添加猫源失败：$e');
+      } finally {
+        if (mounted) setState(() => _isImporting = false);
+      }
+      return;
+    }
+
+    final effectiveType = SubscriptionLoader.isJsPath(rawUrl)
+        ? SiteType.catvodJs
+        : result.type;
     final site = widget.sourceManager.subscriptionLoader.buildCustomSite(
-      name: result.name.isNotEmpty ? result.name : result.url,
-      apiUrl: result.url,
-      type: result.type,
+      name: result.name.isNotEmpty
+          ? result.name
+          : HttpClient.stripUserInfoForDisplay(rawUrl),
+      apiUrl: rawUrl,
+      type: effectiveType,
     );
     await widget.sourceManager.addCustomSite(site);
     await widget.sourceManager.setActiveSite(site.key);
-    _toast('已添加站源「${site.name}」');
+    if (mounted) {
+      _toast('已添加站源「${site.name}」');
+    }
   }
 
   Future<void> _showAddLiveDialog() async {
@@ -248,7 +282,10 @@ class _SettingsPageState extends State<SettingsPage> {
         _toast('导入失败：JSON 中未识别到有效站源或直播源');
         return;
       }
-      await widget.sourceManager.applySubscriptionResult(res);
+      await widget.sourceManager.applySubscriptionResult(
+        res,
+        activateFirstSite: true,
+      );
       if (!mounted) return;
       if (res.sites.isNotEmpty) {
         unawaited(widget.sourceManager.loadHome(forceRefresh: true));
@@ -517,7 +554,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             child: CupoTvTextField(
                               controller: _subUrlController,
                               decoration: const InputDecoration(
-                                hintText: '输入 TVBox JSON 订阅 URL 或单站地址（按确定编辑）',
+                                hintText: '输入订阅 URL（支持 index.js.md5 / .js / JSON / user:pass@）',
                                 prefixIcon: Icon(
                                   Icons.link_rounded,
                                   color: CupoColors.textSecondary,
@@ -628,7 +665,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       ),
                                     ),
                                     Text(
-                                      '${site.type.name} · ${site.apiUrl}',
+                                      '${site.type.name} · ${HttpClient.stripUserInfoForDisplay(site.apiUrl)}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
@@ -2236,11 +2273,20 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
               controller: _urlCtrl,
               decoration: InputDecoration(
                 labelText: '站源地址 / API URL',
-                hintText: 'https://...',
+                hintText: 'https://...（支持 .js / index.js.md5 / CMS / 网盘站）',
                 errorText: _errorText.isNotEmpty ? _errorText : null,
               ),
-              onChanged: (_) {
-                if (_errorText.isNotEmpty) setState(() => _errorText = '');
+              onChanged: (value) {
+                final trimmed = value.trim();
+                final looksJs = CatPawBundleHost.isJsMd5Url(trimmed) ||
+                    SubscriptionLoader.isJsPath(trimmed);
+                if (_errorText.isNotEmpty ||
+                    (looksJs && _selectedType != SiteType.catvodJs)) {
+                  setState(() {
+                    _errorText = '';
+                    if (looksJs) _selectedType = SiteType.catvodJs;
+                  });
+                }
               },
             ),
             const SizedBox(height: 14),

@@ -1709,5 +1709,169 @@ module.exports = {
         }
       }
     });
+
+    test('zero-preset public closed loop: LAN push Basic-Auth index.js.md5 activates media site, survives cold restart & refreshes', () async {
+      SharedPreferences.setMockInitialValues({});
+      final supportDir = await Directory.systemTemp.createTemp('cupox_pub_loop_');
+      final cacheDir1 = await Directory.systemTemp.createTemp('cupox_catpaw_c1_');
+      final cacheDir2 = await Directory.systemTemp.createTemp('cupox_catpaw_c2_');
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final expectedAuth = 'Basic ${base64Encode(utf8.encode('pubUser:pubPass'))}';
+      var md5FetchCount = 0;
+
+      const bundleJs = r'''
+'use strict';
+module.exports = {
+  async start() {
+    const srv = globalThis.catServerFactory((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let body = {};
+        try {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (raw) body = JSON.parse(raw);
+        } catch (_) {}
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        if (req.method === 'GET' && req.url === '/config') {
+          res.end(JSON.stringify({
+            video: {
+              sites: [
+                { key: 'nodejs_baseset', name: '配置中心', type: 3, api: '/spider/baseset/3', searchable: 0 },
+                { key: 'nodejs_live_vod', name: '影院主站', type: 3, api: '/spider/live_vod/3', searchable: 1, quickSearch: 1 }
+              ]
+            }
+          }));
+          return;
+        }
+        if (req.url === '/spider/live_vod/3/init') { res.end('{}'); return; }
+        if (req.url === '/spider/live_vod/3/home') {
+          res.end(JSON.stringify({
+            class: [{ type_id: '1', type_name: '热播' }],
+            list: [{ vod_id: 'v_cold', vod_name: '冷启复现片', vod_pic: '', vod_remarks: '4K' }]
+          }));
+          return;
+        }
+        if (req.url === '/spider/live_vod/3/detail') {
+          res.end(JSON.stringify({
+            list: [{ vod_id: body.id, vod_play_from: '直连', vod_play_url: '正片$p_cold' }]
+          }));
+          return;
+        }
+        if (req.url === '/spider/live_vod/3/play') {
+          res.end(JSON.stringify({ parse: 0, url: '/proxy/cold_' + body.id + '.m3u8' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      });
+    });
+    await new Promise((resolve) => srv.listen(8888, '127.0.0.1', resolve));
+    return srv;
+  }
+};
+''';
+
+      server.listen((req) async {
+        if (req.headers.value(HttpHeaders.authorizationHeader) != expectedAuth) {
+          req.response.statusCode = HttpStatus.unauthorized;
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/pub/index.js.md5') {
+          md5FetchCount++;
+          req.response.write('11223344556677889900aabbccddeeff');
+        } else if (req.uri.path == '/pub/index.js') {
+          req.response.headers.contentType =
+              ContentType('application', 'javascript', charset: 'utf-8');
+          req.response.write(bundleJs);
+        } else {
+          req.response.statusCode = HttpStatus.notFound;
+        }
+        await req.response.close();
+      });
+
+      final host1 = CatPawBundleHost(cacheRoot: cacheDir1);
+      final storage1 = StorageService(supportDirectory: supportDir);
+      await storage1.init();
+      final manager1 = SourceManager(
+        storage: storage1,
+        subscriptionLoader: SubscriptionLoader(catPawHost: host1),
+        catvodJsEngine: CatVodJsEngine(
+          runtimeMode: CatVodJsRuntimeMode.hostProcess,
+          catPawHost: host1,
+        ),
+      );
+      await manager1.init();
+
+      SourceManager? manager2;
+      try {
+        // Fresh 0-preset state starts empty
+        expect(manager1.sites, isEmpty);
+
+        // 1. Push Basic-Auth `index.js.md5` via LAN QR push
+        final pushUrl =
+            'http://pubUser:pubPass@127.0.0.1:${server.port}/pub/index.js.md5';
+        final pushRes = await LanPushServer.applyPayloadToSourceManager(
+          manager1,
+          LanPushPayload(type: LanPushType.subscriptionUrl, value: pushUrl),
+        );
+        expect(pushRes.ok, isTrue, reason: pushRes.message);
+        expect(pushRes.siteCount, 2);
+
+        // Skips utility `nodejs_baseset` and auto-activates `nodejs_live_vod`
+        expect(manager1.activeSite?.key, 'nodejs_live_vod');
+        expect(storage1.subscriptionUrl, pushUrl);
+        expect(storage1.getSites(), hasLength(2));
+
+        // 2. Simulate full cold restart: tear down first manager & host completely
+        manager1.dispose();
+        await host1.dispose();
+
+        final host2 = CatPawBundleHost(cacheRoot: cacheDir2);
+        final storage2 = StorageService(supportDirectory: supportDir);
+        await storage2.init();
+        manager2 = SourceManager(
+          storage: storage2,
+          subscriptionLoader: SubscriptionLoader(catPawHost: host2),
+          catvodJsEngine: CatVodJsEngine(
+            runtimeMode: CatVodJsRuntimeMode.hostProcess,
+            catPawHost: host2,
+          ),
+        );
+        await manager2.init();
+
+        // Restored directly from SharedPreferences with zero re-import!
+        expect(manager2.sites, hasLength(2));
+        expect(manager2.activeSite?.key, 'nodejs_live_vod');
+
+        await manager2.loadHome(forceRefresh: true);
+        expect(manager2.homeData.items, hasLength(1));
+        expect(manager2.homeData.items.single.title, '冷启复现片');
+
+        final detailed = await manager2.loadDetail(manager2.homeData.items.single);
+        expect(detailed.playSources, hasLength(1));
+        final ep = detailed.playSources.single.episodes.single;
+        final stream = await manager2.resolveEpisodeStream(
+          ep,
+          siteKey: detailed.siteKey,
+          playFlag: detailed.playSources.single.name,
+        );
+        expect(stream.url, matches(RegExp(r'^http://127\.0\.0\.1:\d+/proxy/cold_p_cold\.m3u8$')));
+
+        // 3. Refresh persisted subscription re-fetches index.js.md5 with Basic Auth
+        final beforeRefresh = md5FetchCount;
+        final refreshed = await manager2.refreshSubscription();
+        expect(refreshed, isNotNull);
+        expect(md5FetchCount, greaterThan(beforeRefresh));
+        expect(manager2.activeSite?.key, 'nodejs_live_vod');
+      } finally {
+        manager2?.dispose();
+        await server.close(force: true);
+        for (final d in [supportDir, cacheDir1, cacheDir2]) {
+          if (d.existsSync()) await d.delete(recursive: true);
+        }
+      }
+    });
   });
 }
