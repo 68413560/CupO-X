@@ -430,6 +430,7 @@ private class CupoWebViewJsRuntime(
                                     return
                                 }
                                 val bootstrap = """
+                                    if (typeof globalThis === 'undefined') { window.globalThis = window; }
                                     window.__cupoNativeReq = function(reqId, url, optsJson) {
                                       CupoBridge.onHostReq(String(reqId), String(url), String(optsJson || '{}'));
                                     };

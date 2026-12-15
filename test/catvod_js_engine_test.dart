@@ -12,6 +12,7 @@ import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
 import 'package:cupo_x/core/sources/catvod_dart_fallback.dart';
 import 'package:cupo_x/core/sources/catvod_js_engine.dart';
+import 'package:cupo_x/core/sources/catvod_js_prelude.dart';
 import 'package:cupo_x/core/sources/lan_push_server.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/sources/subscription_loader.dart';
@@ -1366,6 +1367,138 @@ export function __jsEvalReturn() { return { init, home }; }
         await expectLater(
           engine.bundleSpiderScript('$baseUrl/bin.js'),
           throwsA(isA<CatVodUnsupportedBytecodeException>()),
+        );
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('8. [P0] prelude polyfills globalThis in legacy WebView / Chrome 69-70 lacking globalThis', () async {
+      // Verify prelude defines globalThis from window/this when globalThis is absent.
+      final nodeCheck = await Process.run(
+        Platform.isWindows ? 'where' : 'which',
+        ['node'],
+      );
+      if (nodeCheck.exitCode != 0) return;
+      final nodePath = nodeCheck.stdout.toString().split(RegExp(r'\r?\n')).first.trim();
+      final res = await Process.run(nodePath, [
+        '-e',
+        '''
+const vm = require('vm');
+const prelude = ${jsonEncode(kCatVodJsPrelude)};
+const win = {};
+win.window = win;
+win.self = win;
+// Simulate legacy WebView (Chrome 69-70) where globalThis is undefined
+const ctx = vm.createContext(win);
+vm.runInContext('delete globalThis;', ctx);
+vm.runInContext(prelude, ctx);
+const ok = vm.runInContext('typeof globalThis === "object" && globalThis === window && typeof globalThis.__cupoRequire === "function"', ctx);
+const bufOk = vm.runInContext('Buffer.from("6869", "hex").toString("utf8") === "hi" && Buffer.isBuffer(Buffer.concat([Buffer.from("a"), Buffer.alloc(1, 98)]))', ctx);
+const urlOk = vm.runInContext('new URL("/v?k=1", "https://ex.com/a/").searchParams.get("k") === "1"', ctx);
+console.log(JSON.stringify({ ok, bufOk, urlOk }));
+''',
+      ]);
+      expect(res.exitCode, 0, reason: res.stderr.toString());
+      final decoded = jsonDecode(res.stdout.toString().trim()) as Map<String, dynamic>;
+      expect(decoded['ok'], isTrue);
+      expect(decoded['bufOk'], isTrue);
+      expect(decoded['urlOk'], isTrue);
+    });
+
+    test('9. [P1/P2] parseHtmlDom handles standalone / without hanging & guards out-of-range HTML entities', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType =
+            ContentType('application', 'javascript', charset: 'utf-8');
+        req.response.write(r'''
+import { load } from 'assets://js/lib/cat.js';
+async function init() {}
+async function home() {
+  const html = '<br / ><img src="x" / alt="y"><div data-a="1" / / title="ok">&#x99999999; &#9999999999; &#65;</div>';
+  const $ = load(html);
+  const img = $('img').first();
+  const div = $('div').first();
+  return JSON.stringify({
+    class: [{ type_id: '1', type_name: [img.attr('src'), img.attr('alt'), div.attr('title'), div.text().trim()].join('|') }],
+    list: []
+  });
+}
+export function __jsEvalReturn() { return { init, home }; }
+''');
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'html_slash_guard',
+        name: 'HTML防死循环测试',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/html.js',
+      );
+      try {
+        final home = await engine.fetchHome(site).timeout(const Duration(seconds: 5));
+        expect(home.categories, hasLength(1));
+        expect(home.categories.single.typeName, 'x|y|ok|&#x99999999; &#9999999999; A');
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test(r'10. [P2] ESM transpiler supports destructuring exports, multi-declarator exports & regex inside template ${}', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType =
+            ContentType('application', 'javascript', charset: 'utf-8');
+        if (req.uri.path == '/exports.js') {
+          req.response.write(r'''
+const srcObj = { alpha: 'A', beta: 'B', nested: { deep: 'D' } };
+export const { alpha, beta: betaAlias, nested: { deep }, fallback = 'F' } = srcObj;
+export const n1 = 10, n2 = 20;
+export const [headVal, ...restVals] = ['H', 'T1', 'T2'];
+const cleaned = `${'{ok}'.replace(/}/g, '').replace(/{/g, '')}`;
+export function getCleaned() { return cleaned; }
+''');
+        } else {
+          req.response.write(r'''
+import { alpha, betaAlias, deep, fallback, n1, n2, headVal, restVals, getCleaned } from './exports.js';
+import { Buffer } from 'buffer';
+import { URL } from 'url';
+async function init() {}
+async function home() {
+  const b = Buffer.from('cupo', 'utf8').toString('hex');
+  const u = new URL('https://cupo.test/p?x=42').searchParams.get('x');
+  return JSON.stringify({
+    class: [{
+      type_id: '1',
+      type_name: [alpha, betaAlias, deep, fallback, n1 + n2, headVal, restVals.join('+'), getCleaned(), b, u].join(':')
+    }],
+    list: []
+  });
+}
+export function __jsEvalReturn() { return { init, home }; }
+''');
+        }
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'esm_destructure',
+        name: 'ESM解构多声明测试',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/entry.js',
+      );
+      try {
+        final home = await engine.fetchHome(site);
+        expect(home.categories, hasLength(1));
+        expect(
+          home.categories.single.typeName,
+          'A:B:D:F:30:H:T1+T2:ok:6375706f:42',
         );
       } finally {
         await engine.dispose();

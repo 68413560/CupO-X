@@ -16,6 +16,10 @@ const String kCatVodJsPrelude = r'''
 (function (global) {
   'use strict';
 
+  if (typeof global.globalThis === 'undefined') {
+    global.globalThis = global;
+  }
+
   if (global.__cupoPreludeLoaded) return;
   global.__cupoPreludeLoaded = true;
 
@@ -1858,8 +1862,14 @@ const String kCatVodJsPrelude = r'''
   function decodeEntities(s) {
     if (!s || s.indexOf('&') < 0) return s || '';
     return s.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/g, function (m, hex, dec) {
-      if (hex) return String.fromCodePoint(parseInt(hex, 16));
-      if (dec) return String.fromCodePoint(parseInt(dec, 10));
+      if (hex) {
+        const cp = parseInt(hex, 16);
+        return (cp >= 0 && cp <= 0x10FFFF) ? String.fromCodePoint(cp) : m;
+      }
+      if (dec) {
+        const cp = parseInt(dec, 10);
+        return (cp >= 0 && cp <= 0x10FFFF) ? String.fromCodePoint(cp) : m;
+      }
       return HTML_ENTITIES[m] || m;
     });
   }
@@ -1923,8 +1933,10 @@ const String kCatVodJsPrelude = r'''
       while (p < len) {
         while (p < len && /\s/.test(src[p])) p++;
         if (p >= len) break;
+        const startPos = p;
         if (src[p] === '>') { p++; break; }
         if (src[p] === '/' && src[p + 1] === '>') { selfClose = true; p += 2; break; }
+        if (src[p] === '/') { p++; continue; }
         let aStart = p;
         while (p < len && !/[\s=\/>]/.test(src[p])) p++;
         const aName = src.substring(aStart, p).toLowerCase();
@@ -1946,6 +1958,7 @@ const String kCatVodJsPrelude = r'''
           }
         }
         if (aName) attrs[aName] = decodeEntities(aVal);
+        if (p === startPos) { p++; }
       }
       const parent = stack[stack.length - 1];
       const node = { type: 'el', tag: tag, name: tag, attrs: attrs, attribs: attrs, children: [], parent: parent };
@@ -3081,6 +3094,139 @@ const String kCatVodJsPrelude = r'''
     _: lodash
   };
 
+  // Lightweight Buffer & URL/URLSearchParams shims for JSC / legacy WebView
+  function decorateBuffer(bytes) {
+    bytes.__isCupoBuffer = true;
+    bytes.toString = function (encoding, start, end) {
+      const slice = (start !== undefined || end !== undefined)
+        ? bytes.subarray(start || 0, end === undefined ? bytes.length : end)
+        : bytes;
+      const enc = String(encoding || 'utf8').toLowerCase();
+      if (enc === 'base64') return bytesToBase64(slice);
+      if (enc === 'hex') return bytesToHex(slice);
+      if (enc === 'latin1' || enc === 'binary' || enc === 'ascii') return bytesToLatin1(slice);
+      return bytesToUtf8(slice);
+    };
+    return bytes;
+  }
+
+  function BufferShim(arg, encoding) {
+    return BufferShim.from(arg, encoding);
+  }
+  BufferShim.from = function (input, encoding) {
+    if (input instanceof Uint8Array) return decorateBuffer(new Uint8Array(input));
+    if (Array.isArray(input)) return decorateBuffer(new Uint8Array(input));
+    if (input && typeof input === 'object' && input.buffer instanceof ArrayBuffer) {
+      return decorateBuffer(new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength));
+    }
+    const enc = String(encoding || 'utf8').toLowerCase();
+    const s = String(input == null ? '' : input);
+    if (enc === 'base64') return decorateBuffer(base64ToBytes(s));
+    if (enc === 'hex') return decorateBuffer(hexToBytes(s));
+    if (enc === 'latin1' || enc === 'binary' || enc === 'ascii') return decorateBuffer(latin1ToBytes(s));
+    return decorateBuffer(utf8ToBytes(s));
+  };
+  BufferShim.alloc = function (size, fill) {
+    const out = new Uint8Array(Math.max(0, Number(size) || 0));
+    if (fill !== undefined) {
+      if (typeof fill === 'number') out.fill(fill & 0xff);
+      else if (typeof fill === 'string' && fill.length > 0) {
+        const fb = utf8ToBytes(fill);
+        for (let i = 0; i < out.length; i++) out[i] = fb[i % fb.length];
+      }
+    }
+    return decorateBuffer(out);
+  };
+  BufferShim.allocUnsafe = function (size) { return BufferShim.alloc(size); };
+  BufferShim.isBuffer = function (v) { return Boolean(v && (v.__isCupoBuffer || v instanceof Uint8Array)); };
+  BufferShim.concat = function (list, totalLength) {
+    const arrs = (list || []).map(function (b) { return b instanceof Uint8Array ? b : BufferShim.from(b); });
+    const len = totalLength != null
+      ? Math.max(0, Number(totalLength) || 0)
+      : arrs.reduce(function (s, a) { return s + a.length; }, 0);
+    const out = new Uint8Array(len);
+    let offset = 0;
+    for (const a of arrs) {
+      if (offset >= len) break;
+      const take = Math.min(a.length, len - offset);
+      out.set(a.subarray(0, take), offset);
+      offset += take;
+    }
+    return decorateBuffer(out);
+  };
+  BufferShim.byteLength = function (str, encoding) { return BufferShim.from(str, encoding).length; };
+
+  function URLSearchParamsShim(init) {
+    this._pairs = [];
+    if (typeof init === 'string') {
+      this._pairs = parseQueryPairs(init);
+    } else if (Array.isArray(init)) {
+      for (const p of init) {
+        if (Array.isArray(p) && p.length >= 2) this._pairs.push([String(p[0]), String(p[1])]);
+      }
+    } else if (init && typeof init === 'object') {
+      for (const k of Object.keys(init)) this._pairs.push([String(k), String(init[k])]);
+    }
+  }
+  URLSearchParamsShim.prototype.get = function (k) {
+    for (const p of this._pairs) if (p[0] === String(k)) return p[1];
+    return null;
+  };
+  URLSearchParamsShim.prototype.getAll = function (k) {
+    return this._pairs.filter(function (p) { return p[0] === String(k); }).map(function (p) { return p[1]; });
+  };
+  URLSearchParamsShim.prototype.has = function (k) { return this.get(k) !== null; };
+  URLSearchParamsShim.prototype.append = function (k, v) { this._pairs.push([String(k), String(v)]); };
+  URLSearchParamsShim.prototype.set = function (k, v) {
+    const key = String(k), val = String(v);
+    let setOnce = false;
+    this._pairs = this._pairs.filter(function (p) {
+      if (p[0] !== key) return true;
+      if (!setOnce) { p[1] = val; setOnce = true; return true; }
+      return false;
+    });
+    if (!setOnce) this._pairs.push([key, val]);
+  };
+  URLSearchParamsShim.prototype.delete = function (k) {
+    this._pairs = this._pairs.filter(function (p) { return p[0] !== String(k); });
+  };
+  URLSearchParamsShim.prototype.forEach = function (fn) {
+    for (const p of this._pairs) fn(p[1], p[0], this);
+  };
+  URLSearchParamsShim.prototype.toString = function () { return formatQueryPairs(this._pairs); };
+  URLSearchParamsShim.prototype[Symbol.iterator] = function () {
+    const list = this._pairs.slice();
+    let idx = 0;
+    return { next: function () { return idx < list.length ? { value: list[idx++], done: false } : { value: undefined, done: true }; } };
+  };
+
+  function URLShim(input, base) {
+    const resolved = base ? joinUrl(String(base), String(input)) : String(input || '');
+    const u = new Uri(resolved);
+    this._uri = u;
+    this.protocol = u.protocol() ? (u.protocol() + ':') : '';
+    this.hostname = u.host();
+    this.port = u.port();
+    this.host = this.hostname + (this.port ? ':' + this.port : '');
+    this.origin = this.protocol && this.host ? (this.protocol + '//' + this.host) : '';
+    this.pathname = u.path() || '/';
+    this.search = u.query();
+    this.hash = u.anchor() ? ('#' + u.anchor()) : '';
+    this.searchParams = new URLSearchParamsShim(this.search);
+    this.href = u.toString();
+  }
+  URLShim.prototype.toString = function () {
+    const q = this.searchParams.toString();
+    return this.origin + this.pathname + (q ? '?' + q : '') + this.hash;
+  };
+
+  const CompatBuffer = typeof global.Buffer === 'function' ? global.Buffer : BufferShim;
+  const CompatURL = typeof global.URL === 'function' ? global.URL : URLShim;
+  const CompatURLSearchParams = typeof global.URLSearchParams === 'function' ? global.URLSearchParams : URLSearchParamsShim;
+  if (typeof global.Buffer === 'undefined') global.Buffer = CompatBuffer;
+  if (typeof global.URL === 'undefined') global.URL = CompatURL;
+  if (typeof global.URLSearchParams === 'undefined') global.URLSearchParams = CompatURLSearchParams;
+
   global.__cupoBuiltins = {
     'cat': Object.assign({ default: catModule }, catModule),
     'crypto-js': Object.assign({ default: CryptoJS }, CryptoJS),
@@ -3096,8 +3242,13 @@ const String kCatVodJsPrelude = r'''
     'node-rsa': { default: NodeRsaShim, NodeRSA: NodeRsaShim, JSEncrypt: NodeRsaShim },
     'hls-parser': Object.assign({ default: hlsParserShim }, hlsParserShim),
     'gbk': Object.assign({ default: gbkShim }, gbkShim),
-    'url': { default: { URL: global.URL, parse: function (s) { return new Uri(s); } }, URL: global.URL },
-    'buffer': { default: { Buffer: global.Buffer }, Buffer: global.Buffer }
+    'url': {
+      default: { URL: CompatURL, URLSearchParams: CompatURLSearchParams, parse: function (s) { return new Uri(s); } },
+      URL: CompatURL,
+      URLSearchParams: CompatURLSearchParams,
+      parse: function (s) { return new Uri(s); }
+    },
+    'buffer': { default: { Buffer: CompatBuffer }, Buffer: CompatBuffer }
   };
 
   // Module registry for bundled relative ESM modules
@@ -3137,5 +3288,5 @@ const String kCatVodJsPrelude = r'''
         }
       });
   };
-})(typeof globalThis !== 'undefined' ? globalThis : this);
+})(typeof globalThis !== 'undefined' ? globalThis : (typeof window !== 'undefined' ? window : (typeof self !== 'undefined' ? self : this)));
 ''';

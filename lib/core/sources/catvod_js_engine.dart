@@ -718,12 +718,15 @@ class CatVodJsEngine {
         // ${ ... }
         i += 2;
         var depth = 1;
+        var prevTok = '{';
         while (i < s.length && depth > 0) {
           final c = s.codeUnitAt(i);
           if (c == 0x27 || c == 0x22) {
             i = _skipQuotedLiteral(s, i);
+            prevTok = 'STR';
           } else if (c == 0x60) {
             i = _skipTemplateLiteral(s, i);
+            prevTok = 'STR';
           } else if (c == 0x2F && i + 1 < s.length && s.codeUnitAt(i + 1) == 0x2F) {
             i += 2;
             while (i < s.length && s.codeUnitAt(i) != 0x0A) {
@@ -736,14 +739,35 @@ class CatVodJsEngine {
               i++;
             }
             i = i + 1 < s.length ? i + 2 : s.length;
+          } else if (c == 0x2F && _regexPrevTokens.contains(prevTok)) {
+            final end = _skipRegexLiteral(s, i);
+            if (end > i + 1) {
+              i = end;
+              prevTok = 'REGEX';
+            } else {
+              i++;
+              prevTok = '/';
+            }
+          } else if (_isIdentStart(c)) {
+            final start = i;
+            i++;
+            while (i < s.length && _isIdentPart(s.codeUnitAt(i))) {
+              i++;
+            }
+            prevTok = s.substring(start, i);
           } else if (c == 0x7B) {
             depth++;
             i++;
+            prevTok = '{';
           } else if (c == 0x7D) {
             depth--;
             i++;
+            prevTok = '}';
           } else {
             i++;
+            if (!_isWhitespace(c)) {
+              prevTok = String.fromCharCode(c);
+            }
           }
         }
         continue;
@@ -1226,23 +1250,21 @@ class CatVodJsEngine {
       }
     }
 
-    // 6. `export const|let|var name`
+    // 6. `export const|let|var ...` (single, multi-declarator `a = 1, b = 2`,
+    //    and object/array destructuring `{a, b: c} = obj` / `[x, ...rest] = arr`)
     for (final declKw in const ['const', 'let', 'var']) {
       if (_matchesKeywordAt(code, p, declKw)) {
-        var vPos = _skipSpacesAndComments(code, p + declKw.length);
-        final idStart = vPos;
-        if (vPos < len && _isIdentStart(code.codeUnitAt(vPos))) {
-          vPos++;
-          while (vPos < len && _isIdentPart(code.codeUnitAt(vPos))) {
-            vPos++;
+        final afterKw = p + declKw.length;
+        final names = _extractExportedDeclNames(code, afterKw);
+        if (names.isNotEmpty) {
+          for (final varName in names) {
+            extraExports.add('__exports.$varName = $varName;');
           }
-          final varName = code.substring(idStart, vPos);
-          extraExports.add('__exports.$varName = $varName;');
           return (
-            replacement: '$declKw $varName',
-            end: vPos,
+            replacement: declKw,
+            end: afterKw,
             endsStatement: false,
-            prevToken: varName,
+            prevToken: declKw,
             nextTempSeq: tempSeq,
           );
         }
@@ -1250,6 +1272,268 @@ class CatVodJsEngine {
     }
 
     return null;
+  }
+
+  /// Extracts all binding identifier names declared in a `const`/`let`/`var`
+  /// statement starting immediately after the keyword, supporting:
+  /// - `export const a = 1`
+  /// - `export const a = 1, b = foo(1, 2)`
+  /// - `export const { a, b: aliasB, c = 3, nested: { d }, ...rest } = obj`
+  /// - `export const [x, , y = 1, ...rest] = arr`
+  static List<String> _extractExportedDeclNames(String code, int start) {
+    final len = code.length;
+    final names = <String>[];
+
+    int skipBalanced(int pos, int openCu, int closeCu) {
+      var i = pos + 1;
+      var depth = 1;
+      var prev = String.fromCharCode(openCu);
+      while (i < len && depth > 0) {
+        final cu = code.codeUnitAt(i);
+        if (cu == 0x27 || cu == 0x22) {
+          i = _skipQuotedLiteral(code, i);
+          prev = 'STR';
+        } else if (cu == 0x60) {
+          i = _skipTemplateLiteral(code, i);
+          prev = 'STR';
+        } else if (cu == 0x2F && i + 1 < len && code.codeUnitAt(i + 1) == 0x2F) {
+          i += 2;
+          while (i < len && code.codeUnitAt(i) != 0x0A) {
+            i++;
+          }
+        } else if (cu == 0x2F && i + 1 < len && code.codeUnitAt(i + 1) == 0x2A) {
+          i += 2;
+          while (i + 1 < len &&
+              !(code.codeUnitAt(i) == 0x2A && code.codeUnitAt(i + 1) == 0x2F)) {
+            i++;
+          }
+          i = i + 1 < len ? i + 2 : len;
+        } else if (cu == 0x2F && _regexPrevTokens.contains(prev)) {
+          final end = _skipRegexLiteral(code, i);
+          if (end > i + 1) {
+            i = end;
+            prev = 'REGEX';
+          } else {
+            i++;
+            prev = '/';
+          }
+        } else if (_isIdentStart(cu)) {
+          final s = i;
+          i++;
+          while (i < len && _isIdentPart(code.codeUnitAt(i))) {
+            i++;
+          }
+          prev = code.substring(s, i);
+        } else {
+          if (cu == openCu) {
+            depth++;
+          } else if (cu == closeCu) {
+            depth--;
+          }
+          i++;
+          if (!_isWhitespace(cu)) prev = String.fromCharCode(cu);
+        }
+      }
+      return i;
+    }
+
+    int skipExprUntil(int pos, Set<int> stopCodes) {
+      var i = pos;
+      var paren = 0;
+      var brace = 0;
+      var bracket = 0;
+      var prev = '=';
+      while (i < len) {
+        final cu = code.codeUnitAt(i);
+        if (cu == 0x27 || cu == 0x22) {
+          i = _skipQuotedLiteral(code, i);
+          prev = 'STR';
+          continue;
+        }
+        if (cu == 0x60) {
+          i = _skipTemplateLiteral(code, i);
+          prev = 'STR';
+          continue;
+        }
+        if (cu == 0x2F && i + 1 < len && code.codeUnitAt(i + 1) == 0x2F) {
+          i += 2;
+          while (i < len && code.codeUnitAt(i) != 0x0A) {
+            i++;
+          }
+          continue;
+        }
+        if (cu == 0x2F && i + 1 < len && code.codeUnitAt(i + 1) == 0x2A) {
+          i += 2;
+          while (i + 1 < len &&
+              !(code.codeUnitAt(i) == 0x2A && code.codeUnitAt(i + 1) == 0x2F)) {
+            i++;
+          }
+          i = i + 1 < len ? i + 2 : len;
+          continue;
+        }
+        if (cu == 0x2F && _regexPrevTokens.contains(prev)) {
+          final end = _skipRegexLiteral(code, i);
+          if (end > i + 1) {
+            i = end;
+            prev = 'REGEX';
+            continue;
+          }
+        }
+        if (paren == 0 && brace == 0 && bracket == 0 && stopCodes.contains(cu)) {
+          return i;
+        }
+        if (paren == 0 &&
+            brace == 0 &&
+            bracket == 0 &&
+            (cu == 0x0A || cu == 0x0D)) {
+          // Stop on newline if statement didn't end with an operator expecting continuation
+          final nextNonWs = _skipSpacesAndComments(code, i + 1);
+          if (nextNonWs >= len) return i;
+          final ncu = code.codeUnitAt(nextNonWs);
+          if (!_regexPrevTokens.contains(prev) &&
+              ncu != 0x2C && // ,
+              ncu != 0x2E && // .
+              ncu != 0x3F && // ?
+              ncu != 0x3A) {
+            return i;
+          }
+        }
+        if (_isIdentStart(cu)) {
+          final s = i;
+          i++;
+          while (i < len && _isIdentPart(code.codeUnitAt(i))) {
+            i++;
+          }
+          prev = code.substring(s, i);
+          continue;
+        }
+        if (cu == 0x28) {
+          paren++;
+        } else if (cu == 0x29 && paren > 0) {
+          paren--;
+        } else if (cu == 0x7B) {
+          brace++;
+        } else if (cu == 0x7D && brace > 0) {
+          brace--;
+        } else if (cu == 0x5B) {
+          bracket++;
+        } else if (cu == 0x5D && bracket > 0) {
+          bracket--;
+        }
+        if (!_isWhitespace(cu)) prev = String.fromCharCode(cu);
+        i++;
+      }
+      return i;
+    }
+
+    int parsePattern(int pos) {
+      var p = _skipSpacesAndComments(code, pos);
+      if (p >= len) return p;
+      final cu = code.codeUnitAt(p);
+
+      // Object destructuring: `{ a, b: aliasB, c = 1, [k]: v, ...rest }`
+      if (cu == 0x7B) {
+        p++;
+        while (p < len) {
+          p = _skipSpacesAndComments(code, p);
+          if (p >= len) break;
+          if (code.codeUnitAt(p) == 0x7D) return p + 1;
+          if (code.codeUnitAt(p) == 0x2C) {
+            p++;
+            continue;
+          }
+          if (code.startsWith('...', p)) {
+            p = parsePattern(p + 3);
+            continue;
+          }
+          // Property key (ident, string, number, or computed `[expr]`)
+          String? keyIdent;
+          final kcu = code.codeUnitAt(p);
+          if (kcu == 0x5B) {
+            p = skipBalanced(p, 0x5B, 0x5D);
+          } else if (kcu == 0x27 || kcu == 0x22) {
+            p = _skipQuotedLiteral(code, p);
+          } else if (_isIdentStart(kcu)) {
+            final s = p;
+            p++;
+            while (p < len && _isIdentPart(code.codeUnitAt(p))) {
+              p++;
+            }
+            keyIdent = code.substring(s, p);
+          } else {
+            while (p < len && code.codeUnitAt(p) != 0x2C && code.codeUnitAt(p) != 0x7D && code.codeUnitAt(p) != 0x3A) {
+              p++;
+            }
+          }
+          p = _skipSpacesAndComments(code, p);
+          if (p < len && code.codeUnitAt(p) == 0x3A) {
+            // `prop: targetPattern`
+            p = parsePattern(p + 1);
+          } else if (keyIdent != null) {
+            names.add(keyIdent);
+          }
+          p = _skipSpacesAndComments(code, p);
+          if (p < len && code.codeUnitAt(p) == 0x3D) {
+            // default value `= expr`
+            p = skipExprUntil(p + 1, const {0x2C, 0x7D});
+          }
+        }
+        return p;
+      }
+
+      // Array destructuring: `[a, , b = 1, { c }, ...rest]`
+      if (cu == 0x5B) {
+        p++;
+        while (p < len) {
+          p = _skipSpacesAndComments(code, p);
+          if (p >= len) break;
+          if (code.codeUnitAt(p) == 0x5D) return p + 1;
+          if (code.codeUnitAt(p) == 0x2C) {
+            p++;
+            continue;
+          }
+          if (code.startsWith('...', p)) {
+            p = parsePattern(p + 3);
+          } else {
+            p = parsePattern(p);
+          }
+          p = _skipSpacesAndComments(code, p);
+          if (p < len && code.codeUnitAt(p) == 0x3D) {
+            p = skipExprUntil(p + 1, const {0x2C, 0x5D});
+          }
+        }
+        return p;
+      }
+
+      // Simple identifier
+      if (_isIdentStart(cu)) {
+        final s = p;
+        p++;
+        while (p < len && _isIdentPart(code.codeUnitAt(p))) {
+          p++;
+        }
+        names.add(code.substring(s, p));
+      }
+      return p;
+    }
+
+    var p = _skipSpacesAndComments(code, start);
+    while (p < len) {
+      final before = p;
+      p = parsePattern(p);
+      if (p == before) break;
+      p = _skipSpacesAndComments(code, p);
+      if (p < len && code.codeUnitAt(p) == 0x3D) {
+        p = skipExprUntil(p + 1, const {0x2C, 0x3B});
+      }
+      p = _skipSpacesAndComments(code, p);
+      if (p < len && code.codeUnitAt(p) == 0x2C) {
+        p = _skipSpacesAndComments(code, p + 1);
+        continue;
+      }
+      break;
+    }
+    return names;
   }
 
   /// Resolves an ESM import specifier to either a built-in virtual module key
