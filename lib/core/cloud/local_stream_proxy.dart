@@ -1637,9 +1637,14 @@ class LocalStreamProxy {
     if (entry.disposed) return null;
     final cancelToken = _CancellationToken();
     final activeReqs = <HttpClientRequest>{};
+    Completer<void>? activeDone;
     void cancelAll() {
       if (cancelToken.isCancelled) return;
       cancelToken.cancel();
+      final pendingDone = activeDone;
+      if (pendingDone != null && !pendingDone.isCompleted) {
+        pendingDone.completeError(const _CancelledException());
+      }
       for (final req in activeReqs.toList()) {
         try {
           req.abort();
@@ -1675,6 +1680,11 @@ class LocalStreamProxy {
       final builder = BytesBuilder(copy: false);
       var streamEndedNormally = false;
       final done = Completer<void>();
+      activeDone = done;
+      if (cancelToken.isCancelled || entry.disposed) {
+        _abortSilently(opened.request, res);
+        return null;
+      }
 
       void resetIdle() {
         idleTimer?.cancel();
@@ -3515,49 +3525,49 @@ class _RangeSession {
             });
           }
 
-          resetIdleTimer();
-          sub = res.listen(
-            (piece) {
-              if (isAborted()) {
-                if (!done.isCompleted) {
-                  done.completeError(const _CancelledException());
-                }
-                return;
-              }
-              if (piece.isEmpty) return;
-              resetIdleTimer();
-              entry.speedMeter.record(piece.length);
-              onBytesProgress?.call(piece.length);
-              final remaining = expectedLen - offset;
-              if (remaining > 0) {
-                final toCopy =
-                    piece.length <= remaining ? piece.length : remaining;
-                buffer.setRange(offset, offset + toCopy, piece, 0);
-                offset += toCopy;
-              }
-              // CRITICAL Keep-Alive fix: for exact 206 Range responses
-              // (Content-Length == expectedLen), wait for natural `onDone`
-              // instead of completing in `onData` + calling `sub.cancel()`,
-              // so Dart's HttpClient returns the TLS socket to the Keep-Alive
-              // pool instead of destroying and re-handshaking every chunk!
-              if (!exactContentLength &&
-                  offset >= expectedLen &&
-                  !done.isCompleted) {
-                done.complete();
-              }
-            },
-            onDone: () {
-              streamEndedNormally = true;
-              if (!done.isCompleted) done.complete();
-            },
-            onError: (Object e) {
-              if (!done.isCompleted) done.completeError(e);
-            },
-            cancelOnError: true,
-          );
-          _activeSubs.add(sub);
-
           try {
+            resetIdleTimer();
+            sub = res.listen(
+              (piece) {
+                if (isAborted()) {
+                  if (!done.isCompleted) {
+                    done.completeError(const _CancelledException());
+                  }
+                  return;
+                }
+                if (piece.isEmpty) return;
+                resetIdleTimer();
+                entry.speedMeter.record(piece.length);
+                onBytesProgress?.call(piece.length);
+                final remaining = expectedLen - offset;
+                if (remaining > 0) {
+                  final toCopy =
+                      piece.length <= remaining ? piece.length : remaining;
+                  buffer.setRange(offset, offset + toCopy, piece, 0);
+                  offset += toCopy;
+                }
+                // CRITICAL Keep-Alive fix: for exact 206 Range responses
+                // (Content-Length == expectedLen), wait for natural `onDone`
+                // instead of completing in `onData` + calling `sub.cancel()`,
+                // so Dart's HttpClient returns the TLS socket to the Keep-Alive
+                // pool instead of destroying and re-handshaking every chunk!
+                if (!exactContentLength &&
+                    offset >= expectedLen &&
+                    !done.isCompleted) {
+                  done.complete();
+                }
+              },
+              onDone: () {
+                streamEndedNormally = true;
+                if (!done.isCompleted) done.complete();
+              },
+              onError: (Object e) {
+                if (!done.isCompleted) done.completeError(e);
+              },
+              cancelOnError: true,
+            );
+            _activeSubs.add(sub);
+
             await done.future.timeout(proxy.chunkTimeout);
           } finally {
             idleTimer?.cancel();

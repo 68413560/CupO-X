@@ -332,6 +332,7 @@ class CupoFocusableBox extends StatefulWidget {
     this.skipTraversal = false,
     this.ensureVisibleOnFocus = true,
     this.onFocusChange,
+    this.onHoverChange,
     this.onLongPress,
   });
 
@@ -344,6 +345,7 @@ class CupoFocusableBox extends StatefulWidget {
   final bool skipTraversal;
   final bool ensureVisibleOnFocus;
   final ValueChanged<bool>? onFocusChange;
+  final ValueChanged<bool>? onHoverChange;
 
   @override
   State<CupoFocusableBox> createState() => _CupoFocusableBoxState();
@@ -398,9 +400,11 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
             : MouseCursor.defer,
         onEnter: (_) {
           if (!_hovered) setState(() => _hovered = true);
+          widget.onHoverChange?.call(true);
         },
         onExit: (_) {
           if (_hovered) setState(() => _hovered = false);
+          widget.onHoverChange?.call(false);
         },
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,

@@ -19,6 +19,7 @@ import '../../core/player/player_aspect_mode.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/episode_picker_widgets.dart';
 import '../widgets/player_touch_gesture_layer.dart';
 import '../widgets/tv_focusable.dart';
 
@@ -1250,6 +1251,7 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     final shouldUseProxy = variant.useLocalProxy && !forceBypassProxy;
+    final proxy = widget.sourceManager.panResolver.streamProxy;
 
     setState(() {
       _selectedVariantIndex = index;
@@ -1260,12 +1262,12 @@ class _PlayerPageState extends State<PlayerPage> {
       _activeDoviEngine = ActiveDoviEngine.none;
       _resolvingHint = shouldUseProxy
           ? (LocalStreamProxy.isPlaylistUrl(variant.url)
-              ? '正在启动 4 路并发 HLS 预取缓冲 (${variant.label})...'
+              ? '正在启动 ${proxy.hlsPrefetchCount} 路并发 HLS 预取缓冲 (${variant.label})...'
               : (variant.isVip == false
-                  ? '正在启动 24 路非会员并发加速 (${variant.label})...'
+                  ? '正在启动 ${proxy.nonVipConcurrency} 路非会员并发加速 (${variant.label})...'
                   : (variant.mirrorUrls.length > 1
-                      ? '正在启动 16 路多节点极速缓冲 (${variant.label})...'
-                      : '正在启动 8 路并发缓冲 (${variant.label})...')))
+                      ? '正在启动 ${proxy.multiMirrorConcurrency} 路多节点极速缓冲 (${variant.label})...'
+                      : '正在启动 ${proxy.maxConcurrency} 路并发缓冲 (${variant.label})...')))
           : (isAutoFallback
               ? '正在自动兼容重连 (${variant.label})...'
               : '正在切换至 ${variant.label}...');
@@ -2182,82 +2184,24 @@ class _PlayerPageState extends State<PlayerPage> {
     final src = _currentSource;
     if (src == null) return;
 
+    final isCompactHeight = MediaQuery.sizeOf(context).height < 450;
     showModalBottomSheet<void>(
       context: context,
       backgroundColor: CupoColors.surface,
       isScrollControlled: true,
       builder: (ctx) => DraggableScrollableSheet(
         expand: false,
-        initialChildSize: 0.55,
-        maxChildSize: 0.85,
-        builder: (_, scrollCtrl) => Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                '选集 · ${src.name}（共 ${src.episodes.length} 集）',
-                style: const TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 14),
-              Expanded(
-                child: GridView.builder(
-                  controller: scrollCtrl,
-                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-                    maxCrossAxisExtent: 150,
-                    mainAxisSpacing: 10,
-                    crossAxisSpacing: 10,
-                    childAspectRatio: 2.9,
-                  ),
-                  itemCount: src.episodes.length,
-                  itemBuilder: (_, idx) {
-                    final ep = src.episodes[idx];
-                    final selected = idx == _episodeIndex;
-                    return InkWell(
-                      borderRadius: BorderRadius.circular(10),
-                      onTap: () {
-                        Navigator.of(ctx).pop();
-                        if (!mounted) return;
-                        _playEpisode(idx, seekMs: 0);
-                      },
-                      child: Container(
-                        alignment: Alignment.center,
-                        padding: const EdgeInsets.symmetric(horizontal: 10),
-                        decoration: BoxDecoration(
-                          color: selected
-                              ? CupoColors.red
-                              : CupoColors.surfaceElevated,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(
-                            color: selected
-                                ? CupoColors.red
-                                : CupoColors.hairline,
-                          ),
-                        ),
-                        child: Text(
-                          ep.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: selected
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                            fontWeight:
-                                selected ? FontWeight.w700 : FontWeight.w500,
-                          ),
-                        ),
-                      ),
-                    );
-                  },
-                ),
-              ),
-            ],
-          ),
+        initialChildSize: isCompactHeight ? 0.82 : 0.62,
+        maxChildSize: 0.9,
+        builder: (_, scrollCtrl) => PlayerEpisodeSheet(
+          source: src,
+          currentEpisodeIndex: _episodeIndex,
+          scrollController: scrollCtrl,
+          onSelectEpisode: (idx) {
+            Navigator.of(ctx).pop();
+            if (!mounted) return;
+            _playEpisode(idx, seekMs: 0);
+          },
         ),
       ),
     );

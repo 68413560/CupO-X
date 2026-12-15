@@ -1707,8 +1707,10 @@ __out || '{"ok":false,"error":"JXA async execution timed out","localDirty":{}}';
       ['-l', 'JavaScript', '-e', script],
       runInShell: false,
     );
-    final stdoutFuture = utf8.decoder.bind(proc.stdout).join();
-    final stderrFuture = utf8.decoder.bind(proc.stderr).join();
+    final stdoutFuture =
+        const Utf8Decoder(allowMalformed: true).bind(proc.stdout).join();
+    final stderrFuture =
+        const Utf8Decoder(allowMalformed: true).bind(proc.stderr).join();
     final int exitCode;
     try {
       exitCode = await proc.exitCode.timeout(const Duration(seconds: 25));

@@ -11,6 +11,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
+import '../widgets/episode_picker_widgets.dart';
 import '../widgets/tv_focusable.dart';
 import 'player_page.dart';
 
@@ -252,6 +253,10 @@ class _DetailPageState extends State<DetailPage> {
   bool _reversedOrder = false;
   int _selectedRouteIndex = 0;
   int _selectedChunkIndex = 0;
+  final ValueNotifier<String> _episodePreviewTitle = ValueNotifier<String>('');
+  int? _hoveredEpisodeOriginalIndex;
+  int? _focusedEpisodeOriginalIndex;
+  int? _longPressedEpisodeOriginalIndex;
 
   @override
   void initState() {
@@ -259,6 +264,40 @@ class _DetailPageState extends State<DetailPage> {
     _vod = _withOrderedRoutes(widget.initialItem);
     _refreshLocalState();
     _loadMetadataAndDetail();
+  }
+
+  @override
+  void dispose() {
+    _episodePreviewTitle.dispose();
+    super.dispose();
+  }
+
+  void _resetEpisodePreview() {
+    _hoveredEpisodeOriginalIndex = null;
+    _focusedEpisodeOriginalIndex = null;
+    _longPressedEpisodeOriginalIndex = null;
+    if (_episodePreviewTitle.value.isNotEmpty) {
+      _episodePreviewTitle.value = '';
+    }
+  }
+
+  void _syncEpisodePreview(PlaySource activeSource) {
+    final targetIdx = _hoveredEpisodeOriginalIndex ??
+        _longPressedEpisodeOriginalIndex ??
+        _focusedEpisodeOriginalIndex;
+    if (targetIdx != null &&
+        targetIdx >= 0 &&
+        targetIdx < activeSource.episodes.length) {
+      final full =
+          EpisodePickerHelper.fullTitle(activeSource.episodes[targetIdx]);
+      if (_episodePreviewTitle.value != full) {
+        _episodePreviewTitle.value = full;
+      }
+      return;
+    }
+    if (_episodePreviewTitle.value.isNotEmpty) {
+      _episodePreviewTitle.value = '';
+    }
   }
 
   void _refreshLocalState() {
@@ -866,6 +905,7 @@ class _DetailPageState extends State<DetailPage> {
                   selected: i == _selectedRouteIndex,
                   autoSelectOnFocus: true,
                   onSelect: () {
+                    _resetEpisodePreview();
                     setState(() {
                       _selectedRouteIndex = i;
                       _selectedChunkIndex = 0;
@@ -934,7 +974,10 @@ class _DetailPageState extends State<DetailPage> {
                       horizontal: 12,
                       vertical: 6,
                     ),
-                    onSelect: () => setState(() => _selectedChunkIndex = c),
+                    onSelect: () {
+                      _resetEpisodePreview();
+                      setState(() => _selectedChunkIndex = c);
+                    },
                   ),
                 ],
               ],
@@ -951,106 +994,163 @@ class _DetailPageState extends State<DetailPage> {
                   e.ep,
                   source: activeSource,
                   index: e.originalIndex,
-                  maxLen: isWide ? 36 : 30,
+                  maxLen: isWide ? 44 : 36,
                 ),
             ];
-            final hasLongNames = labels.any((l) => l.length > 14);
-            return GridView.builder(
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
-                maxCrossAxisExtent:
-                    hasLongNames ? (isWide ? 360 : 320) : 170,
-                mainAxisSpacing: 10,
-                crossAxisSpacing: 10,
-                childAspectRatio:
-                    hasLongNames ? (isWide ? 5.6 : 4.8) : 3.1,
-              ),
-              itemCount: visible.length,
-              itemBuilder: (_, idx) {
-                final entry = visible[idx];
-                final isResumedEp = _history != null &&
+            final hasLongNames = EpisodePickerHelper.hasLongTitles(labels);
+            final resumedIndex = _history != null &&
                     _history!.routeIndex == _selectedRouteIndex &&
-                    _history!.episodeIndex == entry.originalIndex;
-                final fullName = entry.ep.panFileName.isNotEmpty
-                    ? entry.ep.panFileName
-                    : entry.ep.name;
-                final displayLabel = labels[idx];
+                    _history!.episodeIndex >= 0 &&
+                    _history!.episodeIndex < activeSource.episodes.length
+                ? _history!.episodeIndex
+                : null;
+            final defaultPreviewTitle = resumedIndex != null
+                ? EpisodePickerHelper.fullTitle(
+                    activeSource.episodes[resumedIndex],
+                  )
+                : (visible.isNotEmpty
+                    ? EpisodePickerHelper.fullTitle(visible.first.ep)
+                    : '');
 
-                return Tooltip(
-                  message: fullName,
-                  waitDuration: const Duration(milliseconds: 350),
-                  child: CupoFocusableBox(
-                    onTap: () => _openPlayer(
-                      routeIndex: _selectedRouteIndex,
-                      episodeIndex: entry.originalIndex,
-                      positionMs: isResumedEp ? _history!.positionMs : 0,
-                    ),
-                    builder: (_, focused, hovered) => AnimatedContainer(
-                      duration: const Duration(milliseconds: 140),
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      decoration: BoxDecoration(
-                        color: isResumedEp
-                            ? CupoColors.red.withValues(alpha: 0.22)
-                            : (focused || hovered
-                                ? CupoColors.surfaceElevated
-                                : CupoColors.surface),
-                        borderRadius: BorderRadius.circular(10),
-                        border: Border.all(
-                          color: focused
-                              ? Colors.white
-                              : (isResumedEp
-                                  ? CupoColors.red
-                                  : CupoColors.hairline),
-                          width: focused ? 2.0 : (isResumedEp ? 1.3 : 1.0),
-                        ),
-                        boxShadow: focused
-                            ? [
-                                BoxShadow(
-                                  color: Colors.white.withValues(alpha: 0.16),
-                                  blurRadius: 10,
-                                ),
-                              ]
-                            : const [],
-                      ),
-                      alignment: hasLongNames
-                          ? Alignment.centerLeft
-                          : Alignment.center,
-                      child: Row(
-                        mainAxisAlignment: hasLongNames
-                            ? MainAxisAlignment.start
-                            : MainAxisAlignment.center,
-                        children: [
-                          if (isResumedEp) ...[
-                            const Icon(
-                              Icons.play_arrow_rounded,
-                              size: 16,
-                              color: CupoColors.red,
-                            ),
-                            const SizedBox(width: 4),
-                          ],
-                          Flexible(
-                            child: Text(
-                              displayLabel,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: isResumedEp || focused
-                                    ? Colors.white
-                                    : CupoColors.textPrimary,
-                                fontSize: 13,
-                                fontWeight: isResumedEp || focused
-                                    ? FontWeight.w700
-                                    : FontWeight.w500,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (visible.isNotEmpty) ...[
+                  ValueListenableBuilder<String>(
+                    valueListenable: _episodePreviewTitle,
+                    builder: (_, activePreview, _) =>
+                        EpisodeFullTitlePreviewBar(
+                      key: const ValueKey('detail_episode_preview_bar'),
+                      title: activePreview.isNotEmpty
+                          ? activePreview
+                          : defaultPreviewTitle,
                     ),
                   ),
-                );
-              },
+                  const SizedBox(height: 12),
+                ],
+                GridView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  gridDelegate: EpisodePickerHelper.buildGridDelegate(
+                    context: context,
+                    hasLongTitles: hasLongNames,
+                    shortMaxCrossAxisExtent: 165,
+                  ),
+                  itemCount: visible.length,
+                  itemBuilder: (_, idx) {
+                    final entry = visible[idx];
+                    final isResumedEp = _history != null &&
+                        _history!.routeIndex == _selectedRouteIndex &&
+                        _history!.episodeIndex == entry.originalIndex;
+                    final fullName = EpisodePickerHelper.fullTitle(entry.ep);
+                    final displayLabel = labels[idx];
+
+                    return EpisodeInteractiveTile(
+                      key: ValueKey('detail_episode_tile_${entry.originalIndex}'),
+                      fullTitle: fullName,
+                      onHoverChange: (hovered) {
+                        if (hovered) {
+                          _hoveredEpisodeOriginalIndex = entry.originalIndex;
+                          _longPressedEpisodeOriginalIndex = null;
+                        } else if (_hoveredEpisodeOriginalIndex ==
+                            entry.originalIndex) {
+                          _hoveredEpisodeOriginalIndex = null;
+                        }
+                        _syncEpisodePreview(activeSource);
+                      },
+                      onFocusChange: (focused) {
+                        if (focused) {
+                          _focusedEpisodeOriginalIndex = entry.originalIndex;
+                          _longPressedEpisodeOriginalIndex = null;
+                        } else if (_focusedEpisodeOriginalIndex ==
+                            entry.originalIndex) {
+                          _focusedEpisodeOriginalIndex = null;
+                        }
+                        _syncEpisodePreview(activeSource);
+                      },
+                      onLongPressPreview: () {
+                        _longPressedEpisodeOriginalIndex = entry.originalIndex;
+                        _syncEpisodePreview(activeSource);
+                      },
+                      onTap: () => _openPlayer(
+                        routeIndex: _selectedRouteIndex,
+                        episodeIndex: entry.originalIndex,
+                        positionMs: isResumedEp ? _history!.positionMs : 0,
+                      ),
+                      builder: (_, focused, hovered) => AnimatedContainer(
+                        duration: const Duration(milliseconds: 140),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 11,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: isResumedEp
+                              ? CupoColors.red.withValues(alpha: 0.22)
+                              : (focused || hovered
+                                  ? CupoColors.surfaceElevated
+                                  : CupoColors.surface),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: focused
+                                ? Colors.white
+                                : (isResumedEp
+                                    ? CupoColors.red
+                                    : (hovered
+                                        ? Colors.white.withValues(alpha: 0.35)
+                                        : CupoColors.hairline)),
+                            width:
+                                focused ? 2.0 : (isResumedEp ? 1.3 : 1.0),
+                          ),
+                          boxShadow: focused
+                              ? [
+                                  BoxShadow(
+                                    color:
+                                        Colors.white.withValues(alpha: 0.16),
+                                    blurRadius: 10,
+                                  ),
+                                ]
+                              : const [],
+                        ),
+                        alignment: hasLongNames
+                            ? Alignment.centerLeft
+                            : Alignment.center,
+                        child: Row(
+                          mainAxisAlignment: hasLongNames
+                              ? MainAxisAlignment.start
+                              : MainAxisAlignment.center,
+                          children: [
+                            if (isResumedEp) ...[
+                              const Icon(
+                                Icons.play_arrow_rounded,
+                                size: 16,
+                                color: CupoColors.red,
+                              ),
+                              const SizedBox(width: 4),
+                            ],
+                            Flexible(
+                              child: Text(
+                                displayLabel,
+                                maxLines: hasLongNames ? 2 : 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: isResumedEp || focused
+                                      ? Colors.white
+                                      : CupoColors.textPrimary,
+                                  fontSize: 12.5,
+                                  height: 1.25,
+                                  fontWeight: isResumedEp || focused
+                                      ? FontWeight.w700
+                                      : FontWeight.w500,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ],
             );
           },
         ),
