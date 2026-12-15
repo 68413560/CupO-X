@@ -2189,6 +2189,8 @@ class _PlayerPageState extends State<PlayerPage> {
       context: context,
       backgroundColor: CupoColors.surface,
       isScrollControlled: true,
+      useSafeArea: true,
+      constraints: const BoxConstraints(maxWidth: 900),
       builder: (ctx) => DraggableScrollableSheet(
         expand: false,
         initialChildSize: isCompactHeight ? 0.82 : 0.62,

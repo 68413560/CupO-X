@@ -4,14 +4,66 @@ import '../../core/models/vod_item.dart';
 import '../theme/cupo_theme.dart';
 import 'tv_focusable.dart';
 
-/// Shared episode full-title utilities for both [PlayerPage] episode drawer and
-/// [DetailPage] episode selector grid across all 5 platforms
+/// Immutable layout decision computed from the active route's episode labels
+/// and the available container width.
+class EpisodeLayoutSpec {
+  const EpisodeLayoutSpec({
+    required this.isLongTitleMode,
+    required this.columnCount,
+    required this.maxLines,
+  });
+
+  final bool isLongTitleMode;
+  final int columnCount;
+  final int maxLines;
+
+  @override
+  bool operator ==(Object other) =>
+      identical(this, other) ||
+      other is EpisodeLayoutSpec &&
+          isLongTitleMode == other.isLongTitleMode &&
+          columnCount == other.columnCount &&
+          maxLines == other.maxLines;
+
+  @override
+  int get hashCode => Object.hash(isLongTitleMode, columnCount, maxLines);
+
+  @override
+  String toString() =>
+      'EpisodeLayoutSpec(isLongTitleMode: $isLongTitleMode, columnCount: $columnCount, maxLines: $maxLines)';
+}
+
+/// Shared episode layout & title utilities for both [PlayerPage] episode sheet
+/// and [DetailPage] episode selector across all 5 platforms
 /// (macOS / Windows / iOS / Android Phone & Tablet / Android TV).
 abstract final class EpisodePickerHelper {
-  /// Character-count threshold beyond which episode grids switch to wider
-  /// 2–3 column adaptive tiles with `maxLines: 2` so long variety-show / cloud
-  /// filenames (e.g. `2026.10.29_第3期（下）加更版_4K`) stay readable at a glance.
-  static const int longTitleCharThreshold = 10;
+  /// Available-width breakpoint (in logical pixels) separating 1-column portrait
+  /// phone cards (`< 460dp`) from 2-column landscape/tablet/desktop/TV cards
+  /// (`>= 460dp`) in long-title mode.
+  static const double longTitleTwoColumnBreakpoint = 460.0;
+
+  /// Visual width (in half-width units: ASCII=1, CJK/full-width=2) above which
+  /// even a single episode switches the route into long-title full-display mode.
+  static const int longTitleAnyVisualThreshold = 18;
+
+  /// Visual width threshold at the 75th percentile (top 25% of episodes) to
+  /// trigger long-title mode for moderately long variety/cloud labels such as
+  /// `2026.10.29 正片` or `第3期（上）正片`.
+  static const int longTitlePercentileVisualThreshold = 14;
+
+  /// Maximum lines rendered inside a long-title card so ordinary 15–60 char
+  /// variety/cloud names display 100% verbatim with zero ellipsis, while rare
+  /// 100+ char torrent names safely clamp at line 4.
+  static const int longTitleMaxLines = 4;
+
+  /// Minimum interactive height (`>= 44dp`) for comfortable mobile touch targets
+  /// and crisp TV D-Pad focus frames.
+  static const double minTileHeight = 46.0;
+
+  static final RegExp _genericPanNamePattern = RegExp(
+    r'^(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+$',
+    caseSensitive: false,
+  );
 
   /// Returns the fullest human-readable episode title available.
   static String fullTitle(PlayEpisode ep) {
@@ -22,55 +74,105 @@ abstract final class EpisodePickerHelper {
   }
 
   /// Returns the primary display label inside an episode tile when no custom
-  /// purifier is applied.
+  /// purifier is applied. Falls back to [PlayEpisode.panFileName] when
+  /// [PlayEpisode.name] is empty or a generic placeholder like `夸克网盘 #1`.
   static String tileLabel(PlayEpisode ep) {
     final name = ep.name.trim();
-    if (name.isNotEmpty) return name;
-    return ep.panFileName.trim();
-  }
-
-  /// Returns `true` if any episode label in [labels] exceeds
-  /// [longTitleCharThreshold] characters.
-  static bool hasLongTitles(Iterable<String> labels) {
-    return labels.any((l) => l.trim().length > longTitleCharThreshold);
-  }
-
-  /// Computes a responsive grid delegate for episode pickers:
-  /// - When [hasLongTitles] is `true`:
-  ///   * Narrow portrait phones (`360×640`, `390×844`) & landscape phones
-  ///     (`812×375`) use **2 wide columns** with generous 2-line tile height.
-  ///   * Tablets, desktops, and TVs (`960×540`, `1280×720`, `1280×800`) use
-  ///     **3 wide columns** with 2-line tile height.
-  /// - When [hasLongTitles] is `false`:
-  ///   * Keeps compact multi-column tiles so short names (`第01集`) never waste space.
-  static SliverGridDelegate buildGridDelegate({
-    required BuildContext context,
-    required bool hasLongTitles,
-    double shortMaxCrossAxisExtent = 150,
-  }) {
-    if (!hasLongTitles) {
-      return SliverGridDelegateWithMaxCrossAxisExtent(
-        maxCrossAxisExtent: shortMaxCrossAxisExtent,
-        mainAxisSpacing: 10,
-        crossAxisSpacing: 10,
-        mainAxisExtent: 46,
-      );
+    final pan = ep.panFileName.trim();
+    if ((name.isEmpty || _genericPanNamePattern.hasMatch(name)) &&
+        pan.isNotEmpty) {
+      return pan;
     }
-    final screen = MediaQuery.sizeOf(context);
-    final isPhoneViewport = screen.width < 600 || screen.height < 450;
-    final crossAxisCount = isPhoneViewport ? 2 : 3;
-    return SliverGridDelegateWithFixedCrossAxisCount(
-      crossAxisCount: crossAxisCount,
-      mainAxisSpacing: 10,
-      crossAxisSpacing: 10,
-      mainAxisExtent: 60,
+    if (name.isNotEmpty) return name;
+    return pan;
+  }
+
+  /// Estimates visual width in half-width units (ASCII/narrow = 1, CJK/wide = 2).
+  static int visualLength(String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return 0;
+    var units = 0;
+    for (final rune in trimmed.runes) {
+      units += _isWideRune(rune) ? 2 : 1;
+    }
+    return units;
+  }
+
+  static bool _isWideRune(int rune) {
+    return (rune >= 0x1100 && rune <= 0x115F) ||
+        (rune >= 0x2E80 && rune <= 0xA4CF) ||
+        (rune >= 0xAC00 && rune <= 0xD7A3) ||
+        (rune >= 0xF900 && rune <= 0xFAFF) ||
+        (rune >= 0xFE10 && rune <= 0xFE6F) ||
+        (rune >= 0xFF00 && rune <= 0xFF60) ||
+        (rune >= 0xFFE0 && rune <= 0xFFE6) ||
+        (rune >= 0x1F300 && rune <= 0x1FAFF) ||
+        (rune >= 0x20000 && rune <= 0x2FFFD);
+  }
+
+  /// Returns `true` when the active route's episode labels should use the
+  /// spacious 1–2 column full-title flexible-height layout instead of the
+  /// compact multi-column grid.
+  static bool hasLongTitles(Iterable<String> labels) {
+    final lengths = <int>[];
+    var maxLen = 0;
+    for (final raw in labels) {
+      final v = visualLength(raw);
+      if (v <= 0) continue;
+      lengths.add(v);
+      if (v > maxLen) maxLen = v;
+    }
+    if (lengths.isEmpty) return false;
+    if (maxLen >= longTitleAnyVisualThreshold) return true;
+    lengths.sort();
+    final p75Idx = ((lengths.length - 1) * 0.75).floor();
+    return lengths[p75Idx] >= longTitlePercentileVisualThreshold;
+  }
+
+  /// Computes responsive column count for [availableWidth]:
+  /// - Long-title mode:
+  ///   * `< 460dp` (portrait phones): **1 column** (full-width card)
+  ///   * `>= 460dp` (landscape phones, tablets, desktops, TVs): **2 columns**
+  /// - Short-title mode (compact multi-column grid):
+  ///   * `< 380dp`: **3 columns** (narrow portrait phones)
+  ///   * `380..579dp`: **4 columns** (large phones / compact panels)
+  ///   * `580..839dp`: **5 columns** (landscape phones / medium tablets)
+  ///   * `>= 840dp`: **6 columns** (tablets / desktops / TVs)
+  static int columnCountForWidth(
+    double availableWidth, {
+    required bool isLongTitleMode,
+  }) {
+    if (isLongTitleMode) {
+      return availableWidth < longTitleTwoColumnBreakpoint ? 1 : 2;
+    }
+    if (availableWidth < 380) return 3;
+    if (availableWidth < 580) return 4;
+    if (availableWidth < 840) return 5;
+    return 6;
+  }
+
+  /// Resolves the complete [EpisodeLayoutSpec] from the route's labels and
+  /// available container width.
+  static EpisodeLayoutSpec resolveLayout({
+    required Iterable<String> labels,
+    required double availableWidth,
+  }) {
+    final isLong = hasLongTitles(labels);
+    return EpisodeLayoutSpec(
+      isLongTitleMode: isLong,
+      columnCount: columnCountForWidth(
+        availableWidth,
+        isLongTitleMode: isLong,
+      ),
+      maxLines: isLong ? longTitleMaxLines : 1,
     );
   }
 }
 
-/// High-contrast dark frosted-glass tooltip showing the complete episode title
-/// on desktop mouse hover (`180ms`) or touch long-press (programmatically
-/// triggered without firing `onTap` episode switch).
+/// Lightweight dark frosted-glass tooltip showing the complete episode title on
+/// desktop mouse hover (`180ms`) or touch long-press (programmatically opened
+/// without firing `onTap` episode switch) as a subtle fallback for extreme
+/// 100+ character filenames.
 class EpisodeFullTitleTooltip extends StatelessWidget {
   const EpisodeFullTitleTooltip({
     super.key,
@@ -123,11 +225,11 @@ class EpisodeFullTitleTooltip extends StatelessWidget {
   }
 }
 
-/// Wrapper combining [EpisodeFullTitleTooltip] and [CupoFocusableBox] so that:
-/// - Desktop hover updates preview + opens dark frosted tooltip (`180ms`);
-/// - TV D-Pad focus updates preview + renders crisp high-contrast focus frame;
-/// - Touch long-press programmatically opens the tooltip AND updates the top
-///   preview bar WITHOUT triggering [onTap] episode playback.
+/// Interactive episode tile combining [EpisodeFullTitleTooltip] and
+/// [CupoFocusableBox]:
+/// - Desktop hover highlights the tile & opens the lightweight tooltip (`180ms`)
+/// - TV D-Pad focus renders a high-contrast white focus rim & scrolls smoothly
+/// - Touch long-press opens the tooltip WITHOUT triggering [onTap]
 class EpisodeInteractiveTile extends StatefulWidget {
   const EpisodeInteractiveTile({
     super.key,
@@ -136,7 +238,6 @@ class EpisodeInteractiveTile extends StatefulWidget {
     required this.builder,
     this.onHoverChange,
     this.onFocusChange,
-    this.onLongPressPreview,
     this.autofocus = false,
   });
 
@@ -146,7 +247,6 @@ class EpisodeInteractiveTile extends StatefulWidget {
       builder;
   final ValueChanged<bool>? onHoverChange;
   final ValueChanged<bool>? onFocusChange;
-  final VoidCallback? onLongPressPreview;
   final bool autofocus;
 
   @override
@@ -157,7 +257,6 @@ class _EpisodeInteractiveTileState extends State<EpisodeInteractiveTile> {
   final GlobalKey<TooltipState> _tooltipKey = GlobalKey<TooltipState>();
 
   void _handleLongPress() {
-    widget.onLongPressPreview?.call();
     _tooltipKey.currentState?.ensureTooltipVisible();
   }
 
@@ -178,72 +277,138 @@ class _EpisodeInteractiveTileState extends State<EpisodeInteractiveTile> {
   }
 }
 
-/// Sleek live full-title preview strip rendered above episode grids so desktop
-/// hover, TV D-Pad focus, touch long-press, and the currently playing episode
-/// all display their complete title cleanly (capped at 2 lines so compact
-/// viewports like `960×540` TV or `812×375` landscape phone never overflow).
-class EpisodeFullTitlePreviewBar extends StatelessWidget {
-  const EpisodeFullTitlePreviewBar({
+/// Dual-mode adaptive episode collection shared by [PlayerEpisodeSheet] and
+/// [DetailPage]:
+/// - **Short-title mode**: compact multi-column [GridView.builder] (3–6 cols,
+///   fixed `46dp` tile height, single-line centered labels).
+/// - **Long-title mode**: virtualized row-based [ListView.builder] (1 col on
+///   `< 460dp` portrait phones; 2 equal-height stretched cols on `>= 460dp`
+///   landscape phones, tablets, desktops, and TVs) with natural flexible height
+///   and zero fixed aspect-ratio lock.
+class EpisodeAdaptiveCollection extends StatelessWidget {
+  const EpisodeAdaptiveCollection({
     super.key,
-    required this.title,
+    required this.itemCount,
+    required this.isLongTitleMode,
+    required this.itemBuilder,
+    this.controller,
+    this.shrinkWrap = false,
+    this.physics,
+    this.padding = EdgeInsets.zero,
+    this.mainAxisSpacing = 10,
+    this.crossAxisSpacing = 10,
+    this.shortTileHeight = EpisodePickerHelper.minTileHeight,
+    this.cacheExtent = 360,
   });
 
-  final String title;
+  final int itemCount;
+  final bool isLongTitleMode;
+  final Widget Function(
+    BuildContext context,
+    int index,
+    EpisodeLayoutSpec layout,
+  ) itemBuilder;
+  final ScrollController? controller;
+  final bool shrinkWrap;
+  final ScrollPhysics? physics;
+  final EdgeInsetsGeometry padding;
+  final double mainAxisSpacing;
+  final double crossAxisSpacing;
+  final double shortTileHeight;
+  final double cacheExtent;
 
   @override
   Widget build(BuildContext context) {
-    final trimmed = title.trim();
-    if (trimmed.isEmpty) return const SizedBox.shrink();
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
-      decoration: BoxDecoration(
-        color: const Color(0xCC181C26),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(
-          color: Colors.white.withValues(alpha: 0.12),
-        ),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Padding(
-            padding: EdgeInsets.only(top: 1.5),
-            child: Icon(
-              Icons.subtitles_outlined,
-              size: 15,
-              color: CupoColors.red,
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final availableWidth = constraints.maxWidth.isFinite
+            ? constraints.maxWidth
+            : MediaQuery.sizeOf(context).width;
+        final columnCount = EpisodePickerHelper.columnCountForWidth(
+          availableWidth,
+          isLongTitleMode: isLongTitleMode,
+        );
+        final layout = EpisodeLayoutSpec(
+          isLongTitleMode: isLongTitleMode,
+          columnCount: columnCount,
+          maxLines:
+              isLongTitleMode ? EpisodePickerHelper.longTitleMaxLines : 1,
+        );
+
+        if (!isLongTitleMode) {
+          return GridView.builder(
+            key: const ValueKey('episode_short_grid'),
+            controller: controller,
+            shrinkWrap: shrinkWrap,
+            physics: physics,
+            padding: padding,
+            scrollCacheExtent: shrinkWrap ? null : ScrollCacheExtent.pixels(cacheExtent),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: columnCount,
+              mainAxisSpacing: mainAxisSpacing,
+              crossAxisSpacing: crossAxisSpacing,
+              mainAxisExtent: shortTileHeight,
             ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '当前预览：$trimmed',
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              softWrap: true,
-              style: const TextStyle(
-                color: CupoColors.textPrimary,
-                fontSize: 12.5,
-                height: 1.3,
-                fontWeight: FontWeight.w600,
+            itemCount: itemCount,
+            itemBuilder: (ctx, idx) => itemBuilder(ctx, idx, layout),
+          );
+        }
+
+        final rowCount = (itemCount / columnCount).ceil();
+        return ListView.builder(
+          key: const ValueKey('episode_long_list'),
+          controller: controller,
+          shrinkWrap: shrinkWrap,
+          physics: physics,
+          padding: padding,
+          scrollCacheExtent: shrinkWrap ? null : ScrollCacheExtent.pixels(cacheExtent),
+          itemCount: rowCount,
+          itemBuilder: (ctx, rowIndex) {
+            final isLastRow = rowIndex == rowCount - 1;
+            final bottomGap = isLastRow ? 0.0 : mainAxisSpacing;
+            if (columnCount == 1) {
+              return Padding(
+                key: ValueKey('episode_long_row_$rowIndex'),
+                padding: EdgeInsets.only(bottom: bottomGap),
+                child: itemBuilder(ctx, rowIndex, layout),
+              );
+            }
+            final firstIdx = rowIndex * columnCount;
+            final secondIdx = firstIdx + 1;
+            return Padding(
+              key: ValueKey('episode_long_row_$rowIndex'),
+              padding: EdgeInsets.only(bottom: bottomGap),
+              child: IntrinsicHeight(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(child: itemBuilder(ctx, firstIdx, layout)),
+                    SizedBox(width: crossAxisSpacing),
+                    Expanded(
+                      child: secondIdx < itemCount
+                          ? itemBuilder(ctx, secondIdx, layout)
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ),
-        ],
-      ),
+            );
+          },
+        );
+      },
     );
   }
 }
 
-/// Interactive episode picker sheet used inside [PlayerPage].
-/// Covers all 5 platforms with:
-/// 1. Dark frosted-glass hover (`180ms`) & touch long-press [EpisodeFullTitleTooltip]
-/// 2. Live top [EpisodeFullTitlePreviewBar] tracking hover, TV D-Pad focus,
-///    touch long-press, and active playing episode (max 2 lines)
-/// 3. Responsive 2–3 column wide adaptive grid + `maxLines: 2` for long titles
-/// 4. Strict iOS/mobile `SafeArea` & compact-viewport zero-overflow layout
-class PlayerEpisodeSheet extends StatefulWidget {
+/// Interactive episode picker sheet used inside [PlayerPage] across all 5
+/// platforms:
+/// - Short titles: compact 3–6 column grid (`maxLines: 1`)
+/// - Long variety/cloud titles: virtualized 1-col (`< 460dp`) or 2-col
+///   (`>= 460dp`) flexible-height cards (`softWrap: true`, `maxLines: 4`)
+///   showing full titles directly with no redundant top preview bar
+/// - Lightweight `180ms` hover / touch long-press [EpisodeFullTitleTooltip]
+///   fallback + strict bottom [SafeArea] & crisp TV D-Pad focus rim
+class PlayerEpisodeSheet extends StatelessWidget {
   const PlayerEpisodeSheet({
     super.key,
     required this.source,
@@ -258,63 +423,12 @@ class PlayerEpisodeSheet extends StatefulWidget {
   final ScrollController? scrollController;
 
   @override
-  State<PlayerEpisodeSheet> createState() => _PlayerEpisodeSheetState();
-}
-
-class _PlayerEpisodeSheetState extends State<PlayerEpisodeSheet> {
-  late final ValueNotifier<int> _previewIndexNotifier;
-  int? _hoveredIndex;
-  int? _focusedIndex;
-  int? _longPressedIndex;
-
-  int get _safeCurrentIndex {
-    final len = widget.source.episodes.length;
-    if (len == 0) return 0;
-    return widget.currentEpisodeIndex.clamp(0, len - 1);
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    _previewIndexNotifier = ValueNotifier<int>(_safeCurrentIndex);
-  }
-
-  @override
-  void didUpdateWidget(covariant PlayerEpisodeSheet oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.source != widget.source ||
-        oldWidget.currentEpisodeIndex != widget.currentEpisodeIndex) {
-      _hoveredIndex = null;
-      _focusedIndex = null;
-      _longPressedIndex = null;
-      _syncPreviewIndex();
-    }
-  }
-
-  @override
-  void dispose() {
-    _previewIndexNotifier.dispose();
-    super.dispose();
-  }
-
-  void _syncPreviewIndex() {
-    final len = widget.source.episodes.length;
-    if (len == 0) return;
-    final target = (_hoveredIndex ??
-            _longPressedIndex ??
-            _focusedIndex ??
-            _safeCurrentIndex)
-        .clamp(0, len - 1);
-    if (_previewIndexNotifier.value != target) {
-      _previewIndexNotifier.value = target;
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final episodes = widget.source.episodes;
-    final labels = [for (final ep in episodes) EpisodePickerHelper.tileLabel(ep)];
-    final hasLongTitles = EpisodePickerHelper.hasLongTitles(labels);
+    final episodes = source.episodes;
+    final labels = [
+      for (final ep in episodes) EpisodePickerHelper.tileLabel(ep),
+    ];
+    final isLongMode = EpisodePickerHelper.hasLongTitles(labels);
     final isCompactHeight = MediaQuery.sizeOf(context).height < 450;
 
     return SafeArea(
@@ -330,7 +444,7 @@ class _PlayerEpisodeSheetState extends State<PlayerEpisodeSheet> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text(
-              '选集 · ${widget.source.name}（共 ${episodes.length} 集）',
+              '选集 · ${source.name}（共 ${episodes.length} 集）',
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(
@@ -339,32 +453,15 @@ class _PlayerEpisodeSheetState extends State<PlayerEpisodeSheet> {
                 fontWeight: FontWeight.w700,
               ),
             ),
-            if (episodes.isNotEmpty) ...[
-              SizedBox(height: isCompactHeight ? 6 : 10),
-              ValueListenableBuilder<int>(
-                valueListenable: _previewIndexNotifier,
-                builder: (_, previewIdx, _) {
-                  final safeIdx = previewIdx.clamp(0, episodes.length - 1);
-                  return EpisodeFullTitlePreviewBar(
-                    key: const ValueKey('player_episode_preview_bar'),
-                    title: EpisodePickerHelper.fullTitle(episodes[safeIdx]),
-                  );
-                },
-              ),
-            ],
             SizedBox(height: isCompactHeight ? 8 : 12),
             Expanded(
-              child: GridView.builder(
-                controller: widget.scrollController,
-                gridDelegate: EpisodePickerHelper.buildGridDelegate(
-                  context: context,
-                  hasLongTitles: hasLongTitles,
-                  shortMaxCrossAxisExtent: 150,
-                ),
+              child: EpisodeAdaptiveCollection(
+                controller: scrollController,
                 itemCount: episodes.length,
-                itemBuilder: (_, idx) {
+                isLongTitleMode: isLongMode,
+                itemBuilder: (_, idx, layout) {
                   final ep = episodes[idx];
-                  final selected = idx == widget.currentEpisodeIndex;
+                  final selected = idx == currentEpisodeIndex;
                   final fullTitle = EpisodePickerHelper.fullTitle(ep);
                   final displayLabel = labels[idx];
 
@@ -372,37 +469,18 @@ class _PlayerEpisodeSheetState extends State<PlayerEpisodeSheet> {
                     key: ValueKey('player_episode_tile_$idx'),
                     fullTitle: fullTitle,
                     autofocus: selected,
-                    onHoverChange: (hovered) {
-                      if (hovered) {
-                        _hoveredIndex = idx;
-                        _longPressedIndex = null;
-                      } else if (_hoveredIndex == idx) {
-                        _hoveredIndex = null;
-                      }
-                      _syncPreviewIndex();
-                    },
-                    onFocusChange: (focused) {
-                      if (focused) {
-                        _focusedIndex = idx;
-                        _longPressedIndex = null;
-                      } else if (_focusedIndex == idx) {
-                        _focusedIndex = null;
-                      }
-                      _syncPreviewIndex();
-                    },
-                    onLongPressPreview: () {
-                      _longPressedIndex = idx;
-                      _syncPreviewIndex();
-                    },
-                    onTap: () => widget.onSelectEpisode(idx),
+                    onTap: () => onSelectEpisode(idx),
                     builder: (_, focused, hovered) => AnimatedContainer(
                       duration: const Duration(milliseconds: 140),
-                      alignment: hasLongTitles
+                      constraints: const BoxConstraints(
+                        minHeight: EpisodePickerHelper.minTileHeight,
+                      ),
+                      alignment: layout.isLongTitleMode
                           ? Alignment.centerLeft
                           : Alignment.center,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 11,
-                        vertical: 6,
+                      padding: EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: layout.isLongTitleMode ? 10 : 6,
                       ),
                       decoration: BoxDecoration(
                         color: selected
@@ -419,12 +497,12 @@ class _PlayerEpisodeSheetState extends State<PlayerEpisodeSheet> {
                                   : (hovered
                                       ? Colors.white.withValues(alpha: 0.35)
                                       : CupoColors.hairline)),
-                          width: focused ? 2.0 : 1.0,
+                          width: focused ? (selected ? 2.4 : 2.0) : 1.0,
                         ),
                         boxShadow: focused
                             ? [
                                 BoxShadow(
-                                  color: Colors.white.withValues(alpha: 0.18),
+                                  color: Colors.white.withValues(alpha: 0.22),
                                   blurRadius: 10,
                                 ),
                               ]
@@ -432,16 +510,18 @@ class _PlayerEpisodeSheetState extends State<PlayerEpisodeSheet> {
                       ),
                       child: Text(
                         displayLabel,
-                        maxLines: hasLongTitles ? 2 : 1,
+                        softWrap: layout.isLongTitleMode,
+                        maxLines: layout.maxLines,
                         overflow: TextOverflow.ellipsis,
-                        textAlign:
-                            hasLongTitles ? TextAlign.left : TextAlign.center,
+                        textAlign: layout.isLongTitleMode
+                            ? TextAlign.left
+                            : TextAlign.center,
                         style: TextStyle(
                           color: selected || focused
                               ? Colors.white
                               : CupoColors.textPrimary,
                           fontSize: 12.5,
-                          height: 1.25,
+                          height: layout.isLongTitleMode ? 1.35 : 1.25,
                           fontWeight: selected || focused
                               ? FontWeight.w700
                               : FontWeight.w500,

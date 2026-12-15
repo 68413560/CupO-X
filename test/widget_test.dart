@@ -2934,43 +2934,190 @@ http://127.0.0.1/live/cctv6.m3u8
     expect(find.byKey(const ValueKey('live_error_scan_btn')), findsOneWidget);
   });
 
-  testWidgets(
-      'PlayerEpisodeSheet supports 5-platform viewports (360x640, 812x375, 960x540, 1280x800), adaptive 2/3-col maxLines=2, 180ms Tooltip, hover/TV-focus/long-press live preview without accidental tap',
-      (WidgetTester tester) async {
-    const longSource = PlaySource(
-      name: '夸克网盘',
-      episodes: [
-        PlayEpisode(
-          name: '2026.10.29_第3期（上）正片_4K',
-          url: 'https://pan.quark.cn/s/ep1',
-          panProvider: 'quark',
-          panFileName: '2026.10.29_第3期（上）正片_4K.mkv',
-        ),
-        PlayEpisode(
+  test('EpisodePickerHelper pure layout decision & variety pan title formatting', () {
+    expect(EpisodePickerHelper.visualLength('01'), 2);
+    expect(EpisodePickerHelper.visualLength('第01集'), 6);
+    expect(
+      EpisodePickerHelper.visualLength('2026.10.29_第3期_加更版_4K'),
+      26,
+    );
+
+    // Short drama/anime routes stay in compact multi-column grid mode.
+    expect(
+      EpisodePickerHelper.hasLongTitles(const ['第01集', '第02集', 'EP03', '04']),
+      isFalse,
+    );
+    expect(
+      EpisodePickerHelper.hasLongTitles(const ['[百度] 4K HDR', '[百度] 资源2']),
+      isFalse,
+    );
+    // 40-episode drama with a single moderately longer finale stays compact.
+    expect(
+      EpisodePickerHelper.hasLongTitles([
+        for (var i = 1; i <= 39; i++) '第${i.toString().padLeft(2, '0')}集',
+        '第40集大结局彩蛋',
+      ]),
+      isFalse,
+    );
+
+    // Variety / cloud long names trigger full-title flexible layout.
+    expect(
+      EpisodePickerHelper.hasLongTitles(const [
+        '2026.10.29_第3期（上）正片_4K',
+        '2026.10.29_第3期_加更版_4K',
+      ]),
+      isTrue,
+    );
+    expect(
+      EpisodePickerHelper.hasLongTitles(const [
+        '2026.10.29 正片',
+        '2026.11.05 抢鲜版',
+      ]),
+      isTrue,
+    );
+    expect(
+      EpisodePickerHelper.hasLongTitles(const [
+        '先导片',
+        '2026.10.29_第1期_正片_4K',
+      ]),
+      isTrue,
+    );
+
+    // Column counts across all 5 platform widths.
+    expect(
+      EpisodePickerHelper.columnCountForWidth(328, isLongTitleMode: true),
+      1,
+    );
+    expect(
+      EpisodePickerHelper.columnCountForWidth(459, isLongTitleMode: true),
+      1,
+    );
+    expect(
+      EpisodePickerHelper.columnCountForWidth(460, isLongTitleMode: true),
+      2,
+    );
+    expect(
+      EpisodePickerHelper.columnCountForWidth(780, isLongTitleMode: true),
+      2,
+    );
+    expect(
+      EpisodePickerHelper.columnCountForWidth(1248, isLongTitleMode: true),
+      2,
+    );
+
+    expect(
+      EpisodePickerHelper.columnCountForWidth(328, isLongTitleMode: false),
+      3,
+    );
+    expect(
+      EpisodePickerHelper.columnCountForWidth(400, isLongTitleMode: false),
+      4,
+    );
+    expect(
+      EpisodePickerHelper.columnCountForWidth(780, isLongTitleMode: false),
+      5,
+    );
+    expect(
+      EpisodePickerHelper.columnCountForWidth(1248, isLongTitleMode: false),
+      6,
+    );
+
+    final longNarrow = EpisodePickerHelper.resolveLayout(
+      labels: const ['2026.10.29_第3期_加更版_4K'],
+      availableWidth: 328,
+    );
+    expect(
+      longNarrow,
+      const EpisodeLayoutSpec(
+        isLongTitleMode: true,
+        columnCount: 1,
+        maxLines: 4,
+      ),
+    );
+
+    final shortDesktop = EpisodePickerHelper.resolveLayout(
+      labels: const ['第01集', '第02集'],
+      availableWidth: 1248,
+    );
+    expect(
+      shortDesktop,
+      const EpisodeLayoutSpec(
+        isLongTitleMode: false,
+        columnCount: 6,
+        maxLines: 1,
+      ),
+    );
+
+    // Variety cloud files keep their full distinguishing edition label.
+    expect(
+      DetailPage.formatEpisodeChipLabel(
+        const PlayEpisode(
           name: '2026.10.29_第3期（下）加更版_4K',
           url: 'https://pan.quark.cn/s/ep2',
           panProvider: 'quark',
           panFileName: '2026.10.29_第3期（下）加更版_4K.mkv',
         ),
-        PlayEpisode(
-          name: '2026.10.29_第3期_沉浸纯享版_4K',
+        maxLen: 160,
+      ),
+      '[夸克] 2026.10.29_第3期（下）加更版_4K',
+    );
+  });
+
+  testWidgets(
+      'PlayerEpisodeSheet adapts short compact multi-col grid & 96-ep long 1/2-col flexible-height ListView across 360x640, 812x375, 960x540, 1280x720, 1280x800 with TV D-Pad & zero overflow',
+      (WidgetTester tester) async {
+    final longEpisodes = List<PlayEpisode>.generate(96, (i) {
+      if (i == 0) {
+        return const PlayEpisode(
+          name: '先导片',
+          url: 'https://pan.quark.cn/s/ep0',
+          panProvider: 'quark',
+          panFileName: '先导片_嘉宾初见_4K.mkv',
+        );
+      }
+      if (i == 1) {
+        return const PlayEpisode(
+          name: '2026.10.29_第3期_加更版_4K',
+          url: 'https://pan.quark.cn/s/ep1',
+          panProvider: 'quark',
+          panFileName: '2026.10.29_第3期_加更版_4K.mkv',
+        );
+      }
+      if (i == 2) {
+        return const PlayEpisode(
+          name: '2026.10.29_第3期（上）正片_沉浸纯享版_杜比视界_4K',
+          url: 'https://pan.quark.cn/s/ep2',
+          panProvider: 'quark',
+          panFileName: '2026.10.29_第3期（上）正片_沉浸纯享版_杜比视界_4K.mkv',
+        );
+      }
+      if (i == 3) {
+        return const PlayEpisode(
+          name:
+              '2026.11.05_第4期（下）抢鲜加长未播花絮纯享无删减完整版_2160p_WEB-DL_H265_DV_HDR10Plus_DDP5.1_Atmos_MultiSub_ExtraLongTorrentReleaseName_4K',
           url: 'https://pan.quark.cn/s/ep3',
           panProvider: 'quark',
-          panFileName: '2026.10.29_第3期_沉浸纯享版_4K.mkv',
-        ),
-        PlayEpisode(
-          name: '2026.11.05_第4期（上）正片_杜比视界_4K',
-          url: 'https://pan.quark.cn/s/ep4',
-          panProvider: 'quark',
-          panFileName: '2026.11.05_第4期（上）正片_杜比视界_4K.mkv',
-        ),
-      ],
-    );
+          panFileName:
+              '2026.11.05_第4期（下）抢鲜加长未播花絮纯享无删减完整版_2160p_WEB-DL_H265_DV_HDR10Plus_DDP5.1_Atmos_MultiSub_ExtraLongTorrentReleaseName_4K.mkv',
+        );
+      }
+      final editions = ['正片', '加更版', '沉浸版', '抢鲜版'];
+      final epNum = (i ~/ 4) + 1;
+      final title =
+          '2026.11.${(1 + (i % 28)).toString().padLeft(2, '0')}_第$epNum期_${editions[i % 4]}_4K';
+      return PlayEpisode(
+        name: title,
+        url: 'https://pan.quark.cn/s/ep$i',
+        panProvider: 'quark',
+        panFileName: '$title.mkv',
+      );
+    });
+    final longSource = PlaySource(name: '夸克网盘', episodes: longEpisodes);
 
     final selectedIndices = <int>[];
     Future<void> pumpSheetAt(
       Size viewport, {
-      PlaySource source = longSource,
+      required PlaySource source,
       double bottomInset = 0,
     }) async {
       tester.view.physicalSize = viewport;
@@ -2987,7 +3134,7 @@ http://127.0.0.1/live/cctv6.m3u8
             child: Scaffold(
               body: PlayerEpisodeSheet(
                 key: ValueKey(
-                  'sheet_${viewport.width.toInt()}x${viewport.height.toInt()}_${source.name}',
+                  'sheet_${viewport.width.toInt()}x${viewport.height.toInt()}_${source.name}_${source.episodes.length}',
                 ),
                 source: source,
                 currentEpisodeIndex: 0,
@@ -3005,112 +3152,156 @@ http://127.0.0.1/live/cctv6.m3u8
       tester.view.resetDevicePixelRatio();
     });
 
-    // 1. Narrow portrait phone (360x640) with iOS bottom SafeArea -> 2 columns, maxLines=2, 0 overflow.
-    await pumpSheetAt(const Size(360, 640), bottomInset: 34);
+    // 1. Portrait phone (360x640, iOS SafeArea) -> 1-column full-width ListView,
+    //    no redundant top preview bar, maxLines=4, softWrap=true, height >= 44dp.
+    await pumpSheetAt(const Size(360, 640), source: longSource, bottomInset: 34);
     expect(tester.takeException(), isNull);
-    var grid = tester.widget<GridView>(find.byType(GridView));
-    var delegate =
-        grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
-    expect(delegate.crossAxisCount, 2);
-    final tile0Text = tester.widget<Text>(
+    expect(find.byKey(const ValueKey('episode_long_list')), findsOneWidget);
+    expect(find.byKey(const ValueKey('player_episode_preview_bar')), findsNothing);
+    expect(find.textContaining('当前预览：'), findsNothing);
+
+    final tile0Portrait = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_0')),
+    );
+    final tile1Portrait = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_1')),
+    );
+    // 1 column: tile 0 and tile 1 align horizontally & stack vertically.
+    expect(tile0Portrait.left, closeTo(tile1Portrait.left, 1.0));
+    expect(tile1Portrait.top, greaterThan(tile0Portrait.bottom));
+    expect(tile0Portrait.width, greaterThan(300));
+    expect(tile0Portrait.height, greaterThanOrEqualTo(44.0));
+    expect(tile1Portrait.height, greaterThanOrEqualTo(44.0));
+
+    final tile1Text = tester.widget<Text>(
       find.descendant(
-        of: find.byKey(const ValueKey('player_episode_tile_0')),
+        of: find.byKey(const ValueKey('player_episode_tile_1')),
         matching: find.byType(Text),
       ),
     );
-    expect(tile0Text.maxLines, 2);
-    final tooltip0 = tester.widget<Tooltip>(
+    expect(tile1Text.data, '2026.10.29_第3期_加更版_4K');
+    expect(tile1Text.softWrap, isTrue);
+    expect(tile1Text.maxLines, 4);
+    expect(tile1Text.overflow, TextOverflow.ellipsis);
+
+    // Lightweight Tooltip (180ms) on long-press does NOT trigger episode switch.
+    final tooltip1 = tester.widget<Tooltip>(
       find.descendant(
-        of: find.byKey(const ValueKey('player_episode_tile_0')),
+        of: find.byKey(const ValueKey('player_episode_tile_1')),
         matching: find.byType(Tooltip),
       ),
     );
-    expect(tooltip0.waitDuration, const Duration(milliseconds: 180));
-    expect(tooltip0.message, '2026.10.29_第3期（上）正片_4K.mkv');
-    expect(
-      find.text('当前预览：2026.10.29_第3期（上）正片_4K.mkv'),
-      findsOneWidget,
-    );
-
-    // Touch long-press on episode 2 updates preview bar + shows tooltip WITHOUT triggering onSelectEpisode.
+    expect(tooltip1.waitDuration, const Duration(milliseconds: 180));
+    expect(tooltip1.message, '2026.10.29_第3期_加更版_4K.mkv');
     await tester.longPress(find.byKey(const ValueKey('player_episode_tile_2')));
     await tester.pump(const Duration(milliseconds: 250));
-    expect(
-      find.text('当前预览：2026.10.29_第3期_沉浸纯享版_4K.mkv'),
-      findsOneWidget,
-    );
     expect(selectedIndices, isEmpty);
-    expect(tester.takeException(), isNull);
 
-    // 2. Landscape phone (812x375) with iOS bottom SafeArea -> 2 columns, 0 overflow.
-    await pumpSheetAt(const Size(812, 375), bottomInset: 21);
-    expect(tester.takeException(), isNull);
-    grid = tester.widget<GridView>(find.byType(GridView));
-    delegate = grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
-    expect(delegate.crossAxisCount, 2);
+    // Tap selects episode cleanly.
+    await tester.tap(find.byKey(const ValueKey('player_episode_tile_1')));
+    await tester.pump();
+    expect(selectedIndices, [1]);
+    selectedIndices.clear();
 
-    // 3. Compact TV (960x540) -> 3 columns, preview bar capped at maxLines=2, D-Pad ArrowRight updates preview.
-    await pumpSheetAt(const Size(960, 540));
+    // 2. Landscape phone (812x375, iOS SafeArea) -> 2 equal-height columns, 0 overflow.
+    await pumpSheetAt(const Size(812, 375), source: longSource, bottomInset: 21);
     expect(tester.takeException(), isNull);
-    grid = tester.widget<GridView>(find.byType(GridView));
-    delegate = grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
-    expect(delegate.crossAxisCount, 3);
-    final previewText = tester.widget<Text>(
-      find.descendant(
-        of: find.byKey(const ValueKey('player_episode_preview_bar')),
-        matching: find.byType(Text),
-      ),
+    expect(find.byKey(const ValueKey('episode_long_list')), findsOneWidget);
+    final tile0Land = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_0')),
     );
-    expect(previewText.maxLines, 2);
+    final tile1Land = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_1')),
+    );
+    final tile2Land = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_2')),
+    );
+    expect(tile0Land.top, closeTo(tile1Land.top, 1.0));
+    expect(tile0Land.height, closeTo(tile1Land.height, 0.5));
+    expect(tile1Land.left, greaterThan(tile0Land.right));
+    expect(tile2Land.top, greaterThan(tile0Land.bottom));
 
+    // 3. Compact TV (960x540) -> 2 columns, 0 overflow, D-Pad cross-row navigation & Enter select.
+    await pumpSheetAt(const Size(960, 540), source: longSource);
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('episode_long_list')), findsOneWidget);
+    final tile0Tv = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_0')),
+    );
+    final tile1Tv = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_1')),
+    );
+    expect(tile0Tv.top, closeTo(tile1Tv.top, 1.0));
+    expect(tile1Tv.left, greaterThan(tile0Tv.right));
+
+    // Initial autofocus is on tile 0 -> ArrowRight (tile 1) -> ArrowDown (tile 3) -> ArrowLeft (tile 2) -> Enter.
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
     await tester.pumpAndSettle();
-    expect(
-      find.text('当前预览：2026.10.29_第3期（下）加更版_4K.mkv'),
-      findsOneWidget,
-    );
-
-    // 4. Desktop/Tablet (1280x800) -> 3 columns, mouse hover updates preview & exit falls back.
-    await pumpSheetAt(const Size(1280, 800));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(selectedIndices, [2]);
+    selectedIndices.clear();
     expect(tester.takeException(), isNull);
-    grid = tester.widget<GridView>(find.byType(GridView));
-    delegate = grid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
-    expect(delegate.crossAxisCount, 3);
 
-    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
-    await mouse.addPointer(location: Offset.zero);
-    addTearDown(mouse.removePointer);
-    await mouse.moveTo(
-      tester.getCenter(find.byKey(const ValueKey('player_episode_tile_1'))),
+    // 4. Standard TV (1280x720) & Desktop/Tablet (1280x800) -> 2 columns, smooth 96-ep scroll, hover, 0 overflow.
+    await pumpSheetAt(const Size(1280, 720), source: longSource);
+    expect(tester.takeException(), isNull);
+    await pumpSheetAt(const Size(1280, 800), source: longSource);
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('episode_long_list')), findsOneWidget);
+    final tile0Desk = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_0')),
     );
-    await tester.pump();
-    expect(
-      find.text('当前预览：2026.10.29_第3期（下）加更版_4K.mkv'),
-      findsOneWidget,
+    final tile1Desk = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_1')),
     );
-    await mouse.moveTo(const Offset(5, 5));
-    await tester.pump();
-    expect(
-      find.text('当前预览：2026.10.29_第3期（上）正片_4K.mkv'),
-      findsOneWidget,
+    final tile2Desk = tester.getRect(
+      find.byKey(const ValueKey('player_episode_tile_2')),
     );
+    expect(tile0Desk.top, closeTo(tile1Desk.top, 1.0));
+    expect(tile1Desk.left, greaterThan(tile0Desk.right));
+    expect(tile2Desk.top, greaterThan(tile0Desk.bottom));
 
-    // 5. Short episode titles stay compact single-line (maxLines=1, MaxCrossAxisExtent).
-    const shortSource = PlaySource(
+    // Scroll deep into the 96-episode virtualized list with zero overflow.
+    await tester.drag(
+      find.byKey(const ValueKey('episode_long_list')),
+      const Offset(0, -1800),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // 5. Short episode names stay compact multi-column GridView (3 cols on 360x640, 6 cols on 1280x800).
+    final shortSource = PlaySource(
       name: '非凡直连',
-      episodes: [
-        PlayEpisode(name: '第01集', url: 'https://example.com/1.m3u8'),
-        PlayEpisode(name: '第02集', url: 'https://example.com/2.m3u8'),
-        PlayEpisode(name: '第03集', url: 'https://example.com/3.m3u8'),
-      ],
+      episodes: List<PlayEpisode>.generate(
+        30,
+        (i) => PlayEpisode(
+          name: '第${(i + 1).toString().padLeft(2, '0')}集',
+          url: 'https://example.com/${i + 1}.m3u8',
+        ),
+      ),
     );
+    await pumpSheetAt(const Size(360, 640), source: shortSource);
+    expect(tester.takeException(), isNull);
+    var shortGrid = tester.widget<GridView>(
+      find.byKey(const ValueKey('episode_short_grid')),
+    );
+    var shortDelegate =
+        shortGrid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+    expect(shortDelegate.crossAxisCount, 3);
+
     await pumpSheetAt(const Size(1280, 800), source: shortSource);
     expect(tester.takeException(), isNull);
-    final shortGrid = tester.widget<GridView>(find.byType(GridView));
-    expect(
-      shortGrid.gridDelegate,
-      isA<SliverGridDelegateWithMaxCrossAxisExtent>(),
+    shortGrid = tester.widget<GridView>(
+      find.byKey(const ValueKey('episode_short_grid')),
     );
+    shortDelegate =
+        shortGrid.gridDelegate as SliverGridDelegateWithFixedCrossAxisCount;
+    expect(shortDelegate.crossAxisCount, 6);
     final shortTileText = tester.widget<Text>(
       find.descendant(
         of: find.byKey(const ValueKey('player_episode_tile_0')),
@@ -3121,7 +3312,7 @@ http://127.0.0.1/live/cctv6.m3u8
   });
 
   testWidgets(
-      'DetailPage long-title episodes render Tooltip(180ms), maxLines=2, and live preview bar across 360x640 & 960x540 with 0 overflow',
+      'DetailPage renders 96-ep long titles in 1-col (360x640) & 2-col (812x375, 960x540, 1280x800) with maxLines=4, no preview bar, lightweight Tooltip, and compact short-route grid with 0 overflow',
       (WidgetTester tester) async {
     SharedPreferences.setMockInitialValues({});
     final tempDir = Directory.systemTemp.createTempSync('cupo_detail_ep_');
@@ -3133,29 +3324,46 @@ http://127.0.0.1/live/cctv6.m3u8
       await m.init();
       return m;
     }))!;
+
+    final longEpisodes = List<PlayEpisode>.generate(96, (i) {
+      if (i == 0) {
+        return const PlayEpisode(
+          name: '2026.10.29_第3期（上）正片_4K',
+          url: 'https://example.com/v0.m3u8',
+        );
+      }
+      if (i == 1) {
+        return const PlayEpisode(
+          name: '2026.10.29_第3期_加更版_4K',
+          url: 'https://example.com/v1.m3u8',
+        );
+      }
+      if (i == 2) {
+        return const PlayEpisode(
+          name: '2026.10.29_第3期_沉浸纯享版_无删减完整版_杜比视界_4K',
+          url: 'https://example.com/v2.m3u8',
+        );
+      }
+      return PlayEpisode(
+        name: '2026.11.${(1 + (i % 28)).toString().padLeft(2, '0')}_第${i + 1}期_抢鲜版_4K',
+        url: 'https://example.com/v$i.m3u8',
+      );
+    });
+    final shortEpisodes = List<PlayEpisode>.generate(
+      24,
+      (i) => PlayEpisode(
+        name: '第${(i + 1).toString().padLeft(2, '0')}集',
+        url: 'https://example.com/s$i.m3u8',
+      ),
+    );
     final varietyVod = VodItem(
       id: 'variety_96',
       siteKey: 'cms_var',
       siteName: '综艺直连',
       title: '再见爱人第六季',
-      playSources: const [
-        PlaySource(
-          name: '非凡直连',
-          episodes: [
-            PlayEpisode(
-              name: '2026.10.29_第3期（上）正片_4K',
-              url: 'https://example.com/v1.m3u8',
-            ),
-            PlayEpisode(
-              name: '2026.10.29_第3期（下）加更版_4K',
-              url: 'https://example.com/v2.m3u8',
-            ),
-            PlayEpisode(
-              name: '2026.10.29_第3期_沉浸纯享版_4K',
-              url: 'https://example.com/v3.m3u8',
-            ),
-          ],
-        ),
+      playSources: [
+        PlaySource(name: '综艺长标题线路', episodes: longEpisodes),
+        PlaySource(name: '常规短集名线路', episodes: shortEpisodes),
       ],
     );
 
@@ -3164,14 +3372,21 @@ http://127.0.0.1/live/cctv6.m3u8
       tester.view.resetDevicePixelRatio();
     });
 
-    for (final vp in const [Size(360, 640), Size(960, 540)]) {
-      tester.view.physicalSize = vp;
+    for (final entry in const [
+      (size: Size(360, 640), expectedCols: 1),
+      (size: Size(812, 375), expectedCols: 2),
+      (size: Size(960, 540), expectedCols: 2),
+      (size: Size(1280, 800), expectedCols: 2),
+    ]) {
+      tester.view.physicalSize = entry.size;
       tester.view.devicePixelRatio = 1.0;
       await tester.pumpWidget(
         MaterialApp(
           theme: CupoTheme.build(),
           home: DetailPage(
-            key: ValueKey('detail_vp_${vp.width.toInt()}x${vp.height.toInt()}'),
+            key: ValueKey(
+              'detail_vp_${entry.size.width.toInt()}x${entry.size.height.toInt()}',
+            ),
             sourceManager: manager,
             initialItem: varietyVod,
           ),
@@ -3179,40 +3394,61 @@ http://127.0.0.1/live/cctv6.m3u8
       );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
+
+      // Top preview bar is completely removed to maximize vertical list space.
       expect(
         find.byKey(const ValueKey('detail_episode_preview_bar')),
-        findsOneWidget,
+        findsNothing,
       );
-      expect(
-        find.text('当前预览：2026.10.29_第3期（上）正片_4K'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('当前预览：'), findsNothing);
+      expect(find.byKey(const ValueKey('episode_long_list')), findsOneWidget);
 
-      final tile1 = find.byKey(const ValueKey('detail_episode_tile_1'));
-      await tester.ensureVisible(tile1);
+      final tile0Finder = find.byKey(const ValueKey('detail_episode_tile_0'));
+      final tile1Finder = find.byKey(const ValueKey('detail_episode_tile_1'));
+      await tester.ensureVisible(tile1Finder);
       await tester.pumpAndSettle();
 
-      final tileText = tester.widget<Text>(
-        find.descendant(of: tile1, matching: find.byType(Text)),
+      final rect0 = tester.getRect(tile0Finder);
+      final rect1 = tester.getRect(tile1Finder);
+      expect(rect0.height, greaterThanOrEqualTo(44.0));
+      expect(rect1.height, greaterThanOrEqualTo(44.0));
+      if (entry.expectedCols == 1) {
+        expect(rect0.left, closeTo(rect1.left, 1.0));
+        expect(rect1.top, greaterThan(rect0.bottom));
+      } else {
+        expect(rect0.top, closeTo(rect1.top, 1.0));
+        expect(rect0.height, closeTo(rect1.height, 0.5));
+        expect(rect1.left, greaterThan(rect0.right));
+      }
+
+      final tile1Text = tester.widget<Text>(
+        find.descendant(of: tile1Finder, matching: find.byType(Text)),
       );
-      expect(tileText.maxLines, 2);
+      expect(tile1Text.data, '2026.10.29_第3期_加更版_4K');
+      expect(tile1Text.softWrap, isTrue);
+      expect(tile1Text.maxLines, 4);
 
       final tooltip = tester.widget<Tooltip>(
-        find.descendant(of: tile1, matching: find.byType(Tooltip)),
+        find.descendant(of: tile1Finder, matching: find.byType(Tooltip)),
       );
       expect(tooltip.waitDuration, const Duration(milliseconds: 180));
-      expect(tooltip.message, '2026.10.29_第3期（下）加更版_4K');
+      expect(tooltip.message, '2026.10.29_第3期_加更版_4K');
 
-      // Long-press updates top preview bar without pushing PlayerPage.
-      await tester.longPress(tile1);
+      // Long-press opens tooltip fallback without pushing PlayerPage.
+      await tester.longPress(tile1Finder);
       await tester.pump(const Duration(milliseconds: 250));
-      expect(
-        find.text('当前预览：2026.10.29_第3期（下）加更版_4K'),
-        findsOneWidget,
-      );
       expect(find.byType(DetailPage), findsOneWidget);
       expect(tester.takeException(), isNull);
     }
+
+    // Switch to short-title route on 1280x800 -> compact multi-column GridView.
+    final shortRouteFinder = find.byKey(const ValueKey('detail_route_1'));
+    await tester.ensureVisible(shortRouteFinder);
+    await tester.pumpAndSettle();
+    await tester.tap(shortRouteFinder);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('episode_short_grid')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }
 
