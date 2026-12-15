@@ -133,9 +133,11 @@ class DetailPage extends StatefulWidget {
 
     // Preserve full descriptive variety/dated cloud filenames (e.g.
     // `2026.10.29_第3期（下）加更版_4K`) so different editions under the same
-    // episode never collapse into duplicate `第03集 · 4K` chips.
+    // episode never collapse into duplicate `第03集 · 4K` chips. Bare movie
+    // qualifiers like `加长版`/`完整版` are excluded so movies such as
+    // `指环王.2001.加长版.2160p.REMUX.mkv` still purify cleanly below.
     final isDescriptiveVariety = RegExp(
-      r'(?:20\d{2}[.\-_]\d{1,2}[.\-_]\d{1,2}|第\s*\d+\s*期|正片|加更|加长|沉浸|纯享|抢鲜|先导|幕后|衍生|花絮|未播|完整版|彩蛋|特辑|番外|会员版|直拍|陪看)',
+      r'(?:20\d{2}[.\-_]\d{1,2}[.\-_]\d{1,2}|第\s*\d+\s*期|正片|加更|沉浸|纯享|抢鲜|先导|幕后|衍生|花絮|未播|彩蛋|特辑|番外|会员版|直拍|陪看)',
     ).hasMatch(s);
     if (isDescriptiveVariety) {
       final cleanedVariety = s.replaceAll(RegExp(r'\s+'), ' ').trim();

@@ -62,6 +62,41 @@ abstract final class CupoFocusNavigationTracker {
     return DateTime.now().difference(ts) <= activeWindow;
   }
 
+  static bool _isNeverScrollable(ScrollPhysics? physics) {
+    var current = physics;
+    while (current != null) {
+      if (current is NeverScrollableScrollPhysics) return true;
+      current = current.parent;
+    }
+    return false;
+  }
+
+  /// Walks ancestor elements to find the nearest enclosing [ScrollableState]
+  /// along [axis] that can actually scroll (skipping `NeverScrollableScrollPhysics`
+  /// and shrink-wrapped zero-extent inner scrollables).
+  static ScrollableState? _findEffectiveScrollable(
+    BuildContext context, {
+    required Axis axis,
+  }) {
+    ScrollableState? match;
+    context.visitAncestorElements((element) {
+      if (element is StatefulElement && element.state is ScrollableState) {
+        final state = element.state as ScrollableState;
+        if (axisDirectionToAxis(state.axisDirection) == axis) {
+          final pos = state.position;
+          final isUnscrollable = _isNeverScrollable(state.widget.physics) ||
+              (pos.hasContentDimensions && pos.maxScrollExtent <= 0.0);
+          if (!isUnscrollable) {
+            match = state;
+            return false;
+          }
+        }
+      }
+      return true;
+    });
+    return match;
+  }
+
   /// Ensures [context] is visible inside enclosing vertical and/or horizontal
   /// scrollables without shoving already-visible horizontal items off to the
   /// left when moving right along category/filter strips.
@@ -73,7 +108,7 @@ abstract final class CupoFocusNavigationTracker {
     final targetRo = context.findRenderObject();
     if (targetRo == null) return;
 
-    final hScroll = Scrollable.maybeOf(context, axis: Axis.horizontal);
+    final hScroll = _findEffectiveScrollable(context, axis: Axis.horizontal);
     if (hScroll != null && targetRo is RenderBox && targetRo.hasSize) {
       final vpRo = hScroll.context.findRenderObject();
       if (vpRo is RenderBox && vpRo.hasSize) {
@@ -99,7 +134,7 @@ abstract final class CupoFocusNavigationTracker {
       }
     }
 
-    final vScroll = Scrollable.maybeOf(context, axis: Axis.vertical);
+    final vScroll = _findEffectiveScrollable(context, axis: Axis.vertical);
     if (vScroll != null) {
       vScroll.position.ensureVisible(
         targetRo,

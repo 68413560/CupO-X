@@ -3061,6 +3061,77 @@ http://127.0.0.1/live/cctv6.m3u8
       ),
       '[夸克] 2026.10.29_第3期（下）加更版_4K',
     );
+    expect(
+      DetailPage.formatEpisodeChipLabel(
+        const PlayEpisode(
+          name: '2026.10.29_第3期（下）加长完整版_4K',
+          url: 'https://pan.quark.cn/s/ep3',
+          panProvider: 'quark',
+          panFileName: '2026.10.29_第3期（下）加长完整版_4K.mkv',
+        ),
+        maxLen: 160,
+      ),
+      '[夸克] 2026.10.29_第3期（下）加长完整版_4K',
+    );
+
+    // Movie extended / complete editions purify normally and preserve 加长版 spec.
+    expect(
+      DetailPage.formatEpisodeChipLabel(
+        const PlayEpisode(
+          name: '指环王.2001.加长版.2160p.REMUX.mkv',
+          url: 'https://pan.quark.cn/s/lotr1',
+          panProvider: 'quark',
+        ),
+        maxLen: 160,
+      ),
+      '[夸克] 4K 原盘 加长版',
+    );
+    expect(
+      DetailPage.formatEpisodeChipLabel(
+        const PlayEpisode(
+          name: '指环王.2001.完整版.2160p.HDR.mkv',
+          url: 'https://pan.quark.cn/s/lotr2',
+          panProvider: 'quark',
+        ),
+        maxLen: 160,
+      ),
+      '[夸克] 4K HDR',
+    );
+
+    // Bare provider names without index fall back to panFileName (aligned with DetailPage).
+    expect(
+      EpisodePickerHelper.tileLabel(
+        const PlayEpisode(
+          name: '夸克网盘',
+          url: 'https://pan.quark.cn/s/raw1',
+          panProvider: 'quark',
+          panFileName: '2026.10.29_第3期_加更版_4K.mkv',
+        ),
+      ),
+      '2026.10.29_第3期_加更版_4K.mkv',
+    );
+    expect(
+      EpisodePickerHelper.tileLabel(
+        const PlayEpisode(
+          name: 'UC网盘',
+          url: 'https://drive.uc.cn/s/raw2',
+          panProvider: 'uc',
+          panFileName: '2026.10.29_第3期_沉浸版_4K.mkv',
+        ),
+      ),
+      '2026.10.29_第3期_沉浸版_4K.mkv',
+    );
+    expect(
+      EpisodePickerHelper.tileLabel(
+        const PlayEpisode(
+          name: '百度网盘',
+          url: 'https://pan.baidu.com/s/raw3',
+          panProvider: 'baidu',
+          panFileName: '2026.10.29_第3期_抢鲜版_4K.mkv',
+        ),
+      ),
+      '2026.10.29_第3期_抢鲜版_4K.mkv',
+    );
   });
 
   testWidgets(
@@ -3448,6 +3519,116 @@ http://127.0.0.1/live/cctv6.m3u8
     await tester.tap(shortRouteFinder);
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('episode_short_grid')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'DetailPage TV 960x540 pure D-Pad arrowDown auto-scrolls outer CustomScrollView into lower long-title episodes without ensureVisible',
+      (WidgetTester tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final tempDir = Directory.systemTemp.createTempSync('cupo_detail_dpad_');
+    addTearDown(() => tempDir.deleteSync(recursive: true));
+    final manager = (await tester.runAsync(() async {
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final m = SourceManager(storage: storage);
+      await m.init();
+      return m;
+    }))!;
+
+    final longEpisodes = List<PlayEpisode>.generate(
+      20,
+      (i) => PlayEpisode(
+        name:
+            '2026.10.${(10 + i).toString().padLeft(2, '0')}_第${i + 1}期（下）加更纯享完整版_杜比视界_4K',
+        url: 'https://example.com/tv_long_$i.m3u8',
+      ),
+    );
+    final vod = VodItem(
+      id: 'tv_dpad_long_20',
+      siteKey: 'cms_tv',
+      siteName: '综艺直连',
+      title: '再见爱人第六季',
+      playSources: [
+        PlaySource(name: '综艺4K直连', episodes: longEpisodes),
+      ],
+    );
+
+    tester.view.physicalSize = const Size(960, 540);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: CupoTheme.build(),
+        home: DetailPage(
+          sourceManager: manager,
+          initialItem: vod,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Embedded episode collection must NOT register a dead nested Scrollable.
+    final longListFinder = find.byKey(const ValueKey('episode_long_list'));
+    expect(longListFinder, findsOneWidget);
+    expect(
+      find.descendant(
+        of: longListFinder,
+        matching: find.byType(Scrollable),
+      ),
+      findsNothing,
+    );
+
+    final outerScrollable = tester.state<ScrollableState>(
+      find
+          .descendant(
+            of: find.byType(CustomScrollView),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    expect(outerScrollable.position.pixels, 0.0);
+
+    // Pure D-Pad arrowDown navigation (no tester.ensureVisible):
+    // 立即播放 -> 线路 pill -> row 0 (ep0) -> row 1 -> ... -> row 6+ (ep12+).
+    for (var step = 0; step < 8; step++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.pumpAndSettle();
+    }
+
+    // Outer CustomScrollView MUST have auto-scrolled well past 0.
+    expect(outerScrollable.position.pixels, greaterThan(0.0));
+
+    // Identify which episode tile currently holds primaryFocus and assert it is
+    // a lower-row tile that is visibly scrolled inside the 960x540 viewport.
+    final primaryCtx = FocusManager.instance.primaryFocus?.context;
+    expect(primaryCtx, isNotNull);
+    int? focusedEpIndex;
+    for (var i = 0; i < longEpisodes.length; i++) {
+      final tileFinder = find.byKey(ValueKey('detail_episode_tile_$i'));
+      if (find
+          .descendant(
+            of: tileFinder,
+            matching: find.byElementPredicate((e) => e == primaryCtx),
+          )
+          .evaluate()
+          .isNotEmpty) {
+        focusedEpIndex = i;
+        break;
+      }
+    }
+    expect(focusedEpIndex, isNotNull);
+    expect(focusedEpIndex!, greaterThanOrEqualTo(8));
+
+    final focusedRect = tester.getRect(
+      find.byKey(ValueKey('detail_episode_tile_$focusedEpIndex')),
+    );
+    expect(focusedRect.top, greaterThanOrEqualTo(0.0));
+    expect(focusedRect.bottom, lessThanOrEqualTo(540.0));
     expect(tester.takeException(), isNull);
   });
 }

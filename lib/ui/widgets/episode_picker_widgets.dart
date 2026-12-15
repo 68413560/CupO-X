@@ -61,7 +61,7 @@ abstract final class EpisodePickerHelper {
   static const double minTileHeight = 46.0;
 
   static final RegExp _genericPanNamePattern = RegExp(
-    r'^(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+$',
+    r'^(?:(?:夸克|UC|百度)\s*网盘|(?:夸克|UC|百度)?(?:网盘)?\s*#?\d+)$',
     caseSensitive: false,
   );
 
@@ -317,6 +317,109 @@ class EpisodeAdaptiveCollection extends StatelessWidget {
   final double shortTileHeight;
   final double cacheExtent;
 
+  bool get _isStaticEmbedded =>
+      shrinkWrap && physics is NeverScrollableScrollPhysics;
+
+  Widget _buildLongRow(
+    BuildContext context,
+    int rowIndex,
+    int rowCount,
+    int columnCount,
+    EpisodeLayoutSpec layout,
+  ) {
+    final isLastRow = rowIndex == rowCount - 1;
+    final bottomGap = isLastRow ? 0.0 : mainAxisSpacing;
+    if (columnCount == 1) {
+      return Padding(
+        key: ValueKey('episode_long_row_$rowIndex'),
+        padding: EdgeInsets.only(bottom: bottomGap),
+        child: itemBuilder(context, rowIndex, layout),
+      );
+    }
+    final firstIdx = rowIndex * columnCount;
+    final secondIdx = firstIdx + 1;
+    return Padding(
+      key: ValueKey('episode_long_row_$rowIndex'),
+      padding: EdgeInsets.only(bottom: bottomGap),
+      child: IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Expanded(child: itemBuilder(context, firstIdx, layout)),
+            SizedBox(width: crossAxisSpacing),
+            Expanded(
+              child: secondIdx < itemCount
+                  ? itemBuilder(context, secondIdx, layout)
+                  : const SizedBox.shrink(),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildShortStaticColumn(
+    BuildContext context,
+    int columnCount,
+    EpisodeLayoutSpec layout,
+  ) {
+    final rowCount = (itemCount / columnCount).ceil();
+    final content = Column(
+      key: const ValueKey('episode_short_grid'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var rowIndex = 0; rowIndex < rowCount; rowIndex++)
+          Padding(
+            padding: EdgeInsets.only(
+              bottom: rowIndex == rowCount - 1 ? 0.0 : mainAxisSpacing,
+            ),
+            child: SizedBox(
+              height: shortTileHeight,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var col = 0; col < columnCount; col++) ...[
+                    if (col > 0) SizedBox(width: crossAxisSpacing),
+                    Expanded(
+                      child: (rowIndex * columnCount + col) < itemCount
+                          ? itemBuilder(
+                              context,
+                              rowIndex * columnCount + col,
+                              layout,
+                            )
+                          : const SizedBox.shrink(),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+    if (padding == EdgeInsets.zero) return content;
+    return Padding(padding: padding, child: content);
+  }
+
+  Widget _buildLongStaticColumn(
+    BuildContext context,
+    int columnCount,
+    EpisodeLayoutSpec layout,
+  ) {
+    final rowCount = (itemCount / columnCount).ceil();
+    final content = Column(
+      key: const ValueKey('episode_long_list'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (var rowIndex = 0; rowIndex < rowCount; rowIndex++)
+          _buildLongRow(context, rowIndex, rowCount, columnCount, layout),
+      ],
+    );
+    if (padding == EdgeInsets.zero) return content;
+    return Padding(padding: padding, child: content);
+  }
+
   @override
   Widget build(BuildContext context) {
     return LayoutBuilder(
@@ -334,6 +437,16 @@ class EpisodeAdaptiveCollection extends StatelessWidget {
           maxLines:
               isLongTitleMode ? EpisodePickerHelper.longTitleMaxLines : 1,
         );
+
+        // When embedded inside an outer ScrollView (e.g. DetailPage), avoid
+        // registering a dead nested Scrollable (maxScrollExtent == 0) so TV
+        // D-Pad focus traversal smoothly auto-scrolls the outer ScrollView.
+        if (_isStaticEmbedded) {
+          if (!isLongTitleMode) {
+            return _buildShortStaticColumn(context, columnCount, layout);
+          }
+          return _buildLongStaticColumn(context, columnCount, layout);
+        }
 
         if (!isLongTitleMode) {
           return GridView.builder(
@@ -363,37 +476,8 @@ class EpisodeAdaptiveCollection extends StatelessWidget {
           padding: padding,
           scrollCacheExtent: shrinkWrap ? null : ScrollCacheExtent.pixels(cacheExtent),
           itemCount: rowCount,
-          itemBuilder: (ctx, rowIndex) {
-            final isLastRow = rowIndex == rowCount - 1;
-            final bottomGap = isLastRow ? 0.0 : mainAxisSpacing;
-            if (columnCount == 1) {
-              return Padding(
-                key: ValueKey('episode_long_row_$rowIndex'),
-                padding: EdgeInsets.only(bottom: bottomGap),
-                child: itemBuilder(ctx, rowIndex, layout),
-              );
-            }
-            final firstIdx = rowIndex * columnCount;
-            final secondIdx = firstIdx + 1;
-            return Padding(
-              key: ValueKey('episode_long_row_$rowIndex'),
-              padding: EdgeInsets.only(bottom: bottomGap),
-              child: IntrinsicHeight(
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Expanded(child: itemBuilder(ctx, firstIdx, layout)),
-                    SizedBox(width: crossAxisSpacing),
-                    Expanded(
-                      child: secondIdx < itemCount
-                          ? itemBuilder(ctx, secondIdx, layout)
-                          : const SizedBox.shrink(),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
+          itemBuilder: (ctx, rowIndex) =>
+              _buildLongRow(ctx, rowIndex, rowCount, columnCount, layout),
         );
       },
     );
