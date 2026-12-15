@@ -1112,10 +1112,30 @@ const String kCatVodJsPrelude = r'''
   global.cheerio = cheerioShim;
 
   // -------------------------------------------------------------------------
-  // Synchronous `local` KV storage (synced back to Dart after each call)
+  // Synchronous `local` KV storage (per-call dirty tracking, concurrent-safe)
   // -------------------------------------------------------------------------
   global.__cupoLocal = global.__cupoLocal || {};
   global.__cupoLocalDirty = global.__cupoLocalDirty || {};
+  let localTrackSeq = 1;
+  const activeLocalTracks = Object.create(null);
+
+  global.__cupoBeginLocalTrack = function () {
+    const id = 'lt_' + (localTrackSeq++);
+    activeLocalTracks[id] = {};
+    return id;
+  };
+  global.__cupoEndLocalTrack = function (id) {
+    const bucket = activeLocalTracks[id] || {};
+    delete activeLocalTracks[id];
+    return bucket;
+  };
+
+  function recordLocalMutation(k, v) {
+    global.__cupoLocalDirty[k] = v;
+    for (const id in activeLocalTracks) {
+      activeLocalTracks[id][k] = v;
+    }
+  }
 
   function localKey(ns, key) {
     if (key === undefined) return String(ns == null ? '' : ns);
@@ -1132,12 +1152,12 @@ const String kCatVodJsPrelude = r'''
       const k = val === undefined ? localKey(ns) : localKey(ns, key);
       const v = val === undefined ? String(key == null ? '' : key) : String(val == null ? '' : val);
       global.__cupoLocal[k] = v;
-      global.__cupoLocalDirty[k] = v;
+      recordLocalMutation(k, v);
     },
     delete: function (ns, key) {
       const k = localKey(ns, key);
       delete global.__cupoLocal[k];
-      global.__cupoLocalDirty[k] = null;
+      recordLocalMutation(k, null);
     }
   };
 
@@ -1219,28 +1239,28 @@ const String kCatVodJsPrelude = r'''
 
   // Async evaluation envelope used by iOS JSC / macOS JSC / Android WebView
   global.__cupoRunAsync = function (callId, asyncFn) {
-    global.__cupoLocalDirty = {};
+    const trackId = global.__cupoBeginLocalTrack();
     Promise.resolve()
       .then(asyncFn)
       .then(function (val) {
+        const dirty = global.__cupoEndLocalTrack(trackId);
         const payload = JSON.stringify({
           ok: true,
           value: val === undefined ? null : val,
-          localDirty: global.__cupoLocalDirty
+          localDirty: dirty
         });
-        global.__cupoLocalDirty = {};
         if (typeof global.__cupoFinish === 'function') {
           global.__cupoFinish(callId, payload);
         }
       })
       .catch(function (err) {
+        const dirty = global.__cupoEndLocalTrack(trackId);
         const msg = err && err.stack ? String(err.stack) : String(err);
         const payload = JSON.stringify({
           ok: false,
           error: msg,
-          localDirty: global.__cupoLocalDirty
+          localDirty: dirty
         });
-        global.__cupoLocalDirty = {};
         if (typeof global.__cupoFinish === 'function') {
           global.__cupoFinish(callId, payload);
         }

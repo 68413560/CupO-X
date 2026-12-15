@@ -628,6 +628,8 @@ private final class CupoJsRuntimeController: NSObject {
   private let queue = DispatchQueue(label: "com.cupo.x.js_runtime")
   private var contexts: [String: JSContext] = [:]
   private var pendingCalls: [String: FlutterResult] = [:]
+  private var timers: [Int32: DispatchWorkItem] = [:]
+  private var timerSeq: Int32 = 1
   private var callSeq: Int64 = 1
 
   init(messenger: FlutterBinaryMessenger) {
@@ -665,16 +667,27 @@ private final class CupoJsRuntimeController: NSObject {
         }
         ctx.exceptionHandler = { _, _ in }
 
-        // Minimal setTimeout polyfill for JSC
+        // setTimeout & clearTimeout polyfill for JSC
         let setTimeoutBlock: @convention(block) (JSValue, Double) -> Int32 = { [weak self] fn, delayMs in
           guard let self else { return 0 }
-          let delay = max(0.0, delayMs) / 1000.0
-          self.queue.asyncAfter(deadline: .now() + delay) {
+          let tid = self.timerSeq
+          self.timerSeq = (self.timerSeq == Int32.max) ? 1 : (self.timerSeq + 1)
+          let delay = max(0.0, delayMs.isFinite ? delayMs : 0.0) / 1000.0
+          let item = DispatchWorkItem { [weak self] in
+            self?.timers.removeValue(forKey: tid)
             fn.call(withArguments: [])
           }
-          return 0
+          self.timers[tid] = item
+          self.queue.asyncAfter(deadline: .now() + delay, execute: item)
+          return tid
         }
         ctx.setObject(setTimeoutBlock, forKeyedSubscript: "setTimeout" as NSString)
+
+        let clearTimeoutBlock: @convention(block) (Int32) -> Void = { [weak self] tid in
+          guard let self else { return }
+          self.timers.removeValue(forKey: tid)?.cancel()
+        }
+        ctx.setObject(clearTimeoutBlock, forKeyedSubscript: "clearTimeout" as NSString)
 
         let nativeReqBlock: @convention(block) (String, String, String) -> Void = { [weak self, weak ctx] reqId, url, optsJson in
           guard let self else { return }

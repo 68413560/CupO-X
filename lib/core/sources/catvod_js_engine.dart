@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../cloud/pan_resolver.dart';
@@ -63,14 +64,18 @@ class CatVodJsEngine {
     cupo_http.HttpClient? httpClient,
     this.runtimeMode = CatVodJsRuntimeMode.auto,
     MethodChannel? channel,
+    this.nodeRpcTimeout = const Duration(seconds: 30),
   })  : _http = httpClient ?? cupo_http.HttpClient(),
         _channel = channel ?? const MethodChannel(kChannelName);
 
   static const String kChannelName = 'com.cupo.x/js_runtime';
+  static const int maxImportDepth = 8;
+  static const int maxInlinedModules = 32;
 
   final cupo_http.HttpClient _http;
   final CatVodJsRuntimeMode runtimeMode;
   final MethodChannel _channel;
+  final Duration nodeRpcTimeout;
 
   final Map<String, String> _moduleSourceCache = {};
   final Map<String, String> _localStore = {};
@@ -85,6 +90,11 @@ class CatVodJsEngine {
   /// Exposed for diagnostics/tests: active backend name (`native_channel`,
   /// `node_worker`, `osascript`, `cscript`, or `dart_fallback`).
   String get activeBackendName => _driver?.backendName ?? 'uninitialized';
+
+  /// Exposed for tests: number of currently pending Node worker RPC calls.
+  @visibleForTesting
+  int get pendingNodeRpcCount =>
+      _driver is _NodeWorkerDriver ? (_driver as _NodeWorkerDriver).pendingCount : 0;
 
   /// Exposes shared `local.get`/`local.set` KV store (also useful in tests).
   Map<String, String> get localStore => _localStore;
@@ -317,20 +327,34 @@ class CatVodJsEngine {
   // ---------------------------------------------------------------------------
 
   /// Fetches [entryUrl], recursively resolves & inlines all relative/HTTP
-  /// `import ... from '...'` modules (with in-memory caching and cycle guard),
-  /// and transforms ES Module syntax into a sandbox-ready bundle.
-  Future<({String bundleCode, bool isCatVodEvalReturn})> bundleSpiderScript(
-    String entryUrl,
-  ) async {
+  /// `import ... from '...'` modules (with in-memory caching, cycle guard,
+  /// [maxDepth] depth cap, and [maxModules] total inlined module cap), and
+  /// transforms ES Module syntax into a sandbox-ready bundle.
+  Future<({String bundleCode, bool isCatVodEvalReturn, int inlinedModuleCount})>
+      bundleSpiderScript(
+    String entryUrl, {
+    int maxDepth = maxImportDepth,
+    int maxModules = maxInlinedModules,
+  }) async {
     final entrySource = await _fetchModuleSource(entryUrl);
     final isCatVodEvalReturn = entrySource.contains('__jsEvalReturn');
 
     final orderedModules = <({String id, String body})>[];
     final visited = <String>{};
+    var reservedModules = 0;
 
-    Future<String> processModule(String modUrl, {required bool isEntry}) async {
-      if (!isEntry && visited.contains(modUrl)) {
-        return modUrl;
+    Future<String> processModule(
+      String modUrl, {
+      required bool isEntry,
+      required int depth,
+    }) async {
+      if (!isEntry) {
+        if (depth > maxDepth ||
+            reservedModules >= maxModules ||
+            visited.contains(modUrl)) {
+          return modUrl;
+        }
+        reservedModules++;
       }
       visited.add(modUrl);
 
@@ -339,7 +363,10 @@ class CatVodJsEngine {
         raw,
         currentUrl: modUrl,
         onDependency: (depUrl) async {
-          await processModule(depUrl, isEntry: false);
+          if (depth + 1 > maxDepth || reservedModules >= maxModules) {
+            return;
+          }
+          await processModule(depUrl, isEntry: false, depth: depth + 1);
         },
       );
 
@@ -349,7 +376,7 @@ class CatVodJsEngine {
       return transformed;
     }
 
-    final entryBody = await processModule(entryUrl, isEntry: true);
+    final entryBody = await processModule(entryUrl, isEntry: true, depth: 0);
     final sb = StringBuffer();
 
     for (final mod in orderedModules) {
@@ -390,6 +417,7 @@ class CatVodJsEngine {
     return (
       bundleCode: sb.toString(),
       isCatVodEvalReturn: isCatVodEvalReturn,
+      inlinedModuleCount: orderedModules.length,
     );
   }
 
@@ -587,8 +615,17 @@ class CatVodJsEngine {
   // Session Lifecycle & Runtime Dispatch
   // ---------------------------------------------------------------------------
 
+  static String _sessionCacheKey(SiteConfig site) =>
+      '${site.key}|${site.apiUrl}|${site.ext}';
+
+  static bool _isNoContextError(Object error) {
+    if (error is PlatformException && error.code == 'NO_CONTEXT') return true;
+    final msg = error.toString();
+    return msg.contains('NO_CONTEXT') || msg.contains('Context not found');
+  }
+
   Future<_SpiderSession> _getOrInitSession(SiteConfig site) async {
-    final cacheKey = '${site.key}|${site.apiUrl}|${site.ext}';
+    final cacheKey = _sessionCacheKey(site);
     final existing = _sessions[cacheKey];
     if (existing != null) return existing;
 
@@ -608,29 +645,37 @@ class CatVodJsEngine {
 
   Future<_SpiderSession> _createAndInitSession(
     SiteConfig site,
-    String cacheKey,
-  ) async {
+    String cacheKey, {
+    bool allowRetry = true,
+  }) async {
     final driver = await _getDriver();
     final bundled = await bundleSpiderScript(site.apiUrl);
     final contextId =
         'ctx_${site.key}_${DateTime.now().microsecondsSinceEpoch}';
 
-    await driver.createContext(
-      contextId: contextId,
-      prelude: kCatVodJsPrelude,
-      initialLocal: Map<String, String>.from(_localStore),
-    );
-    await driver.evalModule(contextId: contextId, code: bundled.bundleCode);
+    try {
+      await driver.createContext(
+        contextId: contextId,
+        prelude: kCatVodJsPrelude,
+        initialLocal: Map<String, String>.from(_localStore),
+      );
+      await driver.evalModule(contextId: contextId, code: bundled.bundleCode);
 
-    final session = _SpiderSession(
-      contextId: contextId,
-      site: site,
-      isCatVodEvalReturn: bundled.isCatVodEvalReturn,
-    );
+      final session = _SpiderSession(
+        contextId: contextId,
+        site: site,
+        isCatVodEvalReturn: bundled.isCatVodEvalReturn,
+      );
 
-    final initArg = _buildInitArg(site, bundled.isCatVodEvalReturn);
-    await _callSpider(session, 'init', [initArg]);
-    return session;
+      final initArg = _buildInitArg(site, bundled.isCatVodEvalReturn);
+      await _callSpider(session, 'init', [initArg], allowRebuild: false);
+      return session;
+    } catch (e) {
+      if (allowRetry && _isNoContextError(e)) {
+        return _createAndInitSession(site, cacheKey, allowRetry: false);
+      }
+      rethrow;
+    }
   }
 
   dynamic _buildInitArg(SiteConfig site, bool isCatVodEvalReturn) {
@@ -654,15 +699,28 @@ class CatVodJsEngine {
   Future<dynamic> _callSpider(
     _SpiderSession session,
     String method,
-    List<dynamic> args,
-  ) async {
+    List<dynamic> args, {
+    bool allowRebuild = true,
+  }) async {
     final driver = await _getDriver();
-    return driver.callSpiderMethod(
-      contextId: session.contextId,
-      method: method,
-      args: args,
-      localStore: _localStore,
-    );
+    try {
+      return await driver.callSpiderMethod(
+        contextId: session.contextId,
+        method: method,
+        args: args,
+        localStore: _localStore,
+      );
+    } catch (e) {
+      if (allowRebuild && method != 'init' && _isNoContextError(e)) {
+        final cacheKey = _sessionCacheKey(session.site);
+        if (_sessions[cacheKey]?.contextId == session.contextId) {
+          _sessions.remove(cacheKey);
+        }
+        final rebuilt = await _getOrInitSession(session.site);
+        return _callSpider(rebuilt, method, args, allowRebuild: false);
+      }
+      rethrow;
+    }
   }
 
   Future<_JsRuntimeDriver> _getDriver() {
@@ -704,6 +762,7 @@ class CatVodJsEngine {
         final worker = _NodeWorkerDriver(
           nodeExecutable: nodeBin,
           onHostReq: _executeHostReq,
+          rpcTimeout: nodeRpcTimeout,
         );
         await worker.start();
         _driver = worker;
@@ -1203,16 +1262,20 @@ class _NodeWorkerDriver implements _JsRuntimeDriver {
   _NodeWorkerDriver({
     required this.nodeExecutable,
     required this.onHostReq,
+    this.rpcTimeout = const Duration(seconds: 30),
   });
 
   final String nodeExecutable;
   final CatVodHostReqFn onHostReq;
+  final Duration rpcTimeout;
 
   HttpServer? _bridgeServer;
   Process? _process;
   String _bridgeToken = '';
   int _seq = 1;
   final Map<int, Completer<Map<String, dynamic>>> _pending = {};
+
+  int get pendingCount => _pending.length;
 
   @override
   String get backendName => 'node_worker';
@@ -1296,8 +1359,12 @@ class _NodeWorkerDriver implements _JsRuntimeDriver {
     final completer = Completer<Map<String, dynamic>>();
     _pending[id] = completer;
     req['id'] = id;
-    proc.stdin.writeln(jsonEncode(req));
-    return completer.future.timeout(const Duration(seconds: 30));
+    try {
+      proc.stdin.writeln(jsonEncode(req));
+      return await completer.future.timeout(rpcTimeout);
+    } finally {
+      _pending.remove(id);
+    }
   }
 
   @override
@@ -1426,6 +1493,8 @@ function send(obj) {
 }
 
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('close', () => process.exit(0));
+process.stdin.on('end', () => process.exit(0));
 rl.on('line', async (line) => {
   if (!line.trim()) return;
   let msg;
@@ -1450,27 +1519,37 @@ rl.on('line', async (line) => {
           }
         });
       };
-      vm.runInContext(msg.prelude, ctx);
+      vm.runInContext(msg.prelude, ctx, { timeout: 12000 });
       contexts.set(msg.contextId, { ctx, sandbox });
       send({ id, ok: true });
     } else if (msg.cmd === 'eval') {
       const entry = contexts.get(msg.contextId);
       if (!entry) throw new Error('Context not found');
-      vm.runInContext(msg.code, entry.ctx);
+      vm.runInContext(msg.code, entry.ctx, { timeout: 12000 });
       send({ id, ok: true });
     } else if (msg.cmd === 'call') {
       const entry = contexts.get(msg.contextId);
       if (!entry) throw new Error('Context not found');
-      entry.sandbox.__cupoLocalDirty = {};
       const sp = entry.sandbox.__JS_SPIDER__;
       if (!sp || typeof sp[msg.method] !== 'function') {
         send({ id, ok: true, value: null, localDirty: {} });
         return;
       }
-      const val = await sp[msg.method].apply(sp, msg.args || []);
-      const dirty = Object.assign({}, entry.sandbox.__cupoLocalDirty || {});
-      entry.sandbox.__cupoLocalDirty = {};
-      send({ id, ok: true, value: val === undefined ? null : val, localDirty: dirty });
+      const trackId = typeof entry.sandbox.__cupoBeginLocalTrack === 'function'
+        ? entry.sandbox.__cupoBeginLocalTrack()
+        : null;
+      try {
+        const val = await sp[msg.method].apply(sp, msg.args || []);
+        const dirty = trackId != null && typeof entry.sandbox.__cupoEndLocalTrack === 'function'
+          ? entry.sandbox.__cupoEndLocalTrack(trackId)
+          : Object.assign({}, entry.sandbox.__cupoLocalDirty || {});
+        send({ id, ok: true, value: val === undefined ? null : val, localDirty: dirty });
+      } catch (callErr) {
+        if (trackId != null && typeof entry.sandbox.__cupoEndLocalTrack === 'function') {
+          entry.sandbox.__cupoEndLocalTrack(trackId);
+        }
+        throw callErr;
+      }
     } else if (msg.cmd === 'dispose') {
       contexts.delete(msg.contextId);
       send({ id, ok: true });
@@ -1589,26 +1668,61 @@ globalThis.__cupoNativeReq = function(reqId, url, optsJson) {
 };
 ${ctx.prelude}
 ${ctx.code}
+let __done = false;
 let __out = null;
 (async function() {
-  const sp = globalThis.__JS_SPIDER__;
-  for (const initArgs of ${jsonEncode(method == 'init' ? const [] : ctx.initCalls)}) {
-    if (sp && typeof sp.init === 'function') await sp.init.apply(sp, initArgs);
-  }
-  const val = (sp && typeof sp[${jsonEncode(method)}] === 'function')
-    ? await sp[${jsonEncode(method)}].apply(sp, ${jsonEncode(args)})
+  const __tid = typeof globalThis.__cupoBeginLocalTrack === 'function'
+    ? globalThis.__cupoBeginLocalTrack()
     : null;
-  __out = JSON.stringify({ ok: true, value: val === undefined ? null : val, localDirty: globalThis.__cupoLocalDirty || {} });
+  try {
+    const sp = globalThis.__JS_SPIDER__;
+    for (const initArgs of ${jsonEncode(method == 'init' ? const [] : ctx.initCalls)}) {
+      if (sp && typeof sp.init === 'function') await sp.init.apply(sp, initArgs);
+    }
+    const val = (sp && typeof sp[${jsonEncode(method)}] === 'function')
+      ? await sp[${jsonEncode(method)}].apply(sp, ${jsonEncode(args)})
+      : null;
+    const __dirty = __tid != null && typeof globalThis.__cupoEndLocalTrack === 'function'
+      ? globalThis.__cupoEndLocalTrack(__tid)
+      : (globalThis.__cupoLocalDirty || {});
+    __out = JSON.stringify({ ok: true, value: val === undefined ? null : val, localDirty: __dirty });
+  } catch (e) {
+    const __dirty = __tid != null && typeof globalThis.__cupoEndLocalTrack === 'function'
+      ? globalThis.__cupoEndLocalTrack(__tid)
+      : (globalThis.__cupoLocalDirty || {});
+    __out = JSON.stringify({ ok: false, error: e && e.stack ? String(e.stack) : String(e), localDirty: __dirty });
+  } finally {
+    __done = true;
+  }
 })();
-__out || '{"ok":true,"value":null,"localDirty":{}}';
+const __deadline = Date.now() + 20000;
+while (!__done && Date.now() < __deadline) {
+  \$.NSRunLoop.currentRunLoop.runUntilDate(\$.NSDate.dateWithTimeIntervalSinceNow(0.02));
+}
+__out || '{"ok":false,"error":"JXA async execution timed out","localDirty":{}}';
 ''';
 
-    final res = await Process.run('/usr/bin/osascript', ['-l', 'JavaScript', '-e', script]);
-    if (res.exitCode != 0) {
-      throw StateError('osascript error: ${res.stderr}');
+    final proc = await Process.start(
+      '/usr/bin/osascript',
+      ['-l', 'JavaScript', '-e', script],
+      runInShell: false,
+    );
+    final stdoutFuture = utf8.decoder.bind(proc.stdout).join();
+    final stderrFuture = utf8.decoder.bind(proc.stderr).join();
+    final int exitCode;
+    try {
+      exitCode = await proc.exitCode.timeout(const Duration(seconds: 25));
+    } on TimeoutException {
+      proc.kill(ProcessSignal.sigkill);
+      throw TimeoutException('osascript execution timed out');
+    }
+    final stdoutText = await stdoutFuture;
+    final stderrText = await stderrFuture;
+    if (exitCode != 0) {
+      throw StateError('osascript error: $stderrText');
     }
     return _MethodChannelDriver._unwrapEnvelope(
-      res.stdout.toString().trim(),
+      stdoutText.trim(),
       localStore,
     );
   }

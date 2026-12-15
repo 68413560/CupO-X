@@ -150,6 +150,12 @@ class SourceManager extends ChangeNotifier {
     return DoubanDiscoveryEngine.virtualSite;
   }
 
+  @override
+  void dispose() {
+    unawaited(_catvodJsEngine.dispose());
+    super.dispose();
+  }
+
   /// Initializes storage, restores persisted sites, and synchronously loads
   /// the cached home snapshot for instant 0.1s SWR startup.
   Future<void> init() async {

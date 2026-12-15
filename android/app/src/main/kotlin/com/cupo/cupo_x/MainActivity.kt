@@ -330,11 +330,20 @@ private class CupoWebViewJsRuntime(
     private val appContext: Context,
     private val channel: MethodChannel,
 ) {
+    private data class PendingEval(
+        val contextId: String,
+        val result: MethodChannel.Result,
+        val timeoutRunnable: Runnable,
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val webViews = LinkedHashMap<String, WebView>()
-    private val pendingCalls = HashMap<String, MethodChannel.Result>()
+    private val pendingInits = HashMap<String, MethodChannel.Result>()
+    private val pendingInitTimeouts = HashMap<String, Runnable>()
+    private val pendingCalls = HashMap<String, PendingEval>()
     private val callSeq = AtomicLong(1L)
-    private val maxContexts = 6
+    private val maxContexts = 10
+    private val createTimeoutMs = 8000L
 
     private inner class JsBridge(private val contextId: String) {
         @JavascriptInterface
@@ -370,8 +379,9 @@ private class CupoWebViewJsRuntime(
         @JavascriptInterface
         fun onFinish(callId: String, payloadJson: String) {
             mainHandler.post {
-                val cb = pendingCalls.remove(callId)
-                cb?.success(payloadJson)
+                val entry = pendingCalls.remove(callId) ?: return@post
+                mainHandler.removeCallbacks(entry.timeoutRunnable)
+                entry.result.success(payloadJson)
             }
         }
     }
@@ -401,11 +411,24 @@ private class CupoWebViewJsRuntime(
                         wv.settings.blockNetworkLoads = true
                         wv.addJavascriptInterface(JsBridge(contextId), "CupoBridge")
 
-                        var completed = false
+                        pendingInits[contextId] = result
+                        val timeoutTask = Runnable {
+                            val cb = pendingInits.remove(contextId) ?: return@Runnable
+                            pendingInitTimeouts.remove(contextId)
+                            webViews.remove(contextId)?.let { destroyWebView(it) }
+                            cb.error("NO_CONTEXT", "WebView createContext timed out: $contextId", null)
+                        }
+                        pendingInitTimeouts[contextId] = timeoutTask
+                        mainHandler.postDelayed(timeoutTask, createTimeoutMs)
+
                         wv.webViewClient = object : WebViewClient() {
                             override fun onPageFinished(view: WebView?, url: String?) {
-                                if (completed) return
-                                completed = true
+                                val cb = pendingInits.remove(contextId) ?: return
+                                pendingInitTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
+                                if (webViews[contextId] !== wv) {
+                                    cb.error("NO_CONTEXT", "WebView context replaced before ready: $contextId", null)
+                                    return
+                                }
                                 val bootstrap = """
                                     window.__cupoNativeReq = function(reqId, url, optsJson) {
                                       CupoBridge.onHostReq(String(reqId), String(url), String(optsJson || '{}'));
@@ -417,7 +440,7 @@ private class CupoWebViewJsRuntime(
                                     catch (_) { window.__cupoLocal = {}; }
                                 """.trimIndent() + "\n" + prelude
                                 wv.evaluateJavascript(bootstrap) {
-                                    result.success(true)
+                                    cb.success(true)
                                 }
                             }
                         }
@@ -430,6 +453,9 @@ private class CupoWebViewJsRuntime(
                             null,
                         )
                     } catch (e: Throwable) {
+                        pendingInits.remove(contextId)
+                        pendingInitTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
+                        webViews.remove(contextId)?.let { destroyWebView(it) }
                         result.error("WEBVIEW_INIT_FAILED", e.message, null)
                     }
                 }
@@ -447,11 +473,12 @@ private class CupoWebViewJsRuntime(
                         return@post
                     }
                     val callId = "c_${callSeq.getAndIncrement()}"
-                    pendingCalls[callId] = result
-                    mainHandler.postDelayed({
-                        val cb = pendingCalls.remove(callId)
-                        cb?.success("{\"ok\":false,\"error\":\"JS execution timed out\"}")
-                    }, timeoutMs)
+                    val timeoutTask = Runnable {
+                        val entry = pendingCalls.remove(callId) ?: return@Runnable
+                        entry.result.success("{\"ok\":false,\"error\":\"JS execution timed out\"}")
+                    }
+                    pendingCalls[callId] = PendingEval(contextId, result, timeoutTask)
+                    mainHandler.postDelayed(timeoutTask, timeoutMs)
 
                     val runner = """
                         (function() {
@@ -477,7 +504,7 @@ private class CupoWebViewJsRuntime(
             "disposeContext" -> {
                 val contextId = (args?.get("contextId") as? String).orEmpty()
                 mainHandler.post {
-                    webViews.remove(contextId)?.let { destroyWebView(it) }
+                    destroyContext(contextId, "WebView context disposed: $contextId")
                     result.success(null)
                 }
             }
@@ -486,12 +513,33 @@ private class CupoWebViewJsRuntime(
         }
     }
 
+    private fun isContextBusy(contextId: String): Boolean {
+        if (pendingInits.containsKey(contextId)) return true
+        return pendingCalls.values.any { it.contextId == contextId }
+    }
+
     private fun evictIfNeeded(incomingId: String) {
-        webViews.remove(incomingId)?.let { destroyWebView(it) }
-        while (webViews.size >= maxContexts) {
-            val oldestKey = webViews.keys.firstOrNull() ?: break
-            webViews.remove(oldestKey)?.let { destroyWebView(it) }
+        if (webViews.containsKey(incomingId) || pendingInits.containsKey(incomingId)) {
+            destroyContext(incomingId, "WebView context replaced: $incomingId")
         }
+        while (webViews.size >= maxContexts) {
+            val evictKey = webViews.keys.firstOrNull { !isContextBusy(it) } ?: break
+            destroyContext(evictKey, "WebView context evicted (LRU): $evictKey")
+        }
+    }
+
+    private fun destroyContext(contextId: String, reason: String) {
+        pendingInitTimeouts.remove(contextId)?.let { mainHandler.removeCallbacks(it) }
+        pendingInits.remove(contextId)?.error("NO_CONTEXT", reason, null)
+
+        val toFail = pendingCalls.entries.filter { it.value.contextId == contextId }.map { it.key }
+        for (callId in toFail) {
+            val entry = pendingCalls.remove(callId) ?: continue
+            mainHandler.removeCallbacks(entry.timeoutRunnable)
+            entry.result.error("NO_CONTEXT", reason, null)
+        }
+
+        webViews.remove(contextId)?.let { destroyWebView(it) }
     }
 
     private fun destroyWebView(wv: WebView) {
@@ -505,10 +553,10 @@ private class CupoWebViewJsRuntime(
 
     fun disposeAll() {
         mainHandler.post {
-            val all = webViews.values.toList()
-            webViews.clear()
-            for (wv in all) destroyWebView(wv)
-            pendingCalls.clear()
+            val allIds = (webViews.keys + pendingInits.keys + pendingCalls.values.map { it.contextId }).toSet()
+            for (id in allIds) {
+                destroyContext(id, "WebView runtime disposed")
+            }
         }
     }
 }

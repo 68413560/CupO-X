@@ -1,5 +1,8 @@
+import 'dart:async' show TimeoutException;
 import 'dart:convert';
 import 'dart:io';
+
+import 'package:flutter/services.dart';
 
 import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
 import 'package:cupo_x/core/cloud/pan_resolver.dart';
@@ -691,6 +694,226 @@ export function __JS_SPIDER__() {
 
     test('executes complete 6-step CatVod spider + pan linkage on pure-Dart fallback', () async {
       await runFullLifecycleSuite(CatVodJsRuntimeMode.dartFallback);
+    });
+  });
+
+  group('CatVodJsEngine Resilience Hardening (NO_CONTEXT rebuild, ESM caps, Node timeout)', () {
+    HttpOverrides? prevOverrides;
+
+    setUp(() {
+      prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+    });
+
+    tearDown(() {
+      HttpOverrides.global = prevOverrides;
+    });
+
+    test('transparently rebuilds & re-inits session when native channel returns NO_CONTEXT', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType = ContentType('application', 'javascript', charset: 'utf-8');
+        req.response.write('export default { init() {}, home() {}, category() {} };');
+        await req.response.close();
+      });
+
+      const testChannel = MethodChannel('com.cupo.x/js_runtime_test_evict');
+      final activeContexts = <String>{};
+      var createCount = 0;
+      var initCount = 0;
+      var categoryCalls = 0;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(testChannel, (call) async {
+        final args = call.arguments is Map
+            ? Map<String, dynamic>.from(call.arguments as Map)
+            : const <String, dynamic>{};
+        switch (call.method) {
+          case 'isAvailable':
+            return true;
+          case 'createContext':
+            createCount++;
+            activeContexts.add(args['contextId'].toString());
+            return true;
+          case 'evalAsync':
+            final ctxId = args['contextId'].toString();
+            final script = args['script'].toString();
+            if (!activeContexts.contains(ctxId)) {
+              throw PlatformException(
+                code: 'NO_CONTEXT',
+                message: 'WebView context evicted: $ctxId',
+              );
+            }
+            if (script.contains('sp["init"]')) {
+              initCount++;
+              return jsonEncode({'ok': true, 'value': null, 'localDirty': {}});
+            }
+            if (script.contains('sp["home"]')) {
+              return jsonEncode({
+                'ok': true,
+                'value': jsonEncode({
+                  'class': [
+                    {'type_id': '1', 'type_name': '电影'},
+                  ],
+                  'list': [
+                    {'vod_id': 'v1', 'vod_name': '首刷电影'},
+                  ],
+                }),
+                'localDirty': {},
+              });
+            }
+            if (script.contains('sp["category"]')) {
+              categoryCalls++;
+              return jsonEncode({
+                'ok': true,
+                'value': jsonEncode({
+                  'list': [
+                    {'vod_id': 'v2', 'vod_name': '重建后拉取成功'},
+                  ],
+                }),
+                'localDirty': {},
+              });
+            }
+            return jsonEncode({'ok': true, 'value': null, 'localDirty': {}});
+          case 'disposeContext':
+            activeContexts.remove(args['contextId'].toString());
+            return null;
+          default:
+            return null;
+        }
+      });
+
+      final engine = CatVodJsEngine(
+        runtimeMode: CatVodJsRuntimeMode.auto,
+        channel: testChannel,
+      );
+      final site = SiteConfig(
+        key: 'evict_site',
+        name: '并发淘汰测试站',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/spider.js',
+      );
+
+      try {
+        final home = await engine.fetchHome(site);
+        expect(home.items.single.title, '首刷电影');
+        expect(createCount, 1);
+        expect(initCount, 1);
+
+        // Simulate Android WebView LRU eviction clearing the old context.
+        activeContexts.clear();
+
+        // Next call hits NO_CONTEXT -> engine must transparently rebuild, re-init, and succeed!
+        final catItems = await engine.fetchCategory(site, '1');
+        expect(catItems, hasLength(1));
+        expect(catItems.single.title, '重建后拉取成功');
+        expect(createCount, 2);
+        expect(initCount, 2);
+        expect(categoryCalls, 1);
+      } finally {
+        await engine.dispose();
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(testChannel, null);
+        await server.close(force: true);
+      }
+    });
+
+    test('enforces ESM import maxDepth=8 and maxModules=32 truncation caps', () async {
+      final fetchedPaths = <String>[];
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+
+      server.listen((req) async {
+        final path = req.uri.path;
+        fetchedPaths.add(path);
+        req.response.headers.contentType = ContentType('application', 'javascript', charset: 'utf-8');
+
+        final deepMatch = RegExp(r'^/deep/m(\d+)\.js$').firstMatch(path);
+        if (deepMatch != null) {
+          final idx = int.parse(deepMatch.group(1)!);
+          if (idx < 12) {
+            req.response.write(
+              "import { v as next$idx } from './m${idx + 1}.js';\nexport const v = $idx;\n",
+            );
+          } else {
+            req.response.write('export const v = 12;\n');
+          }
+        } else if (path == '/wide/entry.js') {
+          final sb = StringBuffer();
+          for (var i = 0; i < 40; i++) {
+            sb.writeln("import { w as w$i } from './s$i.js';");
+          }
+          sb.writeln('export default { init() {} };');
+          req.response.write(sb.toString());
+        } else if (RegExp(r'^/wide/s\d+\.js$').hasMatch(path)) {
+          req.response.write('export const w = 1;\n');
+        } else {
+          req.response.statusCode = HttpStatus.notFound;
+        }
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.dartFallback);
+      try {
+        final deepBundle = await engine.bundleSpiderScript('$baseUrl/deep/m0.js');
+        expect(deepBundle.inlinedModuleCount, CatVodJsEngine.maxImportDepth);
+        expect(fetchedPaths, contains('/deep/m8.js'));
+        expect(fetchedPaths, isNot(contains('/deep/m9.js')));
+
+        fetchedPaths.clear();
+        final wideBundle = await engine.bundleSpiderScript('$baseUrl/wide/entry.js');
+        expect(wideBundle.inlinedModuleCount, CatVodJsEngine.maxInlinedModules);
+        expect(fetchedPaths, contains('/wide/s31.js'));
+        expect(fetchedPaths, isNot(contains('/wide/s32.js')));
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('cleans up Node worker _pending map on RPC timeout', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType = ContentType('application', 'javascript', charset: 'utf-8');
+        req.response.write('''
+export function __JS_SPIDER__() {
+  return {
+    init() {},
+    search() {
+      return new Promise(() => {});
+    }
+  };
+}
+''');
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(
+        runtimeMode: CatVodJsRuntimeMode.hostProcess,
+        nodeRpcTimeout: const Duration(milliseconds: 350),
+      );
+      final site = SiteConfig(
+        key: 'hang_site',
+        name: '超时挂起测试站',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/hang.js',
+      );
+
+      try {
+        await engine.ensureInitialized(site);
+        if (engine.activeBackendName == 'node_worker') {
+          await expectLater(
+            engine.search(site, '测试'),
+            throwsA(isA<TimeoutException>()),
+          );
+          expect(engine.pendingNodeRpcCount, 0);
+        }
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
     });
   });
 }

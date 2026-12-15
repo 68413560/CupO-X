@@ -14,6 +14,7 @@
 
 # Keep Android WebView @JavascriptInterface bridge methods for CatVod JS runtime
 -keepattributes *Annotation*
+-keep class com.cupo.cupo_x.**$JsBridge { *; }
 -keepclassmembers class com.cupo.cupo_x.** {
     @android.webkit.JavascriptInterface <methods>;
 }
