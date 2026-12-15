@@ -43,6 +43,7 @@ class SourceManager extends ChangeNotifier {
     _panResolver = panResolver ??
         PanResolver(
           storage: storage,
+          httpClient: _http,
           streamProxy: LocalStreamProxy(dohResolver: _http.dohResolver),
         );
     _panSiteEngine = panSiteEngine ??

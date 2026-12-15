@@ -1003,7 +1003,7 @@ class QuarkDriveEngine {
                 label: labels[target] ?? target.toUpperCase(),
                 url: url,
                 headers: headers,
-                useLocalProxy: false,
+                useLocalProxy: !LocalStreamProxy.isPlaylistUrl(url),
               ),
             );
             break;

@@ -73,14 +73,16 @@ class PreparedPlaybackStream {
 class PanResolver {
   PanResolver({
     required this.storage,
+    HttpClient? httpClient,
     QuarkDriveEngine? quarkDrive,
     UcDriveEngine? ucDrive,
     BaiduDriveEngine? baiduDrive,
     LocalStreamProxy? streamProxy,
-  })  : quark = quarkDrive ?? QuarkDriveEngine(),
-        uc = ucDrive ?? UcDriveEngine(),
-        baidu = baiduDrive ?? BaiduDriveEngine(),
-        streamProxy = streamProxy ?? LocalStreamProxy();
+  })  : quark = quarkDrive ?? QuarkDriveEngine(httpClient: httpClient),
+        uc = ucDrive ?? UcDriveEngine(httpClient: httpClient),
+        baidu = baiduDrive ?? BaiduDriveEngine(httpClient: httpClient),
+        streamProxy = streamProxy ??
+            LocalStreamProxy(dohResolver: httpClient?.dohResolver);
 
   final StorageService storage;
   final QuarkDriveEngine quark;

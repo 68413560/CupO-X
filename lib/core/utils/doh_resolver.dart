@@ -157,6 +157,56 @@ class DohResolver {
     'tailscale',
     'gif',
     'stf',
+    'wintun',
+    'clash',
+    'mihomo',
+    'sing-box',
+    'singbox',
+    'meta',
+    'nekoray',
+    'v2ray',
+    'vethernet',
+    'hyper-v',
+    'vmware',
+    'zerotier',
+    'flclash',
+    'surge',
+    'loon',
+    'shadowrocket',
+  ];
+
+  static const List<String> _virtualIfaceKeywords = [
+    'wintun',
+    'clash',
+    'mihomo',
+    'sing-box',
+    'singbox',
+    'nekoray',
+    'v2ray',
+    'vethernet',
+    'hyper-v',
+    'vmware',
+    'tailscale',
+    'zerotier',
+    'flclash',
+    'wireguard',
+    'tap-windows',
+    'utun',
+    'virtualbox',
+  ];
+
+  static const List<String> _domesticCloudDriveSuffixes = [
+    'quark.cn',
+    'uc.cn',
+    'ucweb.com',
+    'baidupcs.com',
+    'baidu.com',
+    'bdstatic.com',
+    'bcebos.com',
+    'aliyundrive.com',
+    'alipan.com',
+    'aliyuncs.com',
+    'alicdn.com',
   ];
 
   final bool _hasCustomDirectDio;
@@ -172,9 +222,12 @@ class DohResolver {
   final DateTime Function() _clock;
 
   final Map<String, _DohCacheEntry> _ipCache = {};
+  final Map<String, Future<List<String>>> _inFlightDoh = {};
   final Map<String, _WorkingBypassProfile> _workingProfiles = {};
   final Map<String, Dio> _boundDios = {};
   final Map<String, Dio> _sniIpDios = {};
+  List<PhysicalInterfaceInfo>? _cachedPhysicalIfaces;
+  DateTime? _physicalIfacesExpiresAt;
 
   static Dio _createSystemDio() {
     return Dio(
@@ -352,9 +405,54 @@ class DohResolver {
     return true;
   }
 
+  /// Returns `true` when [host] belongs to a domestic Chinese cloud-drive API
+  /// or CDN domain (`*.quark.cn`, `*.uc.cn`, `*.baidupcs.com`, `*.baidu.com`,
+  /// `*.aliyundrive.com`, `*.alicdn.com`, etc.) that must always bypass system
+  /// HTTP proxies / Clash TUN and connect directly to domestic edge nodes.
+  static bool isDomesticCloudDriveHost(String host) {
+    final clean = host.trim().toLowerCase();
+    if (clean.isEmpty) return false;
+    for (final suffix in _domesticCloudDriveSuffixes) {
+      if (clean == suffix || clean.endsWith('.$suffix')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Returns the `HttpClient.findProxy` directive for [uri]:
+  /// - Always `'DIRECT'` when [directAll] is true, for loopback hosts, or for
+  ///   domestic cloud-drive API/CDN domains (`*.quark.cn`, `*.uc.cn`,
+  ///   `*.baidupcs.com`, `*.baidu.com`, `*.aliyundrive.com`, `*.alicdn.com`).
+  /// - Otherwise delegates to `HttpClient.findProxyFromEnvironment(uri)`.
+  static String proxyDirectiveForUri(Uri uri, {bool directAll = false}) {
+    final host = uri.host.trim().toLowerCase();
+    if (directAll ||
+        host.isEmpty ||
+        host == 'localhost' ||
+        host == '127.0.0.1' ||
+        host == '::1' ||
+        isDomesticCloudDriveHost(host)) {
+      return 'DIRECT';
+    }
+    return HttpClient.findProxyFromEnvironment(uri);
+  }
+
+  static bool isVirtualInterfaceName(String name) {
+    final lower = name.trim().toLowerCase();
+    if (lower.isEmpty) return true;
+    if (_virtualIfacePrefixes.any(lower.startsWith)) return true;
+    if (_virtualIfaceKeywords.any(lower.contains)) return true;
+    if (RegExp(r'(?:^|[\s\-_()./])meta(?:$|[\s\-_()./])').hasMatch(lower)) {
+      return true;
+    }
+    return false;
+  }
+
   /// Filters and priority-ranks raw IPv4 interface records, excluding virtual
-  /// VPN/tunnel adapters (`utun*`, `tun*`, `wg*`, etc.) while retaining
-  /// cellular CGNAT interfaces like `pdp_ip0` (`100.64.x.x`).
+  /// VPN/tunnel adapters (`utun*`, `tun*`, `wg*`, `wintun`, `clash`, `mihomo`,
+  /// `sing-box`, `meta`, `nekoray`, `v2ray`, etc.) while retaining cellular
+  /// CGNAT interfaces like `pdp_ip0` (`100.64.x.x`).
   static List<PhysicalInterfaceInfo> filterPhysicalIpv4Interfaces(
     Iterable<PhysicalInterfaceInfo> rawInterfaces,
   ) {
@@ -362,7 +460,7 @@ class DohResolver {
     for (final entry in rawInterfaces) {
       final nameLower = entry.name.trim().toLowerCase();
       if (nameLower.isEmpty) continue;
-      if (_virtualIfacePrefixes.any(nameLower.startsWith)) continue;
+      if (isVirtualInterfaceName(nameLower)) continue;
       if (entry.address.type != InternetAddressType.IPv4) continue;
       final ip = entry.address.address.trim();
       if (!isUsablePhysicalInterfaceIp(ip)) continue;
@@ -374,10 +472,11 @@ class DohResolver {
     return candidates;
   }
 
-  /// Discovers active physical IPv4 interfaces (excluding VPN `utun`/`tun`/`wg`,
-  /// loopback, link-local, and Fake-IP ranges, while preserving 5G/4G CGNAT
-  /// `100.64.0.0/10` on `pdp_ip0`), ordered by priority
-  /// (`en0` -> `pdp_ip0` -> `wlan0` -> `eth*` -> others).
+  /// Discovers active physical IPv4 interfaces (excluding VPN `utun`/`tun`/`wg`/
+  /// `wintun`/`clash`/`mihomo`/`sing-box`/`meta`/`nekoray`/`v2ray`, loopback,
+  /// link-local, and Fake-IP ranges, while preserving 5G/4G CGNAT `100.64.0.0/10`
+  /// on `pdp_ip0`), ordered by priority
+  /// (`en0` -> `pdp_ip0` -> `wlan0` -> `eth*` -> `Wi-Fi`/`以太网` -> others).
   static Future<List<PhysicalInterfaceInfo>> discoverPhysicalIpv4Interfaces() async {
     try {
       final interfaces = await NetworkInterface.list(
@@ -396,6 +495,185 @@ class DohResolver {
     }
   }
 
+  /// Picks and caches (60s) the highest-priority physical LAN/cellular IPv4
+  /// interface address for direct `Socket.startConnect(sourceAddress: ...)`
+  /// binding across Windows, macOS, Linux, and mobile.
+  Future<InternetAddress?> pickPreferredPhysicalIpv4({
+    bool forceRefresh = false,
+  }) async {
+    final now = _clock();
+    if (!forceRefresh &&
+        _cachedPhysicalIfaces != null &&
+        _physicalIfacesExpiresAt != null &&
+        now.isBefore(_physicalIfacesExpiresAt!)) {
+      return _cachedPhysicalIfaces!.isNotEmpty
+          ? _cachedPhysicalIfaces!.first.address
+          : null;
+    }
+    try {
+      final list = await _discoverInterfaces();
+      _cachedPhysicalIfaces = list;
+      _physicalIfacesExpiresAt = now.add(const Duration(seconds: 60));
+      return list.isNotEmpty ? list.first.address : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Configures [client] so domestic cloud-drive APIs and CDN streams always
+  /// bypass system HTTP proxies (`findProxy = DIRECT`), resolve authentic
+  /// domestic CDN IPs via AliDoH/DNSPod (immune to Clash Fake-IP `198.18/15`),
+  /// and bind to a physical LAN IPv4 `sourceAddress` when available (with
+  /// seamless fallback to unbound connect).
+  void configureDirectHttpClient(
+    HttpClient client, {
+    bool directAll = false,
+  }) {
+    client.findProxy = (uri) => proxyDirectiveForUri(uri, directAll: directAll);
+    client.connectionFactory = (uri, proxyHost, proxyPort) {
+      return _openCloudAwareConnection(
+        uri,
+        proxyHost: proxyHost,
+        proxyPort: proxyPort,
+      );
+    };
+  }
+
+  Future<ConnectionTask<Socket>> _openCloudAwareConnection(
+    Uri uri, {
+    String? proxyHost,
+    int? proxyPort,
+  }) async {
+    final host = uri.host.trim();
+    final port = uri.port > 0 ? uri.port : (uri.scheme == 'https' ? 443 : 80);
+    final isHttps = uri.scheme.toLowerCase() == 'https';
+
+    // Respect explicit proxy forwarding for non-cloud hosts when requested.
+    if (proxyHost != null && proxyHost.isNotEmpty) {
+      return Socket.startConnect(proxyHost, proxyPort ?? 80);
+    }
+
+    // Fast path for loopback / non-cloud hosts: zero extra DNS/DoH overhead.
+    if (!isDomesticCloudDriveHost(host)) {
+      final task = await Socket.startConnect(host, port);
+      if (!isHttps) return task;
+      return ConnectionTask.fromSocket(
+        task.socket.then((sock) => SecureSocket.secure(sock, host: host)),
+        task.cancel,
+      );
+    }
+
+    var cancelled = false;
+    ConnectionTask<Socket>? activeTask;
+
+    Future<Socket> dialDirect() async {
+      Future<Socket> attemptDial(
+        Object connectHost, {
+        InternetAddress? sourceAddress,
+        Duration timeout = const Duration(seconds: 6),
+      }) async {
+        if (cancelled) {
+          throw const SocketException('Connection cancelled');
+        }
+        final task = await Socket.startConnect(
+          connectHost,
+          port,
+          sourceAddress: sourceAddress,
+        );
+        activeTask = task;
+        try {
+          final sock = await task.socket.timeout(timeout);
+          if (cancelled) {
+            sock.destroy();
+            throw const SocketException('Connection cancelled');
+          }
+          if (!isHttps) return sock;
+          final tls = await SecureSocket.secure(sock, host: host)
+              .timeout(timeout);
+          if (cancelled) {
+            tls.destroy();
+            throw const SocketException('Connection cancelled');
+          }
+          return tls;
+        } catch (_) {
+          try {
+            task.cancel();
+          } catch (_) {}
+          rethrow;
+        } finally {
+          if (identical(activeTask, task)) {
+            activeTask = null;
+          }
+        }
+      }
+
+      // 1. Resolve authentic domestic CDN IP via DoH (cached 10 min, in-flight deduplicated).
+      List<String> dohIps = const [];
+      try {
+        dohIps = await resolveA(host).timeout(
+          const Duration(milliseconds: 1600),
+          onTimeout: () => const [],
+        );
+      } catch (_) {
+        dohIps = const [];
+      }
+
+      final physIpv4 = await pickPreferredPhysicalIpv4();
+      final primaryIp = dohIps.isNotEmpty ? dohIps.first : null;
+
+      // 2. Prefer DoH domestic IP bound to physical LAN IPv4 (bypasses Fake-IP & TUN).
+      if (primaryIp != null) {
+        if (physIpv4 != null) {
+          try {
+            return await attemptDial(primaryIp, sourceAddress: physIpv4);
+          } catch (_) {
+            if (cancelled) rethrow;
+          }
+        }
+        // Fallback A: DoH domestic IP without explicit sourceAddress binding.
+        try {
+          return await attemptDial(primaryIp);
+        } catch (_) {
+          if (cancelled) rethrow;
+          _advanceCursor(host.toLowerCase());
+        }
+        // Try one alternate DoH IP if available.
+        if (dohIps.length > 1) {
+          try {
+            return await attemptDial(dohIps[1]);
+          } catch (_) {
+            if (cancelled) rethrow;
+          }
+        }
+      }
+
+      // 3. Fallback B: Hostname with physical sourceAddress (if system DNS isn't Fake-IP).
+      if (physIpv4 != null) {
+        final hijacked = await isHostHijackedToFakeIp(host);
+        if (!hijacked && !cancelled) {
+          try {
+            return await attemptDial(host, sourceAddress: physIpv4);
+          } catch (_) {
+            if (cancelled) rethrow;
+          }
+        }
+      }
+
+      // 4. Final fallback: standard OS connect.
+      return attemptDial(host, timeout: const Duration(seconds: 10));
+    }
+
+    return ConnectionTask.fromSocket(
+      dialDirect(),
+      () {
+        cancelled = true;
+        try {
+          activeTask?.cancel();
+        } catch (_) {}
+      },
+    );
+  }
+
   static int _ifaceRank(String name) {
     final lower = name.trim().toLowerCase();
     if (lower == 'en0') return 0;
@@ -403,8 +681,10 @@ class DohResolver {
     if (lower == 'wlan0') return 2;
     if (lower.startsWith('eth')) return 3;
     if (lower == 'en1') return 4;
-    if (lower.contains('wi-fi') || lower.contains('wifi')) return 5;
-    if (lower.contains('ethernet')) return 6;
+    if (lower.contains('wi-fi') || lower.contains('wifi') || lower == 'wlan') {
+      return 5;
+    }
+    if (lower.contains('ethernet') || lower.contains('以太网')) return 6;
     if (lower.startsWith('en')) return 7;
     if (lower.startsWith('pdp_ip')) return 8;
     return 20;
@@ -527,7 +807,8 @@ class DohResolver {
   }
 
   /// Resolves [host] A records via AliDoH (`dns.alidns.com`, plus domestic ECS
-  /// & `223.5.5.5` direct IP fallback) and `doh.pub`, caching for 10 minutes.
+  /// & `223.5.5.5` direct IP fallback) and `doh.pub`, caching for 10 minutes
+  /// with in-flight deduplication across concurrent workers.
   Future<List<String>> resolveA(
     String host, {
     bool forceRefresh = false,
@@ -542,6 +823,23 @@ class DohResolver {
       return _rotatedIps(cached);
     }
 
+    if (!forceRefresh) {
+      final inflight = _inFlightDoh[key];
+      if (inflight != null) return inflight;
+    }
+
+    final future = _doResolveA(key);
+    _inFlightDoh[key] = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_inFlightDoh[key], future)) {
+        _inFlightDoh.remove(key);
+      }
+    }
+  }
+
+  Future<List<String>> _doResolveA(String key) async {
     var ips = await _queryDohEndpoint(alidnsResolveUrl, key);
     if (ips.isEmpty) {
       ips = await _queryDohEndpoint(
@@ -560,7 +858,7 @@ class DohResolver {
     if (ips.isNotEmpty) {
       _ipCache[key] = _DohCacheEntry(
         ips: ips,
-        expiresAt: now.add(cacheTtl),
+        expiresAt: _clock().add(cacheTtl),
       );
     }
     return ips;

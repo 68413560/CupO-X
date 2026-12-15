@@ -45,6 +45,7 @@ Future<void> main() async {
   final streamProxy = LocalStreamProxy(dohResolver: httpClient.dohResolver);
   final panResolver = PanResolver(
     storage: storage,
+    httpClient: httpClient,
     streamProxy: streamProxy,
   );
   final sourceManager = SourceManager(

@@ -119,6 +119,9 @@ class _PlayerPageState extends State<PlayerPage> {
   Duration _bufferedPosition = Duration.zero;
   double _bufferingPercent = 0.0;
   double _proxySpeedBps = 0.0;
+  int _proxyActiveWorkers = 0;
+  int _proxyEffectiveWorkers = 0;
+  int _proxyMaxWorkers = 0;
   double _volume = 100.0;
   double _lastNonZeroVolume = 100.0;
   double _speed = 1.0;
@@ -234,6 +237,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'demuxer-max-bytes': '134217728',
         'demuxer-max-back-bytes': '33554432',
         'demuxer-readahead-secs': '60',
+        'stream-buffer-size': '2097152',
         'network-timeout': '20',
         'stream-lavf-o':
             'reconnect=1,reconnect_streamed=1,reconnect_delay_max=5',
@@ -260,8 +264,16 @@ class _PlayerPageState extends State<PlayerPage> {
     if (!mounted) return;
     final token = _activeProxyToken;
     if (token == null || token.isEmpty) {
-      if (_proxySpeedBps != 0) {
-        setState(() => _proxySpeedBps = 0);
+      if (_proxySpeedBps != 0 ||
+          _proxyActiveWorkers != 0 ||
+          _proxyEffectiveWorkers != 0 ||
+          _proxyMaxWorkers != 0) {
+        setState(() {
+          _proxySpeedBps = 0;
+          _proxyActiveWorkers = 0;
+          _proxyEffectiveWorkers = 0;
+          _proxyMaxWorkers = 0;
+        });
       }
       return;
     }
@@ -279,11 +291,28 @@ class _PlayerPageState extends State<PlayerPage> {
       _scheduleDoviSync();
     }
     final nextSpeed = stats.bytesPerSecond;
+    final nextActive = stats.activeWorkers;
+    final nextEffective = stats.effectiveConcurrency;
+    final nextMax = stats.maxConcurrency;
+    final workersChanged = nextActive != _proxyActiveWorkers ||
+        nextEffective != _proxyEffectiveWorkers ||
+        nextMax != _proxyMaxWorkers;
     final shouldRefreshUi = _isBuffering || _showOsd;
-    if (shouldRefreshUi && (nextSpeed - _proxySpeedBps).abs() >= 1024) {
-      setState(() => _proxySpeedBps = nextSpeed);
+    if (shouldRefreshUi &&
+        ((nextSpeed - _proxySpeedBps).abs() >= 1024 || workersChanged)) {
+      setState(() {
+        _proxySpeedBps = nextSpeed;
+        _proxyActiveWorkers = nextActive;
+        _proxyEffectiveWorkers = nextEffective;
+        _proxyMaxWorkers = nextMax;
+      });
     } else if (nextSpeed == 0 && _proxySpeedBps != 0) {
-      setState(() => _proxySpeedBps = 0);
+      setState(() {
+        _proxySpeedBps = 0;
+        _proxyActiveWorkers = nextActive;
+        _proxyEffectiveWorkers = nextEffective;
+        _proxyMaxWorkers = nextMax;
+      });
     }
   }
 
@@ -292,6 +321,9 @@ class _PlayerPageState extends State<PlayerPage> {
     _activeProxyToken = null;
     _isProxyAccelerated = false;
     _proxySpeedBps = 0;
+    _proxyActiveWorkers = 0;
+    _proxyEffectiveWorkers = 0;
+    _proxyMaxWorkers = 0;
     _doviContainer = null;
     _doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
@@ -823,19 +855,28 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     if (_isResolving || _variants.isEmpty) return false;
     final lower = err.toLowerCase();
-    final isFormatOrStartupFailure =
+    // Strict fatal startup/format failure check: NEVER silently bypass
+    // LocalStreamProxy to single-connection direct mode on transient/non-fatal
+    // mpv messages (e.g. subtitle/audio track warnings before first frame).
+    final isFatalOpenOrFormatError =
         lower.contains('failed to recognize file format') ||
             lower.contains('could not open') ||
             lower.contains('error loading') ||
-            !_hasReceivedValidPlayback;
-    if (!isFormatOrStartupFailure) return false;
+            lower.contains('loading failed') ||
+            lower.contains('unable to open') ||
+            lower.contains('connection refused') ||
+            lower.contains('http error 4') ||
+            lower.contains('http error 5');
+    if (!isFatalOpenOrFormatError) return false;
 
-    // Stage 1: silently bypass LocalStreamProxy and retry direct upstream once.
+    // Stage 1: bypass LocalStreamProxy only on confirmed fatal open/format errors
+    // (never silently) so cloud streams stay multi-connection accelerated.
     if (_isProxyAccelerated &&
         !_retriedDirectWithoutProxy &&
         _autoFallbackStep == 0) {
       _retriedDirectWithoutProxy = true;
       _autoFallbackStep = 1;
+      _showHudHint('代理兼容重试（单路直连）...');
       unawaited(
         _openVariantAt(
           _selectedVariantIndex,
@@ -1871,7 +1912,7 @@ class _PlayerPageState extends State<PlayerPage> {
                         ChoiceChip(
                           label: Text(
                             _variants[i].useLocalProxy
-                                ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : '8路加速'}'
+                                ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : (_variants[i].mirrorUrls.length > 1 ? '16路加速' : '8路加速')}'
                                 : _variants[i].label,
                           ),
                           selected: i == _selectedVariantIndex,
@@ -1963,18 +2004,33 @@ class _PlayerPageState extends State<PlayerPage> {
     return parts.join(' · ');
   }
 
+  String get _proxyWorkerBadge {
+    final maxW = _proxyMaxWorkers;
+    if (maxW <= 0) return '并发加速';
+    final active = _proxyActiveWorkers.clamp(0, maxW);
+    final eff = _proxyEffectiveWorkers > 0 ? _proxyEffectiveWorkers : maxW;
+    if (active > 0) {
+      return '$active/$maxW路加速';
+    }
+    return '$eff/$maxW路加速';
+  }
+
   String get _topTelemetryLabel {
     final speed = _formatSpeed(_proxySpeedBps);
     if (_isResolving) return '解析中';
     if (_isBuffering) {
-      if (speed.isNotEmpty) return '缓冲中 · $speed';
+      if (speed.isNotEmpty) {
+        return _isProxyAccelerated
+            ? '缓冲中 · $_proxyWorkerBadge · $speed'
+            : '缓冲中 · $speed';
+      }
       if (_bufferingPercent > 0 && _bufferingPercent < 99.5) {
         return '缓冲中 ${_bufferingPercent.round()}%';
       }
       return '缓冲中...';
     }
     if (_isProxyAccelerated && speed.isNotEmpty) {
-      return '8路加速 · $speed';
+      return '$_proxyWorkerBadge · $speed';
     }
     if (!widget.isLiveMode && _duration.inMilliseconds > 0) {
       final aheadSec = (_bufferedPosition - _position).inSeconds;

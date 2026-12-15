@@ -1,36 +1,50 @@
 import 'dart:convert';
+import 'dart:io' as io;
 import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
+import 'package:dio/io.dart';
 
 import 'doh_resolver.dart';
 import 'gbk_decoder.dart';
 import 'json_comment_stripper.dart';
 
 /// Unified cross-platform HTTP client built on [Dio] with generous timeouts,
-/// redirect support, standard mobile/desktop User-Agents, and lenient JSON
-/// decoding for servers that respond with `text/plain` or `text/html`.
+/// redirect support, standard mobile/desktop User-Agents, lenient JSON
+/// decoding, and automatic direct-bypass routing (`findProxy = DIRECT` + DoH
+/// domestic IP + physical NIC `sourceAddress`) for domestic cloud-drive APIs.
 class HttpClient {
   HttpClient({Dio? dio, DohResolver? dohResolver})
       : dohResolver = dohResolver ?? DohResolver(),
-        _dio = dio ??
-            Dio(
-              BaseOptions(
-                connectTimeout: const Duration(seconds: 12),
-                receiveTimeout: const Duration(seconds: 18),
-                sendTimeout: const Duration(seconds: 12),
-                followRedirects: true,
-                maxRedirects: 6,
-                responseType: ResponseType.plain,
-                headers: const {
-                  'User-Agent': desktopUserAgent,
-                  'Accept': 'application/json, text/plain, text/html, */*',
-                  'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-                },
-                validateStatus: (status) =>
-                    status != null && status >= 200 && status < 400,
-              ),
-            );
+        _dio = dio ?? _buildDefaultDio(dohResolver) {
+    if (dio == null) {
+      _dio.httpClientAdapter = IOHttpClientAdapter(
+        createHttpClient: () {
+          final client = io.HttpClient();
+          this.dohResolver.configureDirectHttpClient(client);
+          return client;
+        },
+      );
+    }
+  }
+
+  static Dio _buildDefaultDio(DohResolver? _) => Dio(
+        BaseOptions(
+          connectTimeout: const Duration(seconds: 12),
+          receiveTimeout: const Duration(seconds: 18),
+          sendTimeout: const Duration(seconds: 12),
+          followRedirects: true,
+          maxRedirects: 6,
+          responseType: ResponseType.plain,
+          headers: const {
+            'User-Agent': desktopUserAgent,
+            'Accept': 'application/json, text/plain, text/html, */*',
+            'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+          },
+          validateStatus: (status) =>
+              status != null && status >= 200 && status < 400,
+        ),
+      );
 
   static const String desktopUserAgent =
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '

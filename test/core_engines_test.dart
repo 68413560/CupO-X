@@ -5846,6 +5846,423 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
       expect(exhausted, isNull);
     });
   });
+
+  group('v1.0.21 PC 4K Speed Engine (Keep-Alive reuse, AIMD recovery, HoL hedging, Hot cache & TUN direct bypass)', () {
+    test(
+      'exact 206 Range chunks wait for natural onDone and reuse Keep-Alive sockets across many chunks',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          // 25 chunks (64KB first + 24 * 64KB) over maxConcurrency=4 -> TCP connections must stay tiny!
+          const chunkSz = 64 * 1024;
+          const totalSize = chunkSz * 25;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 37 + (i >> 8) * 13) & 0xFF;
+          }
+
+          final uniqueClientPorts = <int>{};
+          var rangeRequests = 0;
+
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final remotePort = req.connectionInfo?.remotePort;
+            if (remotePort != null) uniqueClientPorts.add(remotePort);
+
+            final res = req.response;
+            res.persistentConnection = true;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final sliceLen = end - start + 1;
+            rangeRequests++;
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$sliceLen');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 4,
+            maxBufferedChunks: 12,
+            maxMemoryBytes: 4 * 1024 * 1024,
+            probeReadBytes: 4096,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/keepalive_4k.mkv',
+            headers: const {},
+          );
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          expect(res.statusCode, HttpStatus.partialContent);
+
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          final downloaded = builder.takeBytes();
+          expect(downloaded.length, totalSize);
+          expect(downloaded, orderedEquals(payload));
+
+          // 25+ Range requests served over <= 6 persistent TCP connections (proving Keep-Alive reuse!)
+          expect(rangeRequests, greaterThanOrEqualTo(25));
+          expect(uniqueClientPorts.length, lessThanOrEqualTo(6));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'burst 429 collapses within 3s cooldown without dropping to 1 worker and AIMD recovers back to full 8 workers',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          // 30 chunks of 32KB so after an initial burst of 429s, enough clean chunks complete for AIMD recovery.
+          const chunkSz = 32 * 1024;
+          const totalSize = chunkSz * 30;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 17 + (i >> 7) * 29) & 0xFF;
+          }
+
+          var injected429Burst = 0;
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+
+            // Inject a simultaneous 429 storm on the first 6 non-probe chunk requests.
+            if (end - start + 1 == chunkSz && injected429Burst < 6) {
+              injected429Burst++;
+              res.statusCode = HttpStatus.tooManyRequests;
+              res.headers.contentType = ContentType.json;
+              res.write('{"code":429,"message":"too many requests"}');
+              await res.close();
+              return;
+            }
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '${end - start + 1}');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 8,
+            maxBufferedChunks: 16,
+            maxMemoryBytes: 4 * 1024 * 1024,
+            probeReadBytes: 4096,
+            backoffCooldown: const Duration(seconds: 3),
+            aimdRecoveryChunks: 4,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/aimd_4k.mp4',
+            headers: const {},
+          );
+          final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          var minEffectiveObserved = 8;
+          final sampler = Timer.periodic(const Duration(milliseconds: 10), (_) {
+            final eff = proxy.getStats(token).effectiveConcurrency;
+            if (eff > 0 && eff < minEffectiveObserved) {
+              minEffectiveObserved = eff;
+            }
+          });
+
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          sampler.cancel();
+
+          final downloaded = builder.takeBytes();
+          expect(downloaded, orderedEquals(payload));
+          expect(injected429Burst, 6);
+          // Cooldown deduplication prevents 6 simultaneous 429s from collapsing 8 -> 1 (stays >= 4!).
+          expect(minEffectiveObserved, greaterThanOrEqualTo(4));
+          // After 30 clean chunks with aimdRecoveryChunks=4, AIMD climbs all the way back to 8!
+          final finalStats = proxy.getStats(token);
+          expect(finalStats.effectiveConcurrency, 8);
+          expect(finalStats.maxConcurrency, 8);
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'stalled head-of-line chunk triggers hedging request and recovers in milliseconds instead of waiting 25s',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const chunkSz = 32 * 1024;
+          const totalSize = chunkSz * 4;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 23 + 7) & 0xFF;
+          }
+
+          var chunk0Requests = 0;
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final len = end - start + 1;
+
+            // Stall the very first chunk-0 fetch for 5 seconds; let hedged retry succeed instantly!
+            if (start == 0 && len == chunkSz) {
+              chunk0Requests++;
+              if (chunk0Requests == 1) {
+                await Future<void>.delayed(const Duration(seconds: 5));
+                try {
+                  await res.close();
+                } catch (_) {}
+                return;
+              }
+            }
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$len');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 4,
+            probeReadBytes: 4096,
+            chunkTimeout: const Duration(seconds: 10),
+            hedgeDelay: const Duration(milliseconds: 120),
+            hedgeMinBytesPerSecond: 180 * 1024,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/hedged.mp4',
+            headers: const {},
+          );
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          final sw = Stopwatch()..start();
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          sw.stop();
+
+          expect(builder.takeBytes(), orderedEquals(payload));
+          expect(chunk0Requests, greaterThanOrEqualTo(2));
+          expect(sw.elapsedMilliseconds, lessThan(2000));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'cross-session shared hot block cache serves AVPlayer short Ranges and mpv seeks with 0 upstream re-fetch',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const chunkSz = 64 * 1024;
+          const totalSize = chunkSz * 6;
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i++) {
+            payload[i] = (i * 41 + (i >> 6) * 5) & 0xFF;
+          }
+
+          var upstreamDataRequests = 0;
+          var reFetchInsideCachedPrefix = 0;
+          var firstPhaseDone = false;
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final match = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = match != null ? int.parse(match.group(1)!) : 0;
+            final end = (match != null && (match.group(2) ?? '').isNotEmpty)
+                ? int.parse(match.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final len = end - start + 1;
+            if (len > 4096) {
+              upstreamDataRequests++;
+              if (firstPhaseDone && start < chunkSz * 3) {
+                reFetchInsideCachedPrefix++;
+              }
+            }
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$len');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            firstChunkSize: chunkSz,
+            chunkSize: chunkSz,
+            maxConcurrency: 4,
+            probeReadBytes: 4096,
+            hotCacheMaxBytes: 2 * 1024 * 1024,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/avplayer_hot.mp4',
+            headers: const {},
+          );
+          final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          Future<Uint8List> fetchRange(int start, int end) async {
+            final r = await client.getUrl(proxyUri);
+            r.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+            final resp = await r.close();
+            expect(resp.statusCode, HttpStatus.partialContent);
+            final b = BytesBuilder(copy: false);
+            await for (final c in resp) {
+              b.add(c);
+            }
+            return b.takeBytes();
+          }
+
+          // First session fetches [0..196607] (3 chunks), populating the shared hot cache.
+          final first = await fetchRange(0, chunkSz * 3 - 1);
+          expect(first, orderedEquals(Uint8List.sublistView(payload, 0, chunkSz * 3)));
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          expect(upstreamDataRequests, 3);
+          firstPhaseDone = true;
+
+          // Subsequent AVPlayer-style short Range + overlapping seek inside [0..196607]
+          // must hit shared hot cache in memory with ZERO re-fetch of [0..196607],
+          // while lookahead may proactively warm forward blocks beyond chunk 3!
+          final sub1 = await fetchRange(16 * 1024, 96 * 1024 - 1);
+          expect(
+            sub1,
+            orderedEquals(Uint8List.sublistView(payload, 16 * 1024, 96 * 1024)),
+          );
+          final sub2 = await fetchRange(chunkSz, chunkSz * 2 + 16 * 1024 - 1);
+          expect(
+            sub2,
+            orderedEquals(
+              Uint8List.sublistView(payload, chunkSz, chunkSz * 2 + 16 * 1024),
+            ),
+          );
+
+          expect(reFetchInsideCachedPrefix, 0);
+          final stats = proxy.getStats(token);
+          expect(stats.hotCacheHits, greaterThanOrEqualTo(2));
+          expect(stats.hotCacheBytes, greaterThan(0));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'DohResolver filters Windows/macOS TUN virtual interfaces (wintun/clash/mihomo/sing-box/meta/nekoray/v2ray) and forces DIRECT for domestic cloud hosts',
+      () {
+        final filtered = DohResolver.filterPhysicalIpv4Interfaces([
+          (name: 'Wintun Userspace Tunnel', address: InternetAddress('198.18.0.1')),
+          (name: 'Clash Meta TUN', address: InternetAddress('172.19.0.1')),
+          (name: 'mihomo-tun0', address: InternetAddress('10.0.0.2')),
+          (name: 'sing-box', address: InternetAddress('172.18.0.1')),
+          (name: 'Meta', address: InternetAddress('10.255.0.1')),
+          (name: 'nekoray-tun', address: InternetAddress('172.20.0.1')),
+          (name: 'v2rayN-TUN', address: InternetAddress('172.21.0.1')),
+          (name: 'vEthernet (WSL)', address: InternetAddress('172.28.16.1')),
+          (name: 'utun4', address: InternetAddress('10.8.0.2')),
+          (name: '以太网', address: InternetAddress('192.168.1.50')),
+          (name: 'en0', address: InternetAddress('192.168.1.88')),
+        ]);
+        expect(filtered.map((e) => e.name).toList(), ['en0', '以太网']);
+
+        // Domestic cloud-drive API & CDN hosts must always resolve to DIRECT.
+        for (final host in [
+          'drive-pc.quark.cn',
+          'dl-pc1.quark.cn',
+          'pc-api.uc.cn',
+          'd.pcs.baidu.com',
+          'bd-dx01.baidupcs.com',
+          'pan.baidu.com',
+          'api.aliyundrive.com',
+          'img.alicdn.com',
+        ]) {
+          expect(DohResolver.isDomesticCloudDriveHost(host), isTrue, reason: host);
+          expect(
+            DohResolver.proxyDirectiveForUri(Uri.parse('https://$host/file')),
+            'DIRECT',
+            reason: host,
+          );
+        }
+
+        // Unrelated external hosts must NOT be misclassified as domestic cloud hosts.
+        expect(DohResolver.isDomesticCloudDriveHost('api.github.com'), isFalse);
+        expect(DohResolver.isDomesticCloudDriveHost('evilquark.cn'), isFalse);
+      },
+    );
+  });
 }
 
 class _FakeSuggestHttpClient extends cupo_http.HttpClient {
