@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io' show File, Platform;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -15,6 +15,7 @@ import '../../core/models/playback_models.dart' hide SubtitleTrack;
 import '../../core/models/vod_item.dart';
 import '../../core/player/dovi_p5_shader.dart';
 import '../../core/player/live_channel_navigator.dart';
+import '../../core/player/mpv_error_classifier.dart';
 import '../../core/player/player_aspect_mode.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
@@ -140,6 +141,8 @@ class _PlayerPageState extends State<PlayerPage> {
   String _resolvingHint = '正在解析播放地址...';
   String _qualityLabel = '';
   String _errorMessage = '';
+  final MpvStreamErrorSelfHealState _streamErrorSelfHeal =
+      MpvStreamErrorSelfHealState();
   bool _needsCloudAuth = false;
   bool _showOsd = true;
   bool _osdChildFocused = false;
@@ -448,8 +451,26 @@ class _PlayerPageState extends State<PlayerPage> {
           _hasReceivedValidPlayback = true;
           _liveConnectWatchdog?.cancel();
         }
-        if (!_isDraggingSlider) {
-          setState(() => _position = pos);
+        final shouldAutoClearError = _streamErrorSelfHeal.onPlaybackPosition(
+          errorMessage: _errorMessage,
+          isPlaying: _isPlaying,
+          position: pos,
+        );
+        if (shouldAutoClearError) {
+          debugPrint(
+            '[PlayerPage] Auto-cleared mpv stream error after playback '
+            'advanced to ${pos.inMilliseconds}ms: $_errorMessage',
+          );
+        }
+        if (!_isDraggingSlider || shouldAutoClearError) {
+          setState(() {
+            if (!_isDraggingSlider) {
+              _position = pos;
+            }
+            if (shouldAutoClearError) {
+              _errorMessage = '';
+            }
+          });
         }
       }),
     );
@@ -506,11 +527,16 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       _player.stream.error.listen((err) {
         if (!mounted || err.trim().isEmpty) return;
+        if (MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
+          debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: $err');
+          return;
+        }
         if (_tryAutoFallbackOnError(err)) {
           return;
         }
         setState(() {
           _errorMessage = '播放异常：$err';
+          _streamErrorSelfHeal.recordStreamError(_position);
           _showOsd = true;
         });
       }),
@@ -910,6 +936,10 @@ class _PlayerPageState extends State<PlayerPage> {
   ///   2. If direct playback also fails and a fallback quality variant exists
   ///      (e.g. `4K 流畅` / `2K` / `超清` HLS), switch automatically with a light HUD hint.
   bool _tryAutoFallbackOnError(String err, {bool fromOpenCatch = false}) {
+    if (!fromOpenCatch &&
+        MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
+      return false;
+    }
     if (widget.isLiveMode) {
       // Ignore asynchronous duplicate mpv errors while actively switching
       // live lines or channels so a stale error never kills the new line.
@@ -925,6 +955,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
       if (nextIdx == null) return false;
       _liveConnectWatchdog?.cancel();
+      _streamErrorSelfHeal.clear();
       setState(() {
         _liveLineIndex = nextIdx;
         _errorMessage = '';
@@ -1128,6 +1159,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final seq = ++_loadSeq;
     final ep = _currentEpisode;
     if (ep == null) {
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = '当前线路暂无可播放剧集';
@@ -1135,6 +1167,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
 
+    _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
       _errorMessage = '';
@@ -1193,6 +1226,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     } on PanAuthRequiredException catch (e) {
       if (!mounted || seq != _loadSeq) return;
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _needsCloudAuth = true;
@@ -1207,6 +1241,7 @@ class _PlayerPageState extends State<PlayerPage> {
         'baidu' => '百度网盘',
         _ => '视频源',
       };
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = PanResolver.formatErrorMessage(
@@ -1253,6 +1288,7 @@ class _PlayerPageState extends State<PlayerPage> {
     final shouldUseProxy = variant.useLocalProxy && !forceBypassProxy;
     final proxy = widget.sourceManager.panResolver.streamProxy;
 
+    _streamErrorSelfHeal.clear();
     setState(() {
       _selectedVariantIndex = index;
       _isResolving = true;
@@ -1387,6 +1423,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _liveConnectWatchdog?.cancel();
     final ch = _currentLiveChannel;
     if (ch == null || ch.urls.isEmpty) {
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = '该频道暂无可用直播线路';
@@ -1415,6 +1452,7 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       );
     }
+    _streamErrorSelfHeal.clear();
     setState(() {
       _isResolving = true;
       _errorMessage = '';
@@ -1451,6 +1489,7 @@ class _PlayerPageState extends State<PlayerPage> {
       if (_tryAutoFallbackOnError(e.toString(), fromOpenCatch: true)) {
         return;
       }
+      _streamErrorSelfHeal.clear();
       setState(() {
         _isResolving = false;
         _errorMessage = '直播流连接失败：$e';
@@ -1466,6 +1505,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     final nextIdx = (_liveLineIndex + 1) % ch.urls.length;
+    _streamErrorSelfHeal.clear();
     setState(() {
       _liveLineIndex = nextIdx;
       _errorMessage = '';
@@ -1483,6 +1523,7 @@ class _PlayerPageState extends State<PlayerPage> {
       delta: 1,
     );
     if (next == null) return;
+    _streamErrorSelfHeal.clear();
     setState(() {
       _liveGroupIndex = next.groupIndex;
       _liveChannelIndex = next.channelIndex;
@@ -1644,6 +1685,7 @@ class _PlayerPageState extends State<PlayerPage> {
     // cross-talk into the newly selected channel.
     _liveConnectWatchdog?.cancel();
     _loadSeq++;
+    _streamErrorSelfHeal.clear();
     setState(() {
       _liveGroupIndex = next.groupIndex;
       _liveChannelIndex = next.channelIndex;
@@ -2295,6 +2337,7 @@ class _PlayerPageState extends State<PlayerPage> {
                                 Navigator.of(ctx).pop();
                                 if (!mounted) return;
                                 _liveConnectWatchdog?.cancel();
+                                _streamErrorSelfHeal.clear();
                                 setState(() {
                                   _liveLineIndex = i;
                                   _errorMessage = '';
@@ -2323,6 +2366,7 @@ class _PlayerPageState extends State<PlayerPage> {
                               _liveConnectWatchdog?.cancel();
                               Navigator.of(ctx).pop();
                               if (!mounted) return;
+                              _streamErrorSelfHeal.clear();
                               setState(() {
                                 _liveGroupIndex = activeGroupIdx;
                                 _liveChannelIndex = idx;
