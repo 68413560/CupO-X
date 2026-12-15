@@ -592,23 +592,28 @@ class PlayerEpisodeSheet extends StatelessWidget {
                               ]
                             : const [],
                       ),
-                      child: Text(
-                        displayLabel,
-                        softWrap: layout.isLongTitleMode,
-                        maxLines: layout.maxLines,
-                        overflow: TextOverflow.ellipsis,
-                        textAlign: layout.isLongTitleMode
-                            ? TextAlign.left
-                            : TextAlign.center,
-                        style: TextStyle(
-                          color: selected || focused
-                              ? Colors.white
-                              : CupoColors.textPrimary,
-                          fontSize: 12.5,
-                          height: layout.isLongTitleMode ? 1.35 : 1.25,
-                          fontWeight: selected || focused
-                              ? FontWeight.w700
-                              : FontWeight.w500,
+                      child: Align(
+                        alignment: layout.isLongTitleMode
+                            ? Alignment.centerLeft
+                            : Alignment.center,
+                        child: Text(
+                          displayLabel,
+                          softWrap: layout.isLongTitleMode,
+                          maxLines: layout.maxLines,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: layout.isLongTitleMode
+                              ? TextAlign.left
+                              : TextAlign.center,
+                          style: TextStyle(
+                            color: selected || focused
+                                ? Colors.white
+                                : CupoColors.textPrimary,
+                            fontSize: 12.5,
+                            height: layout.isLongTitleMode ? 1.35 : 1.25,
+                            fontWeight: selected || focused
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                          ),
                         ),
                       ),
                     ),

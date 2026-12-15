@@ -1037,27 +1037,24 @@ class _DetailPageState extends State<DetailPage> {
                     alignment: layout.isLongTitleMode
                         ? Alignment.centerLeft
                         : Alignment.center,
-                    child: Row(
-                      crossAxisAlignment: layout.isLongTitleMode
-                          ? CrossAxisAlignment.start
-                          : CrossAxisAlignment.center,
-                      mainAxisAlignment: layout.isLongTitleMode
-                          ? MainAxisAlignment.start
-                          : MainAxisAlignment.center,
-                      children: [
-                        if (isResumedEp) ...[
-                          Padding(
-                            padding: EdgeInsets.only(
-                              top: layout.isLongTitleMode ? 2.0 : 0.0,
-                            ),
-                            child: const Icon(
+                    child: Align(
+                      alignment: layout.isLongTitleMode
+                          ? Alignment.centerLeft
+                          : Alignment.center,
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        mainAxisAlignment: layout.isLongTitleMode
+                            ? MainAxisAlignment.start
+                            : MainAxisAlignment.center,
+                        children: [
+                          if (isResumedEp) ...[
+                            const Icon(
                               Icons.play_arrow_rounded,
                               size: 16,
                               color: CupoColors.red,
                             ),
-                          ),
-                          const SizedBox(width: 4),
-                        ],
+                            const SizedBox(width: 4),
+                          ],
                         if (layout.isLongTitleMode)
                           Expanded(
                             child: Text(
@@ -1099,6 +1096,7 @@ class _DetailPageState extends State<DetailPage> {
                             ),
                           ),
                       ],
+                    ),
                     ),
                   ),
                 );

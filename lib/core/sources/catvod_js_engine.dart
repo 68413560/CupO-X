@@ -4,7 +4,7 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:flutter/foundation.dart' show debugPrint, visibleForTesting;
 import 'package:flutter/services.dart';
 
 import '../cloud/pan_resolver.dart';
@@ -56,6 +56,19 @@ class CatVodPlayResult {
   bool get isPanShareUrl => PanResolver.isPanUrl(url);
 }
 
+/// Thrown when a spider script is a QuickJS precompiled bytecode payload
+/// (e.g. `//bb...` or binary QuickJS magic) rather than plaintext JavaScript.
+class CatVodUnsupportedBytecodeException implements Exception {
+  const CatVodUnsupportedBytecodeException([
+    this.message = '该源为 QuickJS 预编译字节码格式，当前跨平台引擎暂不支持，请使用明文 .js 猫源',
+  ]);
+
+  final String message;
+
+  @override
+  String toString() => message;
+}
+
 /// Cross-platform native CatVodOpen / TVBox `.js` Spider engine supporting all
 /// 5 platforms (iOS, macOS, Android/TV, Windows, Linux/tests) with zero heavy
 /// C++ FFI dependencies.
@@ -82,6 +95,7 @@ class CatVodJsEngine {
   final Map<String, List<BrowseFilterGroup>> _categoryFiltersCache = {};
   final Map<String, _SpiderSession> _sessions = {};
   final Map<String, Future<_SpiderSession>> _pendingInits = {};
+  final List<String> _recentErrors = [];
 
   _JsRuntimeDriver? _driver;
   Future<_JsRuntimeDriver>? _driverFuture;
@@ -90,6 +104,18 @@ class CatVodJsEngine {
   /// Exposed for diagnostics/tests: active backend name (`native_channel`,
   /// `node_worker`, `osascript`, `cscript`, or `dart_fallback`).
   String get activeBackendName => _driver?.backendName ?? 'uninitialized';
+
+  /// Recent structured runtime/parsing error messages for diagnostics & tests.
+  List<String> get recentErrors => List.unmodifiable(_recentErrors);
+
+  void _recordError(String stage, String siteKey, Object error) {
+    final entry = '[CatVodJsEngine][$siteKey][$stage] $error';
+    _recentErrors.add(entry);
+    if (_recentErrors.length > 50) {
+      _recentErrors.removeAt(0);
+    }
+    debugPrint(entry);
+  }
 
   /// Exposed for tests: number of currently pending Node worker RPC calls.
   @visibleForTesting
@@ -221,18 +247,47 @@ class CatVodJsEngine {
 
   /// Calls `detail(id)` and parses `vod_play_from` / `vod_play_url` (including
   /// automatic Quark / UC / Baidu / `push://` pan share detection).
-  Future<VodItem?> fetchDetail(SiteConfig site, String vodId) async {
+  Future<VodItem?> fetchDetail(
+    SiteConfig site,
+    String vodId, {
+    String fallbackTitle = '',
+  }) async {
     if (vodId.trim().isEmpty) return null;
-    final session = await _getOrInitSession(site);
-    final raw = await _callSpider(session, 'detail', [vodId]);
-    final map = _decodeSpiderMap(raw);
-    final items = _parseVodList(map['list'], site);
-    if (items.isNotEmpty) return items.first;
-    // Some spiders return a single vod map directly instead of `{list:[...]}`.
-    if (map['vod_id'] != null || map['vod_name'] != null) {
-      return _parseVodItem(map, site);
+    try {
+      final session = await _getOrInitSession(site);
+      final raw = await _callSpider(session, 'detail', [vodId]);
+      final map = _decodeSpiderMap(raw);
+      final items = _parseVodList(
+        map['list'],
+        site,
+        allowEmptyTitle: true,
+        fallbackId: vodId,
+        fallbackTitle: fallbackTitle,
+      );
+      if (items.isNotEmpty) return items.first;
+      // Some spiders return a single vod map directly instead of `{list:[...]}`.
+      if (map['vod_id'] != null ||
+          map['vod_name'] != null ||
+          map['vod_play_from'] != null ||
+          map['vod_play_url'] != null) {
+        return _parseVodItem(
+          map,
+          site,
+          allowEmptyTitle: true,
+          fallbackId: vodId,
+          fallbackTitle: fallbackTitle,
+        );
+      }
+      _recordError(
+        'detail',
+        site.key,
+        'detail($vodId) returned empty/unrecognized payload: ${_previewPayload(raw)}',
+      );
+      return null;
+    } catch (e) {
+      _recordError('detail', site.key, 'detail($vodId) threw: $e');
+      rethrow;
     }
-    return null;
   }
 
   /// Calls `search(wd, quick, pg)`.
@@ -244,10 +299,15 @@ class CatVodJsEngine {
   }) async {
     final kw = keyword.trim();
     if (kw.isEmpty) return const [];
-    final session = await _getOrInitSession(site);
-    final raw = await _callSpider(session, 'search', [kw, quick, '$page']);
-    final map = _decodeSpiderMap(raw);
-    return _parseVodList(map['list'], site);
+    try {
+      final session = await _getOrInitSession(site);
+      final raw = await _callSpider(session, 'search', [kw, quick, '$page']);
+      final map = _decodeSpiderMap(raw);
+      return _parseVodList(map['list'], site);
+    } catch (e) {
+      _recordError('search', site.key, 'search("$kw") threw: $e');
+      rethrow;
+    }
   }
 
   /// Calls `play(flag, id, flags)` and returns normalized URL, headers,
@@ -258,73 +318,131 @@ class CatVodJsEngine {
     required String id,
     List<String> flags = const [],
   }) async {
-    final session = await _getOrInitSession(site);
-    final raw = await _callSpider(session, 'play', [flag, id, flags]);
-    final map = _decodeSpiderMap(raw);
+    try {
+      final session = await _getOrInitSession(site);
+      final raw = await _callSpider(session, 'play', [flag, id, flags]);
+      final map = _decodeSpiderMap(raw);
 
-    final headers = _extractHeadersMap(map['header'] ?? map['headers']);
-    final parseFlag = _asInt(map['parse']);
-    final jxFlag = _asInt(map['jx']);
+      final headers = _extractHeadersMap(map['header'] ?? map['headers']);
+      final parseFlag = _asInt(map['parse']);
+      final jxFlag = _asInt(map['jx']);
 
-    final rawUrl = map['url'];
-    var primaryUrl = '';
-    final variants = <StreamVariant>[];
+      final rawUrl = map['url'];
+      var primaryUrl = '';
+      final variants = <StreamVariant>[];
 
-    if (rawUrl is List) {
-      // CatVodOpen multi-quality array: ["4K", "https://...", "1080P", "https://..."]
-      for (var i = 0; i + 1 < rawUrl.length; i += 2) {
-        final label = rawUrl[i].toString().trim();
-        final candidate = CmsSourceEngine.unwrapPushUrl(rawUrl[i + 1].toString());
-        if (candidate.isEmpty) continue;
-        if (primaryUrl.isEmpty) primaryUrl = candidate;
-        variants.add(
-          StreamVariant(
-            label: label.isNotEmpty ? label : '线路${variants.length + 1}',
-            url: candidate,
-            headers: headers,
-          ),
-        );
-      }
-      if (primaryUrl.isEmpty && rawUrl.isNotEmpty) {
-        primaryUrl = CmsSourceEngine.unwrapPushUrl(rawUrl.first.toString());
-      }
-    } else if (rawUrl != null) {
-      primaryUrl = CmsSourceEngine.unwrapPushUrl(rawUrl.toString());
-    }
-
-    final subtitles = <SubtitleTrack>[];
-    final rawSubs = map['subs'] ?? map['subt'];
-    if (rawSubs is List) {
-      for (final s in rawSubs) {
-        if (s is Map) {
-          final subUrl = (s['url'] ?? '').toString().trim();
-          if (subUrl.isEmpty) continue;
-          subtitles.add(
-            SubtitleTrack(
-              title: (s['name'] ?? s['title'] ?? '外挂字幕').toString().trim(),
-              url: subUrl,
-              language: (s['lang'] ?? s['language'] ?? '').toString().trim(),
+      if (rawUrl is List) {
+        // CatVodOpen multi-quality array: ["4K", "https://...", "1080P", "https://..."]
+        for (var i = 0; i + 1 < rawUrl.length; i += 2) {
+          final label = rawUrl[i].toString().trim();
+          final candidate =
+              CmsSourceEngine.unwrapPushUrl(rawUrl[i + 1].toString());
+          if (candidate.isEmpty) continue;
+          if (primaryUrl.isEmpty) primaryUrl = candidate;
+          variants.add(
+            StreamVariant(
+              label: label.isNotEmpty ? label : '线路${variants.length + 1}',
+              url: candidate,
+              headers: headers,
             ),
           );
         }
+        if (primaryUrl.isEmpty && rawUrl.isNotEmpty) {
+          primaryUrl = CmsSourceEngine.unwrapPushUrl(rawUrl.first.toString());
+        }
+      } else if (rawUrl != null) {
+        primaryUrl = CmsSourceEngine.unwrapPushUrl(rawUrl.toString());
       }
-    } else if (rawSubs is String && rawSubs.trim().isNotEmpty) {
-      subtitles.add(SubtitleTrack(title: '外挂字幕', url: rawSubs.trim()));
-    }
 
-    return CatVodPlayResult(
-      url: primaryUrl,
-      headers: headers,
-      variants: variants,
-      subtitles: subtitles,
-      parse: parseFlag,
-      jx: jxFlag,
-    );
+      if (primaryUrl.isEmpty) {
+        _recordError(
+          'play',
+          site.key,
+          'play(flag="$flag", id="$id") returned empty url: ${_previewPayload(raw)}',
+        );
+      }
+
+      final subtitles = <SubtitleTrack>[];
+      final rawSubs = map['subs'] ?? map['subt'];
+      if (rawSubs is List) {
+        for (final s in rawSubs) {
+          if (s is Map) {
+            final subUrl = (s['url'] ?? '').toString().trim();
+            if (subUrl.isEmpty) continue;
+            subtitles.add(
+              SubtitleTrack(
+                title: (s['name'] ?? s['title'] ?? '外挂字幕').toString().trim(),
+                url: subUrl,
+                language: (s['lang'] ?? s['language'] ?? '').toString().trim(),
+              ),
+            );
+          }
+        }
+      } else if (rawSubs is String && rawSubs.trim().isNotEmpty) {
+        subtitles.add(SubtitleTrack(title: '外挂字幕', url: rawSubs.trim()));
+      }
+
+      return CatVodPlayResult(
+        url: primaryUrl,
+        headers: headers,
+        variants: variants,
+        subtitles: subtitles,
+        parse: parseFlag,
+        jx: jxFlag,
+      );
+    } catch (e) {
+      _recordError('play', site.key, 'play(flag="$flag", id="$id") threw: $e');
+      rethrow;
+    }
+  }
+
+  static String _previewPayload(dynamic raw) {
+    if (raw == null) return 'null';
+    final s = raw.toString().replaceAll(RegExp(r'\s+'), ' ').trim();
+    return s.length > 160 ? '${s.substring(0, 160)}...' : s;
   }
 
   // ---------------------------------------------------------------------------
   // ESM Bundler & Recursive Relative Import Pre-fetching
   // ---------------------------------------------------------------------------
+
+  /// Returns `true` when [source] is a QuickJS precompiled bytecode payload
+  /// (such as `//bbQ0FUT1...` or binary QuickJS magic) rather than plaintext JS.
+  @visibleForTesting
+  static bool isQuickJsBytecode(String source) {
+    if (source.isEmpty) return false;
+    var s = source;
+    if (s.startsWith('\uFEFF')) s = s.substring(1);
+    final trimmed = s.trimLeft();
+    if (trimmed.isEmpty) return false;
+    if (trimmed.startsWith('//bb')) {
+      final nl = trimmed.indexOf('\n');
+      final firstLine = (nl >= 0 ? trimmed.substring(0, nl) : trimmed).trim();
+      if (firstLine.length >= 20 &&
+          RegExp(r'^//bb[A-Za-z0-9+/=_-]{16,}$').hasMatch(firstLine)) {
+        return true;
+      }
+    }
+    // Binary QuickJS bytecode magic: contains NUL bytes or starts with BC version byte
+    final probeLen = trimmed.length < 64 ? trimmed.length : 64;
+    var controlCount = 0;
+    for (var i = 0; i < probeLen; i++) {
+      final c = trimmed.codeUnitAt(i);
+      if (c == 0) return true;
+      if (c < 0x09 || (c > 0x0d && c < 0x20)) controlCount++;
+    }
+    if (trimmed.codeUnitAt(0) == 0x02 && controlCount >= 3) {
+      return true;
+    }
+    return false;
+  }
+
+  static bool _looksLikeHtmlErrorPage(String text) {
+    final t = text.trimLeft().toLowerCase();
+    return t.startsWith('<!doctype html') ||
+        t.startsWith('<html') ||
+        t.startsWith('<?xml');
+  }
 
   /// Fetches [entryUrl], recursively resolves & inlines all relative/HTTP
   /// `import ... from '...'` modules (with in-memory caching, cycle guard,
@@ -337,6 +455,9 @@ class CatVodJsEngine {
     int maxModules = maxInlinedModules,
   }) async {
     final entrySource = await _fetchModuleSource(entryUrl);
+    if (isQuickJsBytecode(entrySource)) {
+      throw const CatVodUnsupportedBytecodeException();
+    }
     final isCatVodEvalReturn = entrySource.contains('__jsEvalReturn');
 
     final orderedModules = <({String id, String body})>[];
@@ -358,7 +479,35 @@ class CatVodJsEngine {
       }
       visited.add(modUrl);
 
-      final raw = isEntry ? entrySource : await _fetchModuleSource(modUrl);
+      String raw;
+      if (isEntry) {
+        raw = entrySource;
+      } else {
+        try {
+          raw = await _fetchModuleSource(modUrl);
+        } catch (e) {
+          _recordError('bundle', entryUrl, 'Dependency fetch failed ($modUrl): $e');
+          const stub = '// unavailable external dependency degraded safely';
+          _moduleSourceCache[modUrl] = stub;
+          orderedModules.add((id: modUrl, body: stub));
+          return '';
+        }
+        if (isQuickJsBytecode(raw)) {
+          throw const CatVodUnsupportedBytecodeException();
+        }
+        if (_looksLikeHtmlErrorPage(raw)) {
+          _recordError(
+            'bundle',
+            entryUrl,
+            'Dependency returned HTML error/WAF page ($modUrl); degraded safely',
+          );
+          const stub = '// HTML error page dependency degraded safely';
+          _moduleSourceCache[modUrl] = stub;
+          orderedModules.add((id: modUrl, body: stub));
+          return '';
+        }
+      }
+
       final transformed = await _transformEsmSource(
         raw,
         currentUrl: modUrl,
@@ -395,7 +544,7 @@ class CatVodJsEngine {
     sb.writeln('  return __exports;');
     sb.writeln('})();');
 
-    // Resolve spider instance across all CatVodOpen / TVBox export conventions.
+    // Resolve spider instance across all CatVodOpen / CatPawOpen / drpy2 / TVBox export conventions.
     sb.writeln('''
 (function() {
   const __mod = globalThis.__cupoEntryExports || {};
@@ -408,7 +557,11 @@ class CatVodJsEngine {
   } else if (!__sp && typeof __mod.__jsEvalReturn === 'function') {
     __sp = __mod.__jsEvalReturn();
   } else if (!__sp && __mod.default) {
-    __sp = typeof __mod.default === 'function' ? __mod.default() : __mod.default;
+    if (typeof __mod.default === 'object' && typeof __mod.default.api === 'function' && typeof globalThis.__cupoWrapCatPawSpider === 'function') {
+      __sp = globalThis.__cupoWrapCatPawSpider(__mod.default);
+    } else {
+      __sp = typeof __mod.default === 'function' ? __mod.default() : __mod.default;
+    }
   }
   globalThis.__JS_SPIDER__ = __sp;
 })();
@@ -437,10 +590,203 @@ class CatVodJsEngine {
     return text;
   }
 
-  static final RegExp _importStmtRegex = RegExp(
-    r'''^[ \t]*import\s+(?:(?<clause>[\s\S]*?)\s+from\s+)?['"](?<spec>[^'"]+)['"]\s*;?''',
-    multiLine: true,
-  );
+  static bool _isIdentStart(int cu) =>
+      (cu >= 0x41 && cu <= 0x5A) ||
+      (cu >= 0x61 && cu <= 0x7A) ||
+      cu == 0x5F ||
+      cu == 0x24 ||
+      cu >= 0x80;
+
+  static bool _isIdentPart(int cu) =>
+      _isIdentStart(cu) || (cu >= 0x30 && cu <= 0x39);
+
+  static bool _isWhitespace(int cu) =>
+      cu == 0x20 || cu == 0x09 || cu == 0x0A || cu == 0x0D || cu == 0x0C;
+
+  static const Set<String> _regexPrevTokens = {
+    '',
+    '(',
+    ',',
+    '=',
+    ':',
+    '[',
+    '!',
+    '&',
+    '|',
+    '?',
+    '{',
+    '}',
+    ';',
+    '\n',
+    '+',
+    '-',
+    '*',
+    '%',
+    '^',
+    '~',
+    '<',
+    '>',
+    'return',
+    'case',
+    'throw',
+    'in',
+    'of',
+    'typeof',
+    'void',
+    'delete',
+    'yield',
+    'await',
+    'else',
+    'do',
+    'export',
+    'default',
+  };
+
+  static int _skipSpacesAndComments(String s, int pos) {
+    final len = s.length;
+    var i = pos;
+    while (i < len) {
+      final cu = s.codeUnitAt(i);
+      if (_isWhitespace(cu)) {
+        i++;
+      } else if (cu == 0x2F && i + 1 < len && s.codeUnitAt(i + 1) == 0x2F) {
+        i += 2;
+        while (i < len && s.codeUnitAt(i) != 0x0A) {
+          i++;
+        }
+      } else if (cu == 0x2F && i + 1 < len && s.codeUnitAt(i + 1) == 0x2A) {
+        i += 2;
+        while (i + 1 < len &&
+            !(s.codeUnitAt(i) == 0x2A && s.codeUnitAt(i + 1) == 0x2F)) {
+          i++;
+        }
+        i = i + 1 < len ? i + 2 : len;
+      } else {
+        break;
+      }
+    }
+    return i;
+  }
+
+  static ({String value, int end})? _readQuotedString(String s, int pos) {
+    if (pos >= s.length) return null;
+    final quote = s.codeUnitAt(pos);
+    if (quote != 0x27 && quote != 0x22) return null; // ' or "
+    var i = pos + 1;
+    final sb = StringBuffer();
+    while (i < s.length) {
+      final cu = s.codeUnitAt(i);
+      if (cu == 0x5C && i + 1 < s.length) {
+        sb.writeCharCode(s.codeUnitAt(i + 1));
+        i += 2;
+        continue;
+      }
+      if (cu == quote) {
+        return (value: sb.toString(), end: i + 1);
+      }
+      sb.writeCharCode(cu);
+      i++;
+    }
+    return null;
+  }
+
+  static int _skipQuotedLiteral(String s, int pos) {
+    final quote = s.codeUnitAt(pos);
+    var i = pos + 1;
+    while (i < s.length) {
+      final cu = s.codeUnitAt(i);
+      if (cu == 0x5C && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (cu == quote) return i + 1;
+      i++;
+    }
+    return s.length;
+  }
+
+  static int _skipTemplateLiteral(String s, int pos) {
+    var i = pos + 1; // skip opening `
+    while (i < s.length) {
+      final cu = s.codeUnitAt(i);
+      if (cu == 0x5C && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (cu == 0x60) return i + 1; // closing `
+      if (cu == 0x24 && i + 1 < s.length && s.codeUnitAt(i + 1) == 0x7B) {
+        // ${ ... }
+        i += 2;
+        var depth = 1;
+        while (i < s.length && depth > 0) {
+          final c = s.codeUnitAt(i);
+          if (c == 0x27 || c == 0x22) {
+            i = _skipQuotedLiteral(s, i);
+          } else if (c == 0x60) {
+            i = _skipTemplateLiteral(s, i);
+          } else if (c == 0x2F && i + 1 < s.length && s.codeUnitAt(i + 1) == 0x2F) {
+            i += 2;
+            while (i < s.length && s.codeUnitAt(i) != 0x0A) {
+              i++;
+            }
+          } else if (c == 0x2F && i + 1 < s.length && s.codeUnitAt(i + 1) == 0x2A) {
+            i += 2;
+            while (i + 1 < s.length &&
+                !(s.codeUnitAt(i) == 0x2A && s.codeUnitAt(i + 1) == 0x2F)) {
+              i++;
+            }
+            i = i + 1 < s.length ? i + 2 : s.length;
+          } else if (c == 0x7B) {
+            depth++;
+            i++;
+          } else if (c == 0x7D) {
+            depth--;
+            i++;
+          } else {
+            i++;
+          }
+        }
+        continue;
+      }
+      i++;
+    }
+    return s.length;
+  }
+
+  static int _skipRegexLiteral(String s, int pos) {
+    var i = pos + 1; // skip opening /
+    var inClass = false;
+    while (i < s.length) {
+      final cu = s.codeUnitAt(i);
+      if (cu == 0x5C && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (cu == 0x0A || cu == 0x0D) return pos + 1; // unterminated
+      if (cu == 0x5B) {
+        inClass = true;
+      } else if (cu == 0x5D) {
+        inClass = false;
+      } else if (cu == 0x2F && !inClass) {
+        i++;
+        while (i < s.length && _isIdentStart(s.codeUnitAt(i))) {
+          i++;
+        }
+        return i;
+      }
+      i++;
+    }
+    return pos + 1;
+  }
+
+  static bool _matchesKeywordAt(String s, int pos, String kw) {
+    if (pos + kw.length > s.length) return false;
+    if (!s.startsWith(kw, pos)) return false;
+    if (pos > 0 && _isIdentPart(s.codeUnitAt(pos - 1))) return false;
+    final after = pos + kw.length;
+    if (after < s.length && _isIdentPart(s.codeUnitAt(after))) return false;
+    return true;
+  }
 
   Future<String> _transformEsmSource(
     String source, {
@@ -452,145 +798,623 @@ class CatVodJsEngine {
       code = code.substring(1);
     }
 
-    // 1. Resolve & rewrite `import` declarations
-    final matches = _importStmtRegex.allMatches(code).toList();
-    if (matches.isNotEmpty) {
-      final sb = StringBuffer();
-      var lastEnd = 0;
-      for (final m in matches) {
-        sb.write(code.substring(lastEnd, m.start));
-        final clause = (m.namedGroup('clause') ?? '').trim();
-        final rawSpec = (m.namedGroup('spec') ?? '').trim();
-        final modKey = await _resolveImportSpecifier(
-          rawSpec,
+    final out = StringBuffer();
+    final extraExports = <String>[];
+    final len = code.length;
+    var i = 0;
+    var braceDepth = 0;
+    var parenDepth = 0;
+    var bracketDepth = 0;
+    var atStmtBoundary = true;
+    var prevSigToken = '';
+    var tempSeq = 1;
+
+    while (i < len) {
+      final cu = code.codeUnitAt(i);
+
+      // 1. Line comment
+      if (cu == 0x2F && i + 1 < len && code.codeUnitAt(i + 1) == 0x2F) {
+        final start = i;
+        i += 2;
+        while (i < len && code.codeUnitAt(i) != 0x0A) {
+          i++;
+        }
+        out.write(code.substring(start, i));
+        continue;
+      }
+
+      // 2. Block comment
+      if (cu == 0x2F && i + 1 < len && code.codeUnitAt(i + 1) == 0x2A) {
+        final start = i;
+        i += 2;
+        while (i + 1 < len &&
+            !(code.codeUnitAt(i) == 0x2A && code.codeUnitAt(i + 1) == 0x2F)) {
+          i++;
+        }
+        i = i + 1 < len ? i + 2 : len;
+        out.write(code.substring(start, i));
+        continue;
+      }
+
+      // 3. String literal
+      if (cu == 0x27 || cu == 0x22) {
+        final end = _skipQuotedLiteral(code, i);
+        out.write(code.substring(i, end));
+        i = end;
+        atStmtBoundary = false;
+        prevSigToken = 'STR';
+        continue;
+      }
+
+      // 4. Template literal
+      if (cu == 0x60) {
+        final end = _skipTemplateLiteral(code, i);
+        out.write(code.substring(i, end));
+        i = end;
+        atStmtBoundary = false;
+        prevSigToken = 'STR';
+        continue;
+      }
+
+      // 5. Regex literal vs division
+      if (cu == 0x2F && _regexPrevTokens.contains(prevSigToken)) {
+        final end = _skipRegexLiteral(code, i);
+        if (end > i + 1) {
+          out.write(code.substring(i, end));
+          i = end;
+          atStmtBoundary = false;
+          prevSigToken = 'REGEX';
+          continue;
+        }
+      }
+
+      // 6. Top-level ESM `import` / `export`
+      final atTopLevel =
+          braceDepth == 0 && parenDepth == 0 && bracketDepth == 0 && atStmtBoundary;
+
+      if (atTopLevel && _matchesKeywordAt(code, i, 'import')) {
+        final parsed = _tryParseImportStatement(code, i);
+        if (parsed != null) {
+          final modKey = await _resolveImportSpecifier(
+            parsed.specifier,
+            currentUrl: currentUrl,
+            onDependency: onDependency,
+          );
+          out.write(_rewriteImportClause(parsed.clause, modKey, tempSeq++));
+          i = parsed.end;
+          atStmtBoundary = true;
+          prevSigToken = ';';
+          continue;
+        }
+      }
+
+      if (atTopLevel && _matchesKeywordAt(code, i, 'export')) {
+        final handled = await _tryRewriteExportStatement(
+          code,
+          i,
           currentUrl: currentUrl,
           onDependency: onDependency,
+          extraExports: extraExports,
+          tempSeq: tempSeq,
         );
-        sb.write(_rewriteImportClause(clause, modKey));
-        lastEnd = m.end;
-      }
-      sb.write(code.substring(lastEnd));
-      code = sb.toString();
-    }
-
-    // 2. Rewrite `export` declarations
-    final extraExports = <String>[];
-
-    // `export default ...`
-    code = code.replaceAllMapped(
-      RegExp(r'^[ \t]*export\s+default\s+', multiLine: true),
-      (_) => '__exports.default = ',
-    );
-
-    // `export async function foo(` / `export function foo(`
-    code = code.replaceAllMapped(
-      RegExp(
-        r'^[ \t]*export\s+(async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(',
-        multiLine: true,
-      ),
-      (m) {
-        final asyncKw = m.group(1) ?? '';
-        final fnName = m.group(2)!;
-        extraExports.add('__exports.$fnName = $fnName;');
-        return '${asyncKw}function $fnName(';
-      },
-    );
-
-    // `export const/let/var foo =`
-    code = code.replaceAllMapped(
-      RegExp(
-        r'^[ \t]*export\s+(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)',
-        multiLine: true,
-      ),
-      (m) {
-        final declKw = m.group(1)!;
-        final varName = m.group(2)!;
-        extraExports.add('__exports.$varName = $varName;');
-        return '$declKw $varName';
-      },
-    );
-
-    // `export { a, b as c };`
-    code = code.replaceAllMapped(
-      RegExp(r'^[ \t]*export\s*\{([^}]*)\}\s*;?', multiLine: true),
-      (m) {
-        final body = m.group(1) ?? '';
-        final assigns = <String>[];
-        for (final part in body.split(',')) {
-          final p = part.trim();
-          if (p.isEmpty) continue;
-          final asMatch = RegExp(
-            r'^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$',
-          ).firstMatch(p);
-          if (asMatch != null) {
-            assigns.add('__exports.${asMatch.group(2)} = ${asMatch.group(1)};');
-          } else {
-            assigns.add('__exports.$p = $p;');
-          }
+        if (handled != null) {
+          tempSeq = handled.nextTempSeq;
+          out.write(handled.replacement);
+          i = handled.end;
+          atStmtBoundary = handled.endsStatement;
+          prevSigToken = handled.endsStatement ? ';' : handled.prevToken;
+          continue;
         }
-        return assigns.join(' ');
-      },
-    );
+      }
 
-    if (extraExports.isNotEmpty) {
-      code = '$code\n${extraExports.join('\n')}\n';
+      // 7. Identifiers & keywords
+      if (_isIdentStart(cu)) {
+        final start = i;
+        i++;
+        while (i < len && _isIdentPart(code.codeUnitAt(i))) {
+          i++;
+        }
+        final word = code.substring(start, i);
+        out.write(word);
+        atStmtBoundary = false;
+        prevSigToken = word;
+        continue;
+      }
+
+      // 8. Structural punctuation & whitespace
+      out.writeCharCode(cu);
+      i++;
+      if (cu == 0x7B) {
+        braceDepth++;
+        atStmtBoundary = true;
+        prevSigToken = '{';
+      } else if (cu == 0x7D) {
+        if (braceDepth > 0) braceDepth--;
+        atStmtBoundary = true;
+        prevSigToken = '}';
+      } else if (cu == 0x28) {
+        parenDepth++;
+        atStmtBoundary = false;
+        prevSigToken = '(';
+      } else if (cu == 0x29) {
+        if (parenDepth > 0) parenDepth--;
+        atStmtBoundary = false;
+        prevSigToken = ')';
+      } else if (cu == 0x5B) {
+        bracketDepth++;
+        atStmtBoundary = false;
+        prevSigToken = '[';
+      } else if (cu == 0x5D) {
+        if (bracketDepth > 0) bracketDepth--;
+        atStmtBoundary = false;
+        prevSigToken = ']';
+      } else if (cu == 0x3B) {
+        atStmtBoundary = true;
+        prevSigToken = ';';
+      } else if (cu == 0x0A || cu == 0x0D) {
+        atStmtBoundary = true;
+      } else if (!_isWhitespace(cu)) {
+        atStmtBoundary = false;
+        prevSigToken = String.fromCharCode(cu);
+      }
     }
-    return code;
+
+    var result = out.toString();
+    if (extraExports.isNotEmpty) {
+      result = '$result\n${extraExports.join('\n')}\n';
+    }
+    return result;
   }
 
+  /// Parses an ESM `import` statement starting at [start] (which points at `i` of `import`).
+  /// Supports minified/obfuscated forms:
+  /// - `import"spec";`
+  /// - `import *as ns from'spec';` / `import*as ns from"spec";`
+  /// - `import{a,b as c}from"spec";`
+  /// - `import def,{a,b}from"spec";`
+  /// - `import 模板 from"spec";`
+  static ({String clause, String specifier, int end})? _tryParseImportStatement(
+    String code,
+    int start,
+  ) {
+    final len = code.length;
+    var p = _skipSpacesAndComments(code, start + 6); // after 'import'
+    if (p >= len) return null;
+
+    final nextCu = code.codeUnitAt(p);
+    // Dynamic `import(...)` or `import.meta` -> not an ESM import declaration.
+    if (nextCu == 0x28 || nextCu == 0x2E) return null;
+
+    // Side-effect import: `import "spec"` / `import'spec'`
+    if (nextCu == 0x27 || nextCu == 0x22) {
+      final str = _readQuotedString(code, p);
+      if (str == null) return null;
+      var end = str.end;
+      final afterWs = _skipSpacesAndComments(code, end);
+      if (afterWs < len && code.codeUnitAt(afterWs) == 0x3B) {
+        end = afterWs + 1;
+      }
+      return (clause: '', specifier: str.value, end: end);
+    }
+
+    // Clause + `from` + quoted specifier
+    final clauseStart = p;
+    var brace = 0;
+    while (p < len) {
+      final cu = code.codeUnitAt(p);
+      if (cu == 0x7B) {
+        brace++;
+        p++;
+      } else if (cu == 0x7D) {
+        if (brace > 0) brace--;
+        p++;
+      } else if (brace == 0 && _matchesKeywordAt(code, p, 'from')) {
+        final clause = code.substring(clauseStart, p).trim();
+        final afterFrom = _skipSpacesAndComments(code, p + 4);
+        final str = _readQuotedString(code, afterFrom);
+        if (str != null) {
+          var end = str.end;
+          final afterSpec = _skipSpacesAndComments(code, end);
+          if (afterSpec < len && code.codeUnitAt(afterSpec) == 0x3B) {
+            end = afterSpec + 1;
+          }
+          return (clause: clause, specifier: str.value, end: end);
+        }
+        return null;
+      } else if (cu == 0x3B && brace == 0) {
+        return null;
+      } else {
+        p++;
+      }
+    }
+    return null;
+  }
+
+  Future<({String replacement, int end, bool endsStatement, String prevToken, int nextTempSeq})?>
+      _tryRewriteExportStatement(
+    String code,
+    int start, {
+    required String currentUrl,
+    required Future<void> Function(String depUrl) onDependency,
+    required List<String> extraExports,
+    required int tempSeq,
+  }) async {
+    final len = code.length;
+    var p = _skipSpacesAndComments(code, start + 6); // after 'export'
+    if (p >= len) return null;
+
+    final nextCu = code.codeUnitAt(p);
+    if (nextCu == 0x2E || nextCu == 0x3A || nextCu == 0x3D) return null;
+
+    // 1. `export default ...` (including minified `export default{...}`)
+    if (_matchesKeywordAt(code, p, 'default')) {
+      final afterDef = _skipSpacesAndComments(code, p + 7);
+      return (
+        replacement: '__exports.default = ',
+        end: afterDef,
+        endsStatement: false,
+        prevToken: '=',
+        nextTempSeq: tempSeq,
+      );
+    }
+
+    // 2. `export * [as ns] from "spec"`
+    if (nextCu == 0x2A) {
+      var q = _skipSpacesAndComments(code, p + 1);
+      String? nsName;
+      if (_matchesKeywordAt(code, q, 'as')) {
+        q = _skipSpacesAndComments(code, q + 2);
+        final idStart = q;
+        while (q < len && _isIdentPart(code.codeUnitAt(q))) {
+          q++;
+        }
+        if (q > idStart) nsName = code.substring(idStart, q);
+        q = _skipSpacesAndComments(code, q);
+      }
+      if (_matchesKeywordAt(code, q, 'from')) {
+        final afterFrom = _skipSpacesAndComments(code, q + 4);
+        final str = _readQuotedString(code, afterFrom);
+        if (str != null) {
+          var end = str.end;
+          final afterSpec = _skipSpacesAndComments(code, end);
+          if (afterSpec < len && code.codeUnitAt(afterSpec) == 0x3B) {
+            end = afterSpec + 1;
+          }
+          final modKey = await _resolveImportSpecifier(
+            str.value,
+            currentUrl: currentUrl,
+            onDependency: onDependency,
+          );
+          final reqCall = '__cupoRequire(${jsonEncode(modKey)})';
+          final rep = nsName != null
+              ? '__exports.$nsName = $reqCall;'
+              : 'Object.assign(__exports, $reqCall);';
+          return (
+            replacement: rep,
+            end: end,
+            endsStatement: true,
+            prevToken: ';',
+            nextTempSeq: tempSeq,
+          );
+        }
+      }
+      return null;
+    }
+
+    // 3. `export { a, b as c } [from "spec"]`
+    if (nextCu == 0x7B) {
+      final closeBrace = code.indexOf('}', p + 1);
+      if (closeBrace < 0) return null;
+      final body = code.substring(p + 1, closeBrace);
+      var end = closeBrace + 1;
+      final afterBrace = _skipSpacesAndComments(code, end);
+
+      if (_matchesKeywordAt(code, afterBrace, 'from')) {
+        final afterFrom = _skipSpacesAndComments(code, afterBrace + 4);
+        final str = _readQuotedString(code, afterFrom);
+        if (str != null) {
+          end = str.end;
+          final afterSpec = _skipSpacesAndComments(code, end);
+          if (afterSpec < len && code.codeUnitAt(afterSpec) == 0x3B) {
+            end = afterSpec + 1;
+          }
+          final modKey = await _resolveImportSpecifier(
+            str.value,
+            currentUrl: currentUrl,
+            onDependency: onDependency,
+          );
+          final tmp = '__re_$tempSeq';
+          final assigns = <String>['const $tmp = __cupoRequire(${jsonEncode(modKey)});'];
+          for (final part in body.split(',')) {
+            final t = part.trim();
+            if (t.isEmpty) continue;
+            final asMatch = RegExp(
+              r'^([^\s]+)\s+as\s+([^\s]+)$',
+              unicode: true,
+            ).firstMatch(t);
+            if (asMatch != null) {
+              assigns.add('__exports.${asMatch.group(2)} = $tmp.${asMatch.group(1)};');
+            } else {
+              assigns.add('__exports.$t = $tmp.$t;');
+            }
+          }
+          return (
+            replacement: assigns.join(' '),
+            end: end,
+            endsStatement: true,
+            prevToken: ';',
+            nextTempSeq: tempSeq + 1,
+          );
+        }
+      }
+
+      if (afterBrace < len && code.codeUnitAt(afterBrace) == 0x3B) {
+        end = afterBrace + 1;
+      }
+      final assigns = <String>[];
+      for (final part in body.split(',')) {
+        final t = part.trim();
+        if (t.isEmpty) continue;
+        final asMatch = RegExp(
+          r'^([^\s]+)\s+as\s+([^\s]+)$',
+          unicode: true,
+        ).firstMatch(t);
+        if (asMatch != null) {
+          assigns.add('__exports.${asMatch.group(2)} = ${asMatch.group(1)};');
+        } else {
+          assigns.add('__exports.$t = $t;');
+        }
+      }
+      return (
+        replacement: assigns.join(' '),
+        end: end,
+        endsStatement: true,
+        prevToken: ';',
+        nextTempSeq: tempSeq,
+      );
+    }
+
+    // 4. `export [async] function name(...)`
+    var q = p;
+    var isAsync = false;
+    if (_matchesKeywordAt(code, q, 'async')) {
+      isAsync = true;
+      q = _skipSpacesAndComments(code, q + 5);
+    }
+    if (_matchesKeywordAt(code, q, 'function')) {
+      var fnPos = _skipSpacesAndComments(code, q + 8);
+      if (fnPos < len && code.codeUnitAt(fnPos) == 0x2A) {
+        fnPos = _skipSpacesAndComments(code, fnPos + 1);
+      }
+      final idStart = fnPos;
+      if (fnPos < len && _isIdentStart(code.codeUnitAt(fnPos))) {
+        fnPos++;
+        while (fnPos < len && _isIdentPart(code.codeUnitAt(fnPos))) {
+          fnPos++;
+        }
+        final fnName = code.substring(idStart, fnPos);
+        extraExports.add('__exports.$fnName = $fnName;');
+        return (
+          replacement: code.substring(p, fnPos),
+          end: fnPos,
+          endsStatement: false,
+          prevToken: fnName,
+          nextTempSeq: tempSeq,
+        );
+      }
+      if (isAsync) return null;
+    }
+
+    // 5. `export class Name`
+    if (_matchesKeywordAt(code, p, 'class')) {
+      var clsPos = _skipSpacesAndComments(code, p + 5);
+      final idStart = clsPos;
+      if (clsPos < len && _isIdentStart(code.codeUnitAt(clsPos))) {
+        clsPos++;
+        while (clsPos < len && _isIdentPart(code.codeUnitAt(clsPos))) {
+          clsPos++;
+        }
+        final clsName = code.substring(idStart, clsPos);
+        extraExports.add('__exports.$clsName = $clsName;');
+        return (
+          replacement: code.substring(p, clsPos),
+          end: clsPos,
+          endsStatement: false,
+          prevToken: clsName,
+          nextTempSeq: tempSeq,
+        );
+      }
+    }
+
+    // 6. `export const|let|var name`
+    for (final declKw in const ['const', 'let', 'var']) {
+      if (_matchesKeywordAt(code, p, declKw)) {
+        var vPos = _skipSpacesAndComments(code, p + declKw.length);
+        final idStart = vPos;
+        if (vPos < len && _isIdentStart(code.codeUnitAt(vPos))) {
+          vPos++;
+          while (vPos < len && _isIdentPart(code.codeUnitAt(vPos))) {
+            vPos++;
+          }
+          final varName = code.substring(idStart, vPos);
+          extraExports.add('__exports.$varName = $varName;');
+          return (
+            replacement: '$declKw $varName',
+            end: vPos,
+            endsStatement: false,
+            prevToken: varName,
+            nextTempSeq: tempSeq,
+          );
+        }
+      }
+    }
+
+    return null;
+  }
+
+  /// Resolves an ESM import specifier to either a built-in virtual module key
+  /// (`cat`, `cheerio`, `crypto-js`, `lodash`, `dayjs`, `uri`, `jinja2`,
+  /// `axios`, `qs`, `http`, `https`, `node-rsa`, `hls-parser`, `gbk`, etc.)
+  /// or an HTTP dependency URL to inline. Never resolves bare npm specifiers
+  /// or `assets://` paths into HTTP 404 URLs.
   Future<String> _resolveImportSpecifier(
     String specifier, {
     required String currentUrl,
     required Future<void> Function(String depUrl) onDependency,
   }) async {
-    final lower = specifier.toLowerCase();
-    if (lower.contains('crypto-js') || lower == 'crypto') {
-      return 'crypto-js';
-    }
-    if (lower.contains('cheerio')) {
-      return 'cheerio';
-    }
-    if (lower.endsWith('/cat.js') || lower == 'cat' || lower == 'cat.js') {
-      return 'cat';
+    final trimmed = specifier.trim();
+    final lower = trimmed.toLowerCase();
+
+    // 1. Known virtual & CatVodOpen `assets://js/lib/*` + bare npm packages
+    final builtin = _mapBuiltinSpecifier(lower);
+    if (builtin != null) return builtin;
+
+    // 2. Any other `assets://` virtual module (never HTTP-fetch)
+    if (lower.startsWith('assets://')) {
+      return '__virtual__:$trimmed';
     }
 
-    final resolved = Uri.parse(currentUrl).resolve(specifier).toString();
+    // 3. Relative or absolute HTTP(S) URLs
+    final isRelativeOrUrl = trimmed.startsWith('./') ||
+        trimmed.startsWith('../') ||
+        trimmed.startsWith('/') ||
+        lower.startsWith('http://') ||
+        lower.startsWith('https://');
+
+    if (!isRelativeOrUrl) {
+      // Unrecognized bare npm package -> safe empty virtual stub, never 404 URL!
+      return '__bare__:$trimmed';
+    }
+
+    final resolved = Uri.parse(currentUrl).resolve(trimmed).toString();
     if (resolved.startsWith('http://') || resolved.startsWith('https://')) {
       await onDependency(resolved);
       return resolved;
     }
-    return specifier;
+    return trimmed;
   }
 
-  String _rewriteImportClause(String clause, String modKey) {
+  static String? _mapBuiltinSpecifier(String lower) {
+    // Strip query/hash for filename checks
+    final clean = lower.split('?').first.split('#').first;
+    final lastSeg = clean.contains('/') ? clean.substring(clean.lastIndexOf('/') + 1) : clean;
+
+    if (clean == 'cat' || lastSeg == 'cat.js' || lastSeg == 'cat.min.js') {
+      return 'cat';
+    }
+    if (clean == 'crypto-js' ||
+        clean == 'crypto' ||
+        clean == 'node:crypto' ||
+        lastSeg.startsWith('crypto-js')) {
+      return 'crypto-js';
+    }
+    if (clean == 'cheerio' || lastSeg.startsWith('cheerio')) {
+      return 'cheerio';
+    }
+    if (clean == 'lodash' ||
+        clean == 'lodash-es' ||
+        clean == 'underscore' ||
+        lastSeg.startsWith('lodash')) {
+      return 'lodash';
+    }
+    if (clean == 'dayjs' || lastSeg.startsWith('dayjs')) {
+      return 'dayjs';
+    }
+    if (clean == 'urijs' ||
+        clean == 'jsuri' ||
+        clean == 'uri' ||
+        lastSeg == 'uri.js' ||
+        lastSeg == 'uri.min.js') {
+      return 'uri';
+    }
+    if (clean == 'jinja2' || lastSeg.startsWith('jinja2')) {
+      return 'jinja2';
+    }
+    if (clean == 'axios' || lastSeg.startsWith('axios')) {
+      return 'axios';
+    }
+    if (clean == 'qs' ||
+        clean == 'querystring' ||
+        clean == 'node:querystring' ||
+        lastSeg == 'qs.js' ||
+        lastSeg == 'qs.min.js') {
+      return 'qs';
+    }
+    if (clean == 'http' || clean == 'node:http') {
+      return 'http';
+    }
+    if (clean == 'https' || clean == 'node:https') {
+      return 'https';
+    }
+    if (clean == 'node-rsa' ||
+        clean == 'jsencrypt' ||
+        lastSeg.startsWith('jsencrypt') ||
+        lastSeg.startsWith('node-rsa')) {
+      return 'node-rsa';
+    }
+    if (clean == 'hls-parser' || lastSeg.startsWith('hls-parser')) {
+      return 'hls-parser';
+    }
+    if (clean == 'gbk' ||
+        clean == 'iconv-lite' ||
+        lastSeg == 'gbk.js' ||
+        lastSeg == 'gbk.min.js') {
+      return 'gbk';
+    }
+    if (clean == 'url' || clean == 'node:url') {
+      return 'url';
+    }
+    if (clean == 'buffer' || clean == 'node:buffer') {
+      return 'buffer';
+    }
+    return null;
+  }
+
+  String _rewriteImportClause(String clause, String modKey, int seq) {
     final reqCall = '__cupoRequire(${jsonEncode(modKey)})';
-    if (clause.isEmpty) {
+    final c = clause.trim();
+    if (c.isEmpty) {
       return '$reqCall;';
     }
-    // `import * as ns from '...'`
-    final starMatch = RegExp(r'^\*\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$')
-        .firstMatch(clause);
+    // `import * as ns from '...'` OR obfuscated `import *as ns from '...'`
+    final starMatch = RegExp(
+      r'^\*\s*as\s+([^\s,;]+)$',
+      unicode: true,
+    ).firstMatch(c);
     if (starMatch != null) {
       return 'const ${starMatch.group(1)} = $reqCall;';
     }
+    // `import def, * as ns from '...'`
+    final defStarMatch = RegExp(
+      r'^([^\s,{}*]+)\s*,\s*\*\s*as\s+([^\s,;]+)$',
+      unicode: true,
+    ).firstMatch(c);
+    if (defStarMatch != null) {
+      final defName = defStarMatch.group(1)!;
+      final nsName = defStarMatch.group(2)!;
+      final tmp = '__m_$seq';
+      return 'const $tmp = $reqCall; const $defName = $tmp.default !== undefined ? $tmp.default : $tmp; const $nsName = $tmp;';
+    }
     // `import def, { a, b as c } from '...'`
-    final mixedMatch =
-        RegExp(r'^([A-Za-z_$][A-Za-z0-9_$]*)\s*,\s*\{([^}]*)\}$')
-            .firstMatch(clause);
+    final mixedMatch = RegExp(
+      r'^([^\s,{}*]+)\s*,\s*\{([\s\S]*)\}$',
+      unicode: true,
+    ).firstMatch(c);
     if (mixedMatch != null) {
       final defName = mixedMatch.group(1)!;
       final named = _formatDestructure(mixedMatch.group(2)!);
-      final tmp = '__m_${modKey.hashCode.abs()}';
-      return 'const $tmp = $reqCall; const $defName = $tmp.default || $tmp; const {$named} = $tmp;';
+      final tmp = '__m_$seq';
+      return 'const $tmp = $reqCall; const $defName = $tmp.default !== undefined ? $tmp.default : $tmp; const {$named} = $tmp;';
     }
     // `import { a, b as c } from '...'`
-    final namedMatch = RegExp(r'^\{([^}]*)\}$').firstMatch(clause);
+    final namedMatch = RegExp(r'^\{([\s\S]*)\}$').firstMatch(c);
     if (namedMatch != null) {
       final named = _formatDestructure(namedMatch.group(1)!);
       return 'const {$named} = $reqCall;';
     }
-    // `import def from '...'`
-    return 'const $clause = ($reqCall).default || $reqCall;';
+    // `import def from '...'` (supports Unicode identifiers like `模板`)
+    final tmp = '__m_$seq';
+    return 'const $tmp = $reqCall; const $c = $tmp.default !== undefined ? $tmp.default : $tmp;';
   }
 
   String _formatDestructure(String insideBraces) {
@@ -600,7 +1424,8 @@ class CatVodJsEngine {
           final p = part.trim();
           if (p.isEmpty) return '';
           final asMatch = RegExp(
-            r'^([A-Za-z_$][A-Za-z0-9_$]*)\s+as\s+([A-Za-z_$][A-Za-z0-9_$]*)$',
+            r'^([^\s]+)\s+as\s+([^\s]+)$',
+            unicode: true,
           ).firstMatch(p);
           if (asMatch != null) {
             return '${asMatch.group(1)}: ${asMatch.group(2)}';
@@ -911,10 +1736,14 @@ class CatVodJsEngine {
       final resHeaders = <String, dynamic>{};
       response.headers.forEach((name, values) {
         final key = name.toLowerCase();
-        if (values.length == 1) {
+        if (key == 'set-cookie') {
+          if (values.isNotEmpty) {
+            resHeaders[key] = List<String>.from(values);
+          }
+        } else if (values.length == 1) {
           resHeaders[key] = values.first;
         } else if (values.length > 1) {
-          resHeaders[key] = values;
+          resHeaders[key] = List<String>.from(values);
         }
       });
 
@@ -993,21 +1822,58 @@ class CatVodJsEngine {
     return const {};
   }
 
-  static List<VodItem> _parseVodList(dynamic rawList, SiteConfig site) {
+  static List<VodItem> _parseVodList(
+    dynamic rawList,
+    SiteConfig site, {
+    bool allowEmptyTitle = false,
+    String fallbackId = '',
+    String fallbackTitle = '',
+  }) {
     if (rawList is! List) return const [];
     final out = <VodItem>[];
     for (final entry in rawList) {
       if (entry is! Map) continue;
-      final item = _parseVodItem(Map<String, dynamic>.from(entry), site);
+      final item = _parseVodItem(
+        Map<String, dynamic>.from(entry),
+        site,
+        allowEmptyTitle: allowEmptyTitle,
+        fallbackId: fallbackId,
+        fallbackTitle: fallbackTitle,
+      );
       if (item != null) out.add(item);
     }
     return out;
   }
 
-  static VodItem? _parseVodItem(Map<String, dynamic> map, SiteConfig site) {
-    final id = (map['vod_id'] ?? '').toString().trim();
-    final title = (map['vod_name'] ?? '').toString().trim();
-    if (id.isEmpty || title.isEmpty) return null;
+  static VodItem? _parseVodItem(
+    Map<String, dynamic> map,
+    SiteConfig site, {
+    bool allowEmptyTitle = false,
+    String fallbackId = '',
+    String fallbackTitle = '',
+  }) {
+    final rawId = (map['vod_id'] ?? '').toString().trim();
+    final id = rawId.isNotEmpty ? rawId : fallbackId.trim();
+    final rawTitle = (map['vod_name'] ?? '').toString().trim();
+    final playFrom = (map['vod_play_from'] ?? '').toString();
+    final playUrl = (map['vod_play_url'] ?? '').toString();
+    final hasPlayData = playFrom.trim().isNotEmpty || playUrl.trim().isNotEmpty;
+
+    if (id.isEmpty && !hasPlayData) return null;
+    final effectiveId = id.isNotEmpty ? id : 'vod_${playUrl.hashCode.abs()}';
+
+    var title = rawTitle;
+    if (title.isEmpty) {
+      if (allowEmptyTitle && (hasPlayData || effectiveId.isNotEmpty)) {
+        title = fallbackTitle.trim().isNotEmpty
+            ? fallbackTitle.trim()
+            : (site.name.trim().isNotEmpty
+                ? '${site.name.trim()} · $effectiveId'
+                : effectiveId);
+      } else {
+        return null;
+      }
+    }
 
     final poster = PosterUrlSanitizer.sanitize(
       (map['vod_pic'] ?? '').toString(),
@@ -1028,8 +1894,6 @@ class CatVodJsEngine {
         (map['vod_douban_score'] ?? map['vod_score'] ?? '').toString();
     final scoreVal = TitleCleaner.extractScore(rawScore);
 
-    final playFrom = (map['vod_play_from'] ?? '').toString();
-    final playUrl = (map['vod_play_url'] ?? '').toString();
     final playSources = CmsSourceEngine.parsePlaySources(
       playFrom,
       playUrl,
@@ -1037,7 +1901,7 @@ class CatVodJsEngine {
     );
 
     return VodItem(
-      id: id,
+      id: effectiveId,
       siteKey: site.key,
       siteName: site.name,
       title: title,
@@ -1503,7 +2367,7 @@ rl.on('line', async (line) => {
   try {
     if (msg.cmd === 'create') {
       const sandbox = {
-        console: { log() {}, warn() {}, error() {} },
+        console: { log() {}, info() {}, debug() {}, warn() {}, error() {} },
         setTimeout, clearTimeout,
         URL, URLSearchParams,
         __cupoLocal: Object.assign({}, msg.initialLocal || {})

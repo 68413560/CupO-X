@@ -916,4 +916,461 @@ export function __JS_SPIDER__() {
       }
     });
   });
+
+  group('v1.0.23 Wild CatVodOpen Engine 7-Bug Root-Cause Fixes', () {
+    HttpOverrides? prevOverrides;
+
+    setUp(() {
+      prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+    });
+
+    tearDown(() {
+      HttpOverrides.global = prevOverrides;
+    });
+
+    test('1. cat built-in exports (load/Crypto/Uri/jinja2/dayjs/_) & assets://js/lib/* mappings', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType =
+            ContentType('application', 'javascript', charset: 'utf-8');
+        req.response.write(r'''
+import { load, Crypto, Uri, jinja2, dayjs, _ } from 'assets://js/lib/cat.js';
+import { load as cheerioLoad } from 'assets://js/lib/cheerio.min.js';
+import 'assets://js/lib/crypto-js.js';
+import _lod from 'assets://js/lib/lodash.min.js';
+
+async function init(cfg) {}
+async function home(filter) {
+  const $ = load('<div class="wrap"><a href="/v/1">第一部</a><a href="/v/2">第二部</a></div>');
+  const $2 = cheerioLoad('<p>ok</p>');
+  const uri = new Uri('https://example.com/api?a=1').addQueryParam('b', '2').replaceQueryParam('a', '9');
+  const tpl = jinja2.render('{% for x in items %}{% if x > 1 %}{{ x | string }}{% endif %}{% endfor %}-{{ name | upper }}', { items: [1, 2, 3], name: 'cupo' });
+  const dateStr = dayjs('2026-12-15 08:30:00').add(2, 'day').format('YYYY-MM-DD HH:mm');
+  const b64 = Crypto.enc.Base64.stringify(Crypto.enc.Utf8.parse('hello'));
+  const hmac1 = Crypto.HmacSHA1('msg', 'key').toString(Crypto.enc.Hex);
+  const mapped = _.map($('a'), (el) => el.attribs.href);
+  const emptyCheck = _.isEmpty($('span.nonexistent'));
+  const sorted = _lod.sortBy([{ k: 3 }, { k: 1 }, { k: 2 }], 'k').map(o => o.k).join(',');
+  const merged = _.merge({ a: { x: 1 } }, { a: { y: 2 } });
+  const cloned = _.cloneDeep(merged);
+  cloned.a.x = 99;
+  const uniqed = _.uniqBy([{ id: 1 }, { id: 1 }, { id: 2 }], 'id').length;
+  const chunked = _.chunk(_.range(1, 5), 2);
+  return JSON.stringify({
+    class: [{ type_id: '1', type_name: '综合' }],
+    list: [{
+      vod_id: 'v1',
+      vod_name: [
+        $2('p').text(),
+        uri.toString(),
+        tpl,
+        dateStr,
+        b64,
+        hmac1.length,
+        mapped.join('|'),
+        emptyCheck,
+        sorted,
+        merged.a.x,
+        merged.a.y,
+        uniqed,
+        _.flatten(chunked).join(''),
+        _.get({ nested: { v: 'ok' } }, 'nested.v'),
+        _.floor(3.9),
+      ].join('::')
+    }]
+  });
+}
+export function __jsEvalReturn() { return { init, home }; }
+''');
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'cat_builtins',
+        name: 'Cat全量导出测试',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/spider.js',
+      );
+      try {
+        final home = await engine.fetchHome(site);
+        expect(home.items, hasLength(1));
+        expect(
+          home.items.single.title,
+          'ok::https://example.com/api?a=9&b=2::23-CUPO::2026-12-17 08:30::aGVsbG8=::40::/v/1|/v/2::true::1,2,3::1::2::2::1234::ok::3',
+        );
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('2. fetchDetail preserves routes when detail() omits vod_name & logs errors clearly', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType =
+            ContentType('application', 'javascript', charset: 'utf-8');
+        req.response.write(r'''
+async function init(cfg) {}
+async function detail(id) {
+  if (id === 'empty') return '{}';
+  if (id === 'boom') throw new Error('upstream detail failure');
+  return JSON.stringify({
+    list: [{
+      vod_id: id,
+      vod_remarks: '',
+      vod_play_from: '视聚场',
+      vod_play_url: '点击播放$https://hls.example.com/' + id + '/2000.m3u8'
+    }]
+  });
+}
+async function play(flag, id, flags) {
+  return JSON.stringify({ parse: 0, url: id });
+}
+export function __jsEvalReturn() { return { init, detail, play }; }
+''');
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'cntv_like',
+        name: '央视测试',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/cntv.js',
+      );
+      try {
+        final withTitle = await engine.fetchDetail(
+          site,
+          'guid_123',
+          fallbackTitle: '动物世界',
+        );
+        expect(withTitle, isNotNull);
+        expect(withTitle!.title, '动物世界');
+        expect(withTitle.playSources, hasLength(1));
+        expect(withTitle.playSources.single.episodes.single.url,
+            'https://hls.example.com/guid_123/2000.m3u8');
+
+        final withoutTitle = await engine.fetchDetail(site, 'guid_456');
+        expect(withoutTitle, isNotNull);
+        expect(withoutTitle!.title, contains('guid_456'));
+        expect(withoutTitle.playSources, hasLength(1));
+
+        final emptyDetail = await engine.fetchDetail(site, 'empty');
+        expect(emptyDetail, isNull);
+        expect(engine.recentErrors.any((e) => e.contains('detail(empty)')), isTrue);
+
+        await expectLater(engine.fetchDetail(site, 'boom'), throwsA(isA<StateError>()));
+        expect(engine.recentErrors.any((e) => e.contains('upstream detail failure')), isTrue);
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('3. minified & obfuscated ESM transpiler handles import *as, ;import"...", Unicode id & export default{}', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType =
+            ContentType('application', 'javascript', charset: 'utf-8');
+        if (req.uri.path == '/utils.js') {
+          req.response.write('export function tag(s){return "[OBF:"+s+"]";}');
+        } else if (req.uri.path == '/muban.js') {
+          req.response.write('export default{prefix:"DRPY"};');
+        } else {
+          // Single-line minified + obfuscated `*as` + Unicode identifier + `export default{...}`
+          req.response.write(
+            r'import"assets://js/lib/crypto-js.js";import *as _0x5f from"./utils.js";import 模板 from"./muban.js";import{load}from"assets://js/lib/cat.js";function init(){}function home(){const $=load("<b>"+_0x5f.tag(模板.prefix)+"</b>");return JSON.stringify({class:[{type_id:"1",type_name:$("b").text()}],list:[]});}export default{init:init,home:home};',
+          );
+        }
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'min_obf',
+        name: '压缩混淆源',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/min.js',
+      );
+      try {
+        final home = await engine.fetchHome(site);
+        expect(home.categories, hasLength(1));
+        expect(home.categories.single.typeName, '[OBF:DRPY]');
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('4. bare npm packages (axios/http/https/dayjs/qs) & CatPawOpen Fastify spider run without 404', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      final requestedPaths = <String>[];
+      server.listen((req) async {
+        requestedPaths.add(req.uri.path);
+        if (req.uri.path == '/util/req.js') {
+          req.response.headers.contentType = ContentType('application', 'javascript', charset: 'utf-8');
+          req.response.write('''
+import _axios from 'axios';
+import https from 'https';
+import http from 'http';
+const req = _axios.create({
+  httpsAgent: new https.Agent({ keepAlive: true }),
+  httpAgent: new http.Agent({ keepAlive: true }),
+});
+export default req;
+''');
+        } else if (req.uri.path == '/spider/kkys.js') {
+          req.response.headers.contentType = ContentType('application', 'javascript', charset: 'utf-8');
+          req.response.write('''
+import req from '../util/req.js';
+import dayjs from 'dayjs';
+import qs from 'qs';
+
+async function init(inReq) {
+  await inReq.server.db.push(inReq.server.prefix + '/dev', { ok: true });
+  return {};
+}
+async function home(inReq) {
+  const dev = await inReq.server.db.getObjectDefault(inReq.server.prefix + '/dev', {});
+  const res = await req('$baseUrl/api/cats', {
+    method: 'post',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    data: { ts: dayjs('2026-12-15').format('YYYYMMDD'), ok: dev.ok ? '1' : '0' }
+  });
+  return { class: res.data.classes };
+}
+async function detail(inReq) {
+  return {
+    list: [{
+      vod_id: inReq.body.id,
+      vod_name: '快看测试片',
+      vod_play_from: 'kk',
+      vod_play_url: '正片\$play_777'
+    }]
+  };
+}
+async function play(inReq) {
+  const q = qs.stringify({ id: inReq.body.id });
+  return { parse: 0, url: '$baseUrl/stream.m3u8?' + q };
+}
+export default {
+  meta: { key: 'kkys_mock', name: '快看模拟', type: 3 },
+  api: async (fastify) => {
+    fastify.post('/init', init);
+    fastify.post('/home', home);
+    fastify.post('/detail', detail);
+    fastify.post('/play', play);
+  }
+};
+''');
+        } else if (req.uri.path == '/api/cats') {
+          final body = await utf8.decoder.bind(req).join();
+          req.response.headers.contentType = ContentType.json;
+          req.response.write(jsonEncode({
+            'classes': [
+              {'type_id': '1', 'type_name': '电影($body)'},
+            ],
+          }));
+        } else {
+          req.response.statusCode = HttpStatus.notFound;
+        }
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'kkys_mock',
+        name: '快看模拟',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/spider/kkys.js',
+      );
+      try {
+        final home = await engine.fetchHome(site);
+        expect(home.categories, hasLength(1));
+        expect(home.categories.single.typeName, contains('ts=20261215'));
+        expect(home.categories.single.typeName, contains('ok=1'));
+        // Confirm bare package names were NEVER requested as HTTP URLs
+        expect(requestedPaths.any((p) => p.contains('axios') || p.contains('dayjs') || p.contains('https')), isFalse);
+
+        final detail = await engine.fetchDetail(site, 'v99');
+        expect(detail, isNotNull);
+        final play = await engine.resolvePlay(site, flag: 'kk', id: 'play_777');
+        expect(play.url, '$baseUrl/stream.m3u8?id=play_777');
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('5. wrapCheerio supports Symbol.iterator, attribs, children[0].data, :contains(>), :has, next/prev/parent', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType =
+            ContentType('application', 'javascript', charset: 'utf-8');
+        req.response.write(r'''
+import { load } from './lib/cat.js';
+async function init() {}
+async function home() {
+  const html = `
+    <div class="list">
+      <div class="card"><h3>片甲</h3><a href="/p/1">播放甲</a><span class="meta">HD</span></div>
+      <div class="card"><h3>片乙</h3><a href="/p/2">播放乙</a><span class="meta">4K</span></div>
+      <div class="card"><p>无标题</p></div>
+    </div>
+    <div class="pager"><a href="/p2">下一页</a><a href="/p3">></a></div>
+  `;
+  const $ = load(html);
+  const cards = $('div.card:has(h3)');
+  const rows = [];
+  for (const el of cards) {
+    const a = $(el).find('a').first()[0];
+    const h3 = $(el).children('h3')[0];
+    const nextMeta = $(el).find('a').next('.meta').text();
+    const prevTag = $(el).find('.meta').prev().attr('href');
+    const parentCls = $(el).find('h3').parent().attr('class');
+    rows.push([a.attribs.href, h3.children[0].data, nextMeta, prevTag, parentCls].join('|'));
+  }
+  const hasNext = $('.pager > a:contains(下一页)').length === 1;
+  const hasArrow = $('.pager > a:contains(>)').length === 1;
+  const eq1 = cards.eq(1).find('h3').text();
+  const lastMeta = $('.meta').last().text();
+  const mapped = cards.map((i, el) => $(el).find('h3').text()).get().join('+');
+  return JSON.stringify({
+    class: [{ type_id: '1', type_name: '测试' }],
+    list: [{
+      vod_id: 'dom_ok',
+      vod_name: [rows.join(';'), hasNext, hasArrow, eq1, lastMeta, mapped].join('::')
+    }]
+  });
+}
+export function __jsEvalReturn() { return { init, home }; }
+''');
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'cheerio_deep',
+        name: 'Cheerio深度测试',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/dom.js',
+      );
+      try {
+        final home = await engine.fetchHome(site);
+        expect(home.items, hasLength(1));
+        expect(
+          home.items.single.title,
+          '/p/1|片甲|HD|/p/1|card;/p/2|片乙|4K|/p/2|card::true::true::片乙::4K::片甲+片乙',
+        );
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('6. req() normalizes single and multiple set-cookie response headers as Array', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        if (req.uri.path == '/single') {
+          req.response.headers.add('set-cookie', 'sid=onlyone; Path=/');
+          req.response.write('ok1');
+        } else if (req.uri.path == '/multi') {
+          req.response.headers.add('set-cookie', 'a=1; Path=/');
+          req.response.headers.add('set-cookie', 'b=2; Path=/');
+          req.response.write('ok2');
+        } else {
+          req.response.headers.contentType =
+              ContentType('application', 'javascript', charset: 'utf-8');
+          req.response.write('''
+async function init() {}
+async function home() {
+  const r1 = await req('$baseUrl/single', { method: 'get' });
+  const r2 = await req('$baseUrl/multi', { method: 'get' });
+  const c1 = Array.isArray(r1.headers['set-cookie'])
+    ? r1.headers['set-cookie'].map(x => x.split(';')[0]).join(';')
+    : 'NOT_ARRAY';
+  const c2 = Array.isArray(r2.headers['set-cookie'])
+    ? r2.headers['set-cookie'].map(x => x.split(';')[0]).join(';')
+    : 'NOT_ARRAY';
+  return JSON.stringify({
+    class: [{ type_id: '1', type_name: c1 + '|' + c2 }],
+    list: []
+  });
+}
+export function __jsEvalReturn() { return { init, home }; }
+''');
+        }
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      final site = SiteConfig(
+        key: 'cookie_norm',
+        name: 'Cookie数组标准化测试',
+        type: SiteType.catvodJs,
+        apiUrl: '$baseUrl/cookie.js',
+      );
+      try {
+        final home = await engine.fetchHome(site);
+        expect(home.categories, hasLength(1));
+        expect(home.categories.single.typeName, 'sid=onlyone|a=1;b=2');
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('7. QuickJS //bb... and binary bytecode sources fail fast with clear Chinese message', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final baseUrl = 'http://127.0.0.1:${server.port}';
+      server.listen((req) async {
+        req.response.headers.contentType =
+            ContentType('application', 'javascript', charset: 'utf-8');
+        if (req.uri.path == '/bb.js') {
+          req.response.write('//bbQ0FUT1BTEGNhaWppLmpzLGFzc2V0czovL2pzL2xpYi9jYXQuanMcX19qc0V2YWxSZXR1cm4=');
+        } else {
+          req.response.add(<int>[0x02, 0x00, 0x01, 0x43, 0x41, 0x54, 0x4f, 0x50, 0x00, 0x00]);
+        }
+        await req.response.close();
+      });
+
+      final engine = CatVodJsEngine(runtimeMode: CatVodJsRuntimeMode.hostProcess);
+      try {
+        expect(
+          CatVodJsEngine.isQuickJsBytecode('//bbQ0FUT1BTEGNhaWppLmpzLGFzc2V0czovL2pz'),
+          isTrue,
+        );
+        expect(
+          CatVodJsEngine.isQuickJsBytecode('// normal comment\nexport function init() {}'),
+          isFalse,
+        );
+
+        await expectLater(
+          engine.bundleSpiderScript('$baseUrl/bb.js'),
+          throwsA(
+            isA<CatVodUnsupportedBytecodeException>().having(
+              (e) => e.toString(),
+              'message',
+              contains('QuickJS 预编译字节码格式'),
+            ),
+          ),
+        );
+        await expectLater(
+          engine.bundleSpiderScript('$baseUrl/bin.js'),
+          throwsA(isA<CatVodUnsupportedBytecodeException>()),
+        );
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+      }
+    });
+  });
 }

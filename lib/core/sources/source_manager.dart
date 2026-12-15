@@ -612,13 +612,18 @@ class SourceManager extends ChangeNotifier {
     VodItem detailed = item;
     if (site != null) {
       final fetched = switch (site.type) {
-        SiteType.catvodJs => await _catvodJsEngine.fetchDetail(site, item.id),
+        SiteType.catvodJs => await _catvodJsEngine.fetchDetail(
+          site,
+          item.id,
+          fallbackTitle: item.title,
+        ),
         SiteType.panHtml => await _panSiteEngine.fetchDetail(site, item.id),
         SiteType.cmsJson || SiteType.cmsXml =>
           await _cmsEngine.fetchDetail(site, item.id),
       };
       if (fetched != null) {
         detailed = fetched.copyWith(
+          title: fetched.title.isNotEmpty ? fetched.title : item.title,
           posterUrl:
               fetched.posterUrl.isNotEmpty ? fetched.posterUrl : item.posterUrl,
           remarks: fetched.remarks.isNotEmpty ? fetched.remarks : item.remarks,
