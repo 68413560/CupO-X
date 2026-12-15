@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
@@ -18,6 +19,9 @@ class ProxyStreamStats {
     this.maxConcurrency = 0,
     this.hotCacheBytes = 0,
     this.hotCacheHits = 0,
+    this.hlsCacheBytes = 0,
+    this.hlsCacheHits = 0,
+    this.isNonVipBoost = false,
     this.strippedPrefixBytes = 0,
     this.doviProfile,
     this.container,
@@ -31,6 +35,9 @@ class ProxyStreamStats {
   final int maxConcurrency;
   final int hotCacheBytes;
   final int hotCacheHits;
+  final int hlsCacheBytes;
+  final int hlsCacheHits;
+  final bool isNonVipBoost;
   final int strippedPrefixBytes;
   final int? doviProfile;
   final String? container;
@@ -78,25 +85,42 @@ class DetectedMediaContainer {
 /// - Strict sliding-window memory ceiling (<= 24 MB, max 10 buffered chunks).
 class LocalStreamProxy {
   LocalStreamProxy({
-    this.firstChunkSize = defaultFirstChunkSize,
+    int? firstChunkSize,
     int? chunkSize,
-    this.maxConcurrency = defaultMaxConcurrency,
+    int? maxConcurrency,
     this.multiMirrorConcurrency = defaultMultiMirrorConcurrency,
-    this.maxBufferedChunks = defaultMaxBufferedChunks,
+    int? nonVipConcurrency,
+    int? maxBufferedChunks,
     int? maxMemoryBytes,
     int? hotCacheMaxBytes,
+    int? hlsCacheMaxBytes,
+    this.hlsPrefetchCount = defaultHlsPrefetchCount,
     this.backoffCooldown = defaultBackoffCooldown,
     this.aimdRecoveryChunks = defaultAimdRecoveryChunks,
-    this.hedgeDelay = defaultHedgeDelay,
-    this.hedgeMinBytesPerSecond = defaultHedgeMinBytesPerSecond,
+    Duration? hedgeDelay,
+    double? hedgeMinBytesPerSecond,
     this.maxRedirects = 6,
     this.maxChunkRetries = 4,
     this.connectTimeout = const Duration(seconds: 12),
-    this.chunkTimeout = const Duration(seconds: 25),
+    this.idleChunkTimeout = defaultIdleChunkTimeout,
+    this.chunkTimeout = defaultMaxChunkWallTimeout,
     this.probeReadBytes = defaultProbeReadBytes,
     DohResolver? dohResolver,
-  })  : chunkSize = chunkSize ??
+  })  : hasCustomFirstChunkSize = firstChunkSize != null,
+        hasCustomChunkSize = chunkSize != null,
+        hasCustomMaxConcurrency = maxConcurrency != null,
+        hasCustomMaxBufferedChunks = maxBufferedChunks != null,
+        hasCustomHedgeConfig =
+            hedgeDelay != null || hedgeMinBytesPerSecond != null,
+        firstChunkSize = firstChunkSize ?? defaultFirstChunkSize,
+        chunkSize = chunkSize ??
             (_isDesktopPlatform ? desktopDefaultChunkSize : defaultChunkSize),
+        maxConcurrency = maxConcurrency ?? defaultMaxConcurrency,
+        nonVipConcurrency = nonVipConcurrency ??
+            (_isDesktopPlatform
+                ? defaultNonVipDesktopConcurrency
+                : defaultNonVipMobileConcurrency),
+        maxBufferedChunks = maxBufferedChunks ?? defaultMaxBufferedChunks,
         maxMemoryBytes = maxMemoryBytes ??
             (_isDesktopPlatform
                 ? desktopDefaultMaxMemoryBytes
@@ -105,36 +129,62 @@ class LocalStreamProxy {
             (_isDesktopPlatform
                 ? desktopHotCacheMaxBytes
                 : defaultHotCacheMaxBytes),
+        hlsCacheMaxBytes = hlsCacheMaxBytes ??
+            (_isDesktopPlatform
+                ? desktopHlsCacheMaxBytes
+                : defaultHlsCacheMaxBytes),
+        hedgeDelay = hedgeDelay ?? defaultHedgeDelay,
+        hedgeMinBytesPerSecond =
+            hedgeMinBytesPerSecond ?? defaultHedgeMinBytesPerSecond,
         dohResolver = dohResolver ?? DohResolver(),
-        assert(firstChunkSize > 0),
-        assert(maxConcurrency > 0),
         assert(multiMirrorConcurrency > 0),
-        assert(maxBufferedChunks > 0),
         assert(probeReadBytes > 0),
-        assert(aimdRecoveryChunks > 0) {
+        assert(aimdRecoveryChunks > 0),
+        assert(hlsPrefetchCount >= 0) {
+    assert(this.firstChunkSize > 0);
     assert(this.chunkSize > 0);
+    assert(this.maxConcurrency > 0);
+    assert(this.nonVipConcurrency > 0);
+    assert(this.maxBufferedChunks > 0);
     assert(this.maxMemoryBytes > 0);
     assert(this.hotCacheMaxBytes >= 0);
+    assert(this.hlsCacheMaxBytes >= 0);
   }
 
   static bool get _isDesktopPlatform =>
       Platform.isMacOS || Platform.isWindows || Platform.isLinux;
 
-  static const int defaultFirstChunkSize = 512 * 1024; // 512 KB first-frame sprint
-  static const int defaultChunkSize = 2 * 1024 * 1024; // 2 MB per piece (mobile)
-  static const int desktopDefaultChunkSize = 4 * 1024 * 1024; // 4 MB per piece (desktop)
-  static const int defaultMaxConcurrency = 8; // 8 parallel TCP connections (single host)
+  static const int defaultFirstChunkSize = 512 * 1024; // 512 KB VIP first-frame sprint
+  static const int defaultChunkSize = 2 * 1024 * 1024; // 2 MB VIP piece (mobile)
+  static const int desktopDefaultChunkSize = 4 * 1024 * 1024; // 4 MB VIP piece (desktop)
+  static const int defaultMaxConcurrency = 8; // 8 parallel TCP connections (VIP single host)
   static const int defaultMultiMirrorConcurrency = 16; // 16 parallel across CDN mirrors
-  static const int defaultMaxBufferedChunks = 24; // sliding-window chunks
+  static const int defaultMaxBufferedChunks = 24; // sliding-window chunks (VIP)
   static const int defaultMaxMemoryBytes = 32 * 1024 * 1024; // 32 MB mobile cap
   static const int desktopDefaultMaxMemoryBytes = 64 * 1024 * 1024; // 64 MB desktop cap
   static const int defaultHotCacheMaxBytes = 16 * 1024 * 1024; // 16 MB shared hot cache (mobile)
   static const int desktopHotCacheMaxBytes = 24 * 1024 * 1024; // 24 MB shared hot cache (desktop)
+  static const int defaultHlsCacheMaxBytes = 16 * 1024 * 1024; // 16 MB HLS TS cache (mobile)
+  static const int desktopHlsCacheMaxBytes = 24 * 1024 * 1024; // 24 MB HLS TS cache (desktop)
+  static const int defaultHlsPrefetchCount = 4; // 4 parallel look-ahead TS segments
   static const int defaultProbeReadBytes = 64 * 1024; // 64 KB initial probe + camouflage scan
   static const Duration defaultBackoffCooldown = Duration(seconds: 3);
   static const int defaultAimdRecoveryChunks = 4;
   static const Duration defaultHedgeDelay = Duration(milliseconds: 2800);
-  static const double defaultHedgeMinBytesPerSecond = 180 * 1024.0; // 180 KB/s
+  static const double defaultHedgeMinBytesPerSecond = 180 * 1024.0; // 180 KB/s (VIP)
+  static const Duration defaultIdleChunkTimeout = Duration(seconds: 8);
+  static const Duration defaultMaxChunkWallTimeout = Duration(seconds: 60);
+
+  // Non-VIP high-concurrency small-chunk sprint tier (aligned with PG/TVBox):
+  // beats per-connection 100-200 KB/s throttling without tripping chunk timeouts.
+  static const int defaultNonVipFirstChunkSize = 256 * 1024; // 256 KB instant first frame
+  static const int defaultNonVipChunkSize = 512 * 1024; // 512 KB (~3.4s @ 150 KB/s)
+  static const int defaultNonVipDesktopConcurrency = 24; // 24 parallel workers on PC
+  static const int defaultNonVipMobileConcurrency = 16; // 16 parallel workers on mobile
+  static const int defaultNonVipMaxBufferedChunks = 56; // 56-chunk sliding window
+  static const Duration defaultNonVipHedgeDelay = Duration(milliseconds: 3000);
+  static const double defaultNonVipHedgeMinBytesPerSecond = 45 * 1024.0; // 45 KB/s
+  static const double adaptiveSlowSingleConnThresholdBps = 500 * 1024.0; // <500 KB/s -> auto boost
 
   static const Set<String> _knownVideoExtensions = {
     'mkv',
@@ -171,13 +221,21 @@ class LocalStreamProxy {
     'dby1',
   };
 
+  final bool hasCustomFirstChunkSize;
+  final bool hasCustomChunkSize;
+  final bool hasCustomMaxConcurrency;
+  final bool hasCustomMaxBufferedChunks;
+  final bool hasCustomHedgeConfig;
   final int firstChunkSize;
   final int chunkSize;
   final int maxConcurrency;
   final int multiMirrorConcurrency;
+  final int nonVipConcurrency;
   final int maxBufferedChunks;
   final int maxMemoryBytes;
   final int hotCacheMaxBytes;
+  final int hlsCacheMaxBytes;
+  final int hlsPrefetchCount;
   final Duration backoffCooldown;
   final int aimdRecoveryChunks;
   final Duration hedgeDelay;
@@ -185,6 +243,7 @@ class LocalStreamProxy {
   final int maxRedirects;
   final int maxChunkRetries;
   final Duration connectTimeout;
+  final Duration idleChunkTimeout;
   final Duration chunkTimeout;
   final int probeReadBytes;
   final DohResolver dohResolver;
@@ -254,6 +313,7 @@ class LocalStreamProxy {
     Uri baseUri, {
     required String token,
     required int port,
+    List<String>? outSegmentUrls,
   }) {
     final rawLines = content.replaceAll('\r\n', '\n').split('\n');
     final lines = _stripLeadingAdBlock(rawLines);
@@ -310,8 +370,11 @@ class LocalStreamProxy {
       }
 
       final absUrl = resolveTarget(line);
-      final route =
-          (nextLineIsSubPlaylist || isPlaylistUrl(absUrl)) ? '/hls.m3u8' : '/hls/seg';
+      final isSub = nextLineIsSubPlaylist || isPlaylistUrl(absUrl);
+      final route = isSub ? '/hls.m3u8' : '/hls/seg';
+      if (!isSub && outSegmentUrls != null) {
+        outSegmentUrls.add(absUrl);
+      }
       nextLineIsSubPlaylist = false;
       out.add(buildLocalUrl(route, absUrl));
     }
@@ -688,10 +751,13 @@ class LocalStreamProxy {
   }
 
   Future<HttpServer> _startServer() async {
+    final maxNeededConn = max(
+      max(maxConcurrency, multiMirrorConcurrency),
+      nonVipConcurrency,
+    );
     final client = HttpClient()
       ..autoUncompress = false
-      ..maxConnectionsPerHost =
-          max(max(maxConcurrency, multiMirrorConcurrency) * 2, 32)
+      ..maxConnectionsPerHost = max(maxNeededConn * 2, 64)
       ..connectionTimeout = connectTimeout
       ..idleTimeout = const Duration(seconds: 30);
     dohResolver.configureDirectHttpClient(client, directAll: true);
@@ -715,16 +781,25 @@ class LocalStreamProxy {
     Map<String, String> headers,
   ) =>
       headers.isNotEmpty ||
-      upstreamUrl.toLowerCase().contains('/api/streaming');
+      upstreamUrl.toLowerCase().contains('/api/streaming') ||
+      DohResolver.isDomesticCloudDriveHost(
+        Uri.tryParse(upstreamUrl)?.host ?? '',
+      );
 
   /// Registers an upstream direct media URL (plus optional [mirrorUrls] CDN
   /// alternates for multi-mirror striped concurrency) or HLS playlist and its
   /// required HTTP headers.
+  ///
+  /// When [isVip] is `false`, activates the non-VIP high-concurrency small-chunk
+  /// sprint tier (`256 KB` first chunk + `512 KB` pieces + `24`/`16` parallel
+  /// workers + `45 KB/s` stall-only hedge threshold) to overcome per-connection
+  /// `100–200 KB/s` free-tier throttling.
   Future<Uri> registerStream({
     required String upstreamUrl,
     required Map<String, String> headers,
     String? fileName,
     List<String> mirrorUrls = const [],
+    bool? isVip,
   }) async {
     final server = await ensureStarted();
     final token = _generateToken();
@@ -744,9 +819,29 @@ class LocalStreamProxy {
     final isBaiduPcs = lowerPrimary.contains('baidupcs.com') ||
         lowerPrimary.contains('pcs.baidu.com');
     final isMultiMirror = uniqueMirrors.length > 1;
-    final targetCap = (isMultiMirror || isBaiduPcs)
+    final startNonVipBoost = isVip == false && !isPlaylistUrl(upstreamUrl);
+
+    final baseCap = (isMultiMirror || isBaiduPcs)
         ? max(maxConcurrency, multiMirrorConcurrency)
         : maxConcurrency;
+    final targetCap = startNonVipBoost
+        ? max(baseCap, nonVipConcurrency)
+        : baseCap;
+    final streamFirstChunk = (startNonVipBoost && !hasCustomFirstChunkSize)
+        ? defaultNonVipFirstChunkSize
+        : firstChunkSize;
+    final streamChunkSize = (startNonVipBoost && !hasCustomChunkSize)
+        ? defaultNonVipChunkSize
+        : chunkSize;
+    final streamWindowChunks = (startNonVipBoost && !hasCustomMaxBufferedChunks)
+        ? max(maxBufferedChunks, defaultNonVipMaxBufferedChunks)
+        : maxBufferedChunks;
+    final streamHedgeDelay = (startNonVipBoost && !hasCustomHedgeConfig)
+        ? defaultNonVipHedgeDelay
+        : hedgeDelay;
+    final streamHedgeMinBps = (startNonVipBoost && !hasCustomHedgeConfig)
+        ? defaultNonVipHedgeMinBytesPerSecond
+        : hedgeMinBytesPerSecond;
 
     _streams[token] = _RegisteredStream(
       token: token,
@@ -754,7 +849,16 @@ class LocalStreamProxy {
       mirrorUrls: uniqueMirrors,
       initialHeaders: headers,
       streamConcurrencyCap: targetCap,
+      nonVipTargetConcurrency: max(baseCap, nonVipConcurrency),
+      isVipAccount: isVip,
+      isNonVipBoost: startNonVipBoost,
+      effectiveFirstChunkSize: streamFirstChunk,
+      effectiveChunkSize: streamChunkSize,
+      effectiveMaxBufferedChunks: streamWindowChunks,
+      effectiveHedgeDelay: streamHedgeDelay,
+      effectiveHedgeMinBps: streamHedgeMinBps,
       hotCacheMaxBytes: hotCacheMaxBytes,
+      hlsCacheMaxBytes: hlsCacheMaxBytes,
       backoffCooldown: backoffCooldown,
       aimdRecoveryChunks: aimdRecoveryChunks,
     );
@@ -829,6 +933,9 @@ class LocalStreamProxy {
       maxConcurrency: entry.streamConcurrencyCap,
       hotCacheBytes: entry.hotCacheBytes,
       hotCacheHits: entry.hotCacheHits,
+      hlsCacheBytes: entry.hlsCacheBytes,
+      hlsCacheHits: entry.hlsCacheHits,
+      isNonVipBoost: entry.isNonVipBoost,
       strippedPrefixBytes: entry.meta?.headerOffset ?? 0,
       doviProfile: entry.doviProfile ?? entry.meta?.doviProfile,
       container: entry.container ?? entry.meta?.container,
@@ -942,7 +1049,7 @@ class LocalStreamProxy {
           await response.close();
           return;
         }
-        await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+        await _serveHlsSegment(request, entry, segUrl);
         return;
       }
 
@@ -1395,14 +1502,19 @@ class LocalStreamProxy {
         return;
       }
 
+      final parsedSegUrls = <String>[];
       final outputText = entry.needsHlsRewrite
           ? rewriteM3u8Playlist(
               body,
               opened.finalUri,
               token: entry.token,
               port: server.port,
+              outSegmentUrls: parsedSegUrls,
             )
           : body;
+      if (parsedSegUrls.isNotEmpty) {
+        entry.updateHlsSegments(parsedSegUrls);
+      }
       final outBytes = utf8.encode(outputText);
       response.statusCode = HttpStatus.ok;
       response.headers.set(
@@ -1426,6 +1538,206 @@ class LocalStreamProxy {
     } finally {
       entry.passthroughCancels.remove(cancelAll);
       cancelAll();
+    }
+  }
+
+  /// Serves an HLS TS/fMP4 segment with memory LRU caching and 4-way
+  /// asynchronous look-ahead prefetching (`N+1..N+4`) so cloud-transcoded
+  /// streams (Quark/UC `v2/play` and Baidu `M3U8_AUTO_1080`) stay stutter-free.
+  Future<void> _serveHlsSegment(
+    HttpRequest request,
+    _RegisteredStream entry,
+    String segUrl,
+  ) async {
+    final rangeHeader = request.headers.value(HttpHeaders.rangeHeader);
+    final isPlainGet = request.method.toUpperCase() == 'GET' &&
+        (rangeHeader == null || rangeHeader.trim().isEmpty);
+
+    // Proactively prefetch the next `hlsPrefetchCount` (default 4) TS segments
+    // in parallel immediately whenever the player touches segment N.
+    if (hlsPrefetchCount > 0 && entry.hlsCacheMaxBytes > 0) {
+      _scheduleHlsLookahead(entry, segUrl);
+    }
+
+    if (!isPlainGet || entry.hlsCacheMaxBytes <= 0) {
+      await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+      return;
+    }
+
+    final response = request.response;
+    final cached = entry.getCachedHlsSegment(segUrl);
+    if (cached != null) {
+      response.statusCode = HttpStatus.ok;
+      response.headers.set(HttpHeaders.contentTypeHeader, cached.contentType);
+      response.headers.set(
+        HttpHeaders.contentLengthHeader,
+        cached.bytes.length.toString(),
+      );
+      response.add(cached.bytes);
+      await response.flush();
+      await response.close();
+      return;
+    }
+
+    final inflight = entry.hlsInFlight[segUrl];
+    if (inflight != null) {
+      try {
+        final fetched = await inflight;
+        if (fetched != null && !entry.disposed) {
+          entry.hlsCacheHits++;
+          response.statusCode = HttpStatus.ok;
+          response.headers.set(HttpHeaders.contentTypeHeader, fetched.contentType);
+          response.headers.set(
+            HttpHeaders.contentLengthHeader,
+            fetched.bytes.length.toString(),
+          );
+          response.add(fetched.bytes);
+          await response.flush();
+          await response.close();
+          return;
+        }
+      } catch (_) {
+        // Fall through to direct passthrough.
+      }
+    }
+
+    await _servePassthrough(request, entry, targetUrlOverride: segUrl);
+  }
+
+  void _scheduleHlsLookahead(_RegisteredStream entry, String currentSegUrl) {
+    if (entry.disposed || hlsPrefetchCount <= 0 || entry.hlsCacheMaxBytes <= 0) {
+      return;
+    }
+    final idx = entry.hlsSegmentIndex[currentSegUrl];
+    if (idx == null) return;
+    final maxIdx = min(entry.hlsSegmentUrls.length - 1, idx + hlsPrefetchCount);
+    for (var nextIdx = idx + 1; nextIdx <= maxIdx; nextIdx++) {
+      final nextUrl = entry.hlsSegmentUrls[nextIdx];
+      if (entry.hasCachedHlsSegment(nextUrl) ||
+          entry.hlsInFlight.containsKey(nextUrl)) {
+        continue;
+      }
+      if (entry.hlsInFlight.length >= max(hlsPrefetchCount, 4)) break;
+      final fut = _prefetchHlsSegment(entry, nextUrl);
+      entry.hlsInFlight[nextUrl] = fut;
+      unawaited(
+        fut.whenComplete(() {
+          if (identical(entry.hlsInFlight[nextUrl], fut)) {
+            entry.hlsInFlight.remove(nextUrl);
+          }
+        }),
+      );
+    }
+  }
+
+  Future<_CachedHlsSegment?> _prefetchHlsSegment(
+    _RegisteredStream entry,
+    String segUrl,
+  ) async {
+    if (entry.disposed) return null;
+    final cancelToken = _CancellationToken();
+    final activeReqs = <HttpClientRequest>{};
+    void cancelAll() {
+      if (cancelToken.isCancelled) return;
+      cancelToken.cancel();
+      for (final req in activeReqs.toList()) {
+        try {
+          req.abort();
+        } catch (_) {}
+      }
+      activeReqs.clear();
+    }
+
+    entry.passthroughCancels.add(cancelAll);
+    entry.totalInFlight++;
+    StreamSubscription<List<int>>? sub;
+    Timer? idleTimer;
+    try {
+      final opened = await _openUpstreamWithRedirects(
+        entry,
+        targetUrlOverride: segUrl,
+        extraHeaders: const {},
+        cancelToken: cancelToken,
+        activeRequests: activeReqs,
+      );
+      final res = opened.response;
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        _abortSilently(opened.request, res);
+        return null;
+      }
+      final maxSegBytes = min(8 * 1024 * 1024, entry.hlsCacheMaxBytes);
+      if (res.contentLength > maxSegBytes) {
+        _abortSilently(opened.request, res);
+        return null;
+      }
+
+      final ct = res.headers.value(HttpHeaders.contentTypeHeader)?.trim();
+      final builder = BytesBuilder(copy: false);
+      var streamEndedNormally = false;
+      final done = Completer<void>();
+
+      void resetIdle() {
+        idleTimer?.cancel();
+        idleTimer = Timer(idleChunkTimeout, () {
+          if (!done.isCompleted) {
+            done.completeError(
+              TimeoutException('HLS segment idle stall > ${idleChunkTimeout.inSeconds}s'),
+            );
+          }
+        });
+      }
+
+      resetIdle();
+      sub = res.listen(
+        (piece) {
+          if (cancelToken.isCancelled || entry.disposed) {
+            if (!done.isCompleted) done.completeError(const _CancelledException());
+            return;
+          }
+          if (piece.isEmpty) return;
+          resetIdle();
+          entry.speedMeter.record(piece.length);
+          if (builder.length + piece.length > maxSegBytes) {
+            if (!done.isCompleted) done.completeError(const _CancelledException());
+            return;
+          }
+          builder.add(piece);
+        },
+        onDone: () {
+          streamEndedNormally = true;
+          if (!done.isCompleted) done.complete();
+        },
+        onError: (Object err) {
+          if (!done.isCompleted) done.completeError(err);
+        },
+        cancelOnError: true,
+      );
+
+      await done.future.timeout(chunkTimeout);
+      idleTimer?.cancel();
+      if (!streamEndedNormally) {
+        await sub.cancel();
+      }
+      if (cancelToken.isCancelled || entry.disposed) return null;
+      final bytes = builder.takeBytes();
+      if (bytes.isEmpty) return null;
+      final seg = _CachedHlsSegment(
+        bytes: bytes,
+        contentType: (ct != null && ct.isNotEmpty) ? ct : 'video/mp2t',
+      );
+      entry.putCachedHlsSegment(segUrl, seg);
+      return seg;
+    } catch (_) {
+      idleTimer?.cancel();
+      if (sub != null) {
+        unawaited(sub.cancel());
+      }
+      return null;
+    } finally {
+      idleTimer?.cancel();
+      entry.passthroughCancels.remove(cancelAll);
+      cancelAll();
+      if (entry.totalInFlight > 0) entry.totalInFlight--;
     }
   }
 
@@ -2150,6 +2462,16 @@ class _HotBlock {
   int accessSeq;
 }
 
+class _CachedHlsSegment {
+  const _CachedHlsSegment({
+    required this.bytes,
+    required this.contentType,
+  });
+
+  final Uint8List bytes;
+  final String contentType;
+}
+
 class _RegisteredStream {
   _RegisteredStream({
     required this.token,
@@ -2157,7 +2479,16 @@ class _RegisteredStream {
     required List<String> mirrorUrls,
     required Map<String, String> initialHeaders,
     required this.streamConcurrencyCap,
+    required this.nonVipTargetConcurrency,
+    required this.isVipAccount,
+    required this.isNonVipBoost,
+    required this.effectiveFirstChunkSize,
+    required this.effectiveChunkSize,
+    required this.effectiveMaxBufferedChunks,
+    required this.effectiveHedgeDelay,
+    required this.effectiveHedgeMinBps,
     required this.hotCacheMaxBytes,
+    required this.hlsCacheMaxBytes,
     required this.backoffCooldown,
     required this.aimdRecoveryChunks,
   })  : mirrors = [
@@ -2177,8 +2508,17 @@ class _RegisteredStream {
   final String token;
   final String upstreamUrl;
   final List<_MirrorState> mirrors;
-  final int streamConcurrencyCap;
+  int streamConcurrencyCap;
+  final int nonVipTargetConcurrency;
+  final bool? isVipAccount;
+  bool isNonVipBoost;
+  int effectiveFirstChunkSize;
+  int effectiveChunkSize;
+  int effectiveMaxBufferedChunks;
+  Duration effectiveHedgeDelay;
+  double effectiveHedgeMinBps;
   final int hotCacheMaxBytes;
+  final int hlsCacheMaxBytes;
   final Duration backoffCooldown;
   final int aimdRecoveryChunks;
   final Map<String, String> _baseHeaders;
@@ -2188,6 +2528,13 @@ class _RegisteredStream {
   final Set<int> prefetchStarts = {};
   final List<_HotBlock> _hotBlocks = [];
 
+  // HLS segment order index + LRU cache for 4-way TS look-ahead prefetching
+  List<String> hlsSegmentUrls = const [];
+  final Map<String, int> hlsSegmentIndex = {};
+  final LinkedHashMap<String, _CachedHlsSegment> _hlsSegCache =
+      LinkedHashMap<String, _CachedHlsSegment>();
+  final Map<String, Future<_CachedHlsSegment?>> hlsInFlight = {};
+
   int _rrCursor = 0;
   int effectiveConcurrency;
   int totalInFlight = 0;
@@ -2196,6 +2543,8 @@ class _RegisteredStream {
   int _consecutiveCleanChunks = 0;
   int hotCacheBytes = 0;
   int hotCacheHits = 0;
+  int hlsCacheBytes = 0;
+  int hlsCacheHits = 0;
   int _hotAccessSeq = 0;
   int? doviProfile;
   String? container;
@@ -2210,6 +2559,79 @@ class _RegisteredStream {
       if (m.isHealthyAt(now)) healthy++;
     }
     return healthy > 0;
+  }
+
+  /// Dynamically upgrades an unknown-tier stream into the non-VIP high-concurrency
+  /// small-chunk sprint tier when chunk 0 measures a single-connection throttle
+  /// below `500 KB/s`, preventing 4 MB chunks from starving slow connections.
+  void activateNonVipBoost({
+    required bool allowChunkResize,
+    required bool allowConcurrencyBoost,
+    required bool allowWindowBoost,
+    required bool allowHedgeRelax,
+  }) {
+    if (isNonVipBoost || disposed) return;
+    isNonVipBoost = true;
+    if (allowChunkResize) {
+      effectiveFirstChunkSize =
+          min(effectiveFirstChunkSize, LocalStreamProxy.defaultNonVipFirstChunkSize);
+      effectiveChunkSize = LocalStreamProxy.defaultNonVipChunkSize;
+    }
+    if (allowConcurrencyBoost && nonVipTargetConcurrency > streamConcurrencyCap) {
+      streamConcurrencyCap = nonVipTargetConcurrency;
+      if (effectiveConcurrency < streamConcurrencyCap) {
+        effectiveConcurrency = streamConcurrencyCap;
+      }
+    }
+    if (allowWindowBoost) {
+      effectiveMaxBufferedChunks = max(
+        effectiveMaxBufferedChunks,
+        LocalStreamProxy.defaultNonVipMaxBufferedChunks,
+      );
+    }
+    if (allowHedgeRelax) {
+      effectiveHedgeDelay = LocalStreamProxy.defaultNonVipHedgeDelay;
+      effectiveHedgeMinBps = LocalStreamProxy.defaultNonVipHedgeMinBytesPerSecond;
+    }
+    notifySessionsToPump();
+  }
+
+  void updateHlsSegments(List<String> urls) {
+    if (urls.isEmpty) return;
+    hlsSegmentUrls = List<String>.unmodifiable(urls);
+    hlsSegmentIndex.clear();
+    for (var i = 0; i < urls.length; i++) {
+      hlsSegmentIndex[urls[i]] = i;
+    }
+  }
+
+  bool hasCachedHlsSegment(String url) => _hlsSegCache.containsKey(url);
+
+  _CachedHlsSegment? getCachedHlsSegment(String url) {
+    final existing = _hlsSegCache.remove(url);
+    if (existing == null) return null;
+    _hlsSegCache[url] = existing; // Refresh LRU recency.
+    hlsCacheHits++;
+    return existing;
+  }
+
+  void putCachedHlsSegment(String url, _CachedHlsSegment seg) {
+    if (disposed || hlsCacheMaxBytes <= 0 || seg.bytes.isEmpty) return;
+    if (seg.bytes.length > hlsCacheMaxBytes) return;
+    final old = _hlsSegCache.remove(url);
+    if (old != null) {
+      hlsCacheBytes -= old.bytes.length;
+    }
+    _hlsSegCache[url] = seg;
+    hlsCacheBytes += seg.bytes.length;
+    while (hlsCacheBytes > hlsCacheMaxBytes && _hlsSegCache.length > 1) {
+      final oldestKey = _hlsSegCache.keys.first;
+      final removed = _hlsSegCache.remove(oldestKey);
+      if (removed != null) {
+        hlsCacheBytes -= removed.bytes.length;
+      }
+    }
+    if (hlsCacheBytes < 0) hlsCacheBytes = 0;
   }
 
   ({_MirrorState mirror, int index}) acquireMirrorForAttempt({
@@ -2266,7 +2688,10 @@ class _RegisteredStream {
 
   bool get needsHlsRewrite =>
       _baseHeaders.isNotEmpty ||
-      upstreamUrl.toLowerCase().contains('/api/streaming');
+      upstreamUrl.toLowerCase().contains('/api/streaming') ||
+      DohResolver.isDomesticCloudDriveHost(
+        Uri.tryParse(upstreamUrl)?.host ?? '',
+      );
   Uri? resolvedUrl;
   Uint8List? headCache;
   _UpstreamMeta? meta;
@@ -2462,6 +2887,11 @@ class _RegisteredStream {
     headCache = null;
     _hotBlocks.clear();
     hotCacheBytes = 0;
+    _hlsSegCache.clear();
+    hlsCacheBytes = 0;
+    hlsInFlight.clear();
+    hlsSegmentUrls = const [];
+    hlsSegmentIndex.clear();
     prefetchStarts.clear();
     probeCancelToken?.cancel();
     if (probeRequests != null) {
@@ -2507,15 +2937,7 @@ class _RangeSession {
     required this.reqEnd,
     required this.headerOffset,
     required this.isOpenEndedStream,
-  }) {
-    final totalLen = reqEnd - reqStart + 1;
-    if (totalLen <= proxy.firstChunkSize) {
-      _totalChunks = 1;
-    } else {
-      final remaining = totalLen - proxy.firstChunkSize;
-      _totalChunks = 1 + ((remaining + proxy.chunkSize - 1) ~/ proxy.chunkSize);
-    }
-  }
+  }) : _nextScheduleOffset = reqStart;
 
   static const int _flushThresholdBytes = 4 * 1024 * 1024; // 4 MB batch flush
 
@@ -2526,7 +2948,6 @@ class _RangeSession {
   final int headerOffset;
   final bool isOpenEndedStream;
 
-  late final int _totalChunks;
   final _CancellationToken _cancelToken = _CancellationToken();
   final Set<HttpClientRequest> _activeRequests = {};
   final Set<StreamSubscription<List<int>>> _activeSubs = {};
@@ -2535,6 +2956,7 @@ class _RangeSession {
 
   int _nextWriteIndex = 0;
   int _nextScheduleIndex = 0;
+  int _nextScheduleOffset;
   int inFlightCount = 0;
   int _inFlightBytes = 0;
   int cachedBytes = 0;
@@ -2544,17 +2966,7 @@ class _RangeSession {
   int? _armedHedgeIndex;
 
   bool get isCancelled => _cancelToken.isCancelled;
-
-  int _chunkStart(int index) {
-    if (index == 0) return reqStart;
-    return reqStart + proxy.firstChunkSize + (index - 1) * proxy.chunkSize;
-  }
-
-  int _chunkEnd(int index) {
-    final start = _chunkStart(index);
-    final size = index == 0 ? proxy.firstChunkSize : proxy.chunkSize;
-    return min(start + size - 1, reqEnd);
-  }
+  bool get _allScheduled => _nextScheduleOffset > reqEnd;
 
   /// Ensures chunk 0 is downloaded and validated before HTTP 200/206 response
   /// headers are committed to `libmpv`.
@@ -2578,7 +2990,8 @@ class _RangeSession {
     _pumpWorkers();
     var unflushedBytes = 0;
 
-    while (!_cancelToken.isCancelled && _nextWriteIndex < _totalChunks) {
+    while (!_cancelToken.isCancelled &&
+        (!_allScheduled || _nextWriteIndex < _nextScheduleIndex)) {
       final chunk = _completedChunks.remove(_nextWriteIndex);
       if (chunk == null) {
         if (_fatalError != null) {
@@ -2608,9 +3021,10 @@ class _RangeSession {
         unflushedBytes += chunk.length;
         // Avoid serial per-chunk flush stalls: flush immediately on chunk 0 for
         // instant first-frame delivery, then only every 4 MB for TCP backpressure.
+        final isLastChunk = _allScheduled && _nextWriteIndex >= _nextScheduleIndex;
         if (isFirstChunk ||
             unflushedBytes >= _flushThresholdBytes ||
-            _nextWriteIndex >= _totalChunks) {
+            isLastChunk) {
           await response.flush();
           unflushedBytes = 0;
         }
@@ -2641,7 +3055,8 @@ class _RangeSession {
     _cancelHeadHedgeTimer();
     final now = DateTime.now().millisecondsSinceEpoch;
     final elapsedMs = max(0, now - state.startedMs);
-    final delayMs = max(10, proxy.hedgeDelay.inMilliseconds - elapsedMs);
+    final delayMs =
+        max(10, entry.effectiveHedgeDelay.inMilliseconds - elapsedMs);
     _armedHedgeIndex = headIndex;
     _headHedgeTimer = Timer(Duration(milliseconds: delayMs), () {
       _headHedgeTimer = null;
@@ -2652,7 +3067,7 @@ class _RangeSession {
       final checkNow = DateTime.now().millisecondsSinceEpoch;
       final totalElapsedMs = max(1, checkNow - current.startedMs);
       final avgBps = current.receivedBytes * 1000.0 / totalElapsedMs;
-      if (!current.hasFirstByte || avgBps < proxy.hedgeMinBytesPerSecond) {
+      if (!current.hasFirstByte || avgBps < entry.effectiveHedgeMinBps) {
         current.hedged = true;
         current.triggerHedge();
       }
@@ -2672,16 +3087,20 @@ class _RangeSession {
 
     final allowedConcurrency =
         min(entry.streamConcurrencyCap, max(1, entry.effectiveConcurrency));
-    final windowChunks = entry.hasMultipleMirrors
-        ? max(proxy.maxBufferedChunks, allowedConcurrency + 4)
-        : proxy.maxBufferedChunks;
+    final windowChunks = max(
+      entry.effectiveMaxBufferedChunks,
+      allowedConcurrency + 4,
+    );
 
     while (!_cancelToken.isCancelled &&
-        _nextScheduleIndex < _totalChunks &&
+        !_allScheduled &&
         _nextScheduleIndex < _nextWriteIndex + windowChunks) {
       final idx = _nextScheduleIndex;
-      final vStart = _chunkStart(idx);
-      final vEnd = _chunkEnd(idx);
+      final pieceSize = idx == 0
+          ? entry.effectiveFirstChunkSize
+          : entry.effectiveChunkSize;
+      final vStart = _nextScheduleOffset;
+      final vEnd = min(vStart + pieceSize - 1, reqEnd);
       final len = vEnd - vStart + 1;
 
       final projected = proxy.currentBufferedBytes + _inFlightBytes + len;
@@ -2696,6 +3115,7 @@ class _RangeSession {
       final hotBytes = entry.tryReadHotRange(upStart, upEnd);
       if (hotBytes != null) {
         _nextScheduleIndex++;
+        _nextScheduleOffset = vEnd + 1;
         if (entry.doviProfile == null) {
           final found = LocalStreamProxy.detectDoviProfileFromBytes(hotBytes);
           if (found != null) entry.doviProfile = found;
@@ -2714,6 +3134,7 @@ class _RangeSession {
       }
 
       _nextScheduleIndex++;
+      _nextScheduleOffset = vEnd + 1;
       inFlightCount++;
       entry.totalInFlight++;
       _inFlightBytes += len;
@@ -2734,6 +3155,7 @@ class _RangeSession {
     int upstreamEnd,
     int expectedLen,
   ) async {
+    final startedMs = DateTime.now().millisecondsSinceEpoch;
     try {
       final data = await _fetchChunkWithHedging(
         index,
@@ -2741,6 +3163,7 @@ class _RangeSession {
         upstreamEnd,
         expectedLen,
       );
+      final elapsedMs = max(1, DateTime.now().millisecondsSinceEpoch - startedMs);
       inFlightCount--;
       if (entry.totalInFlight > 0) entry.totalInFlight--;
       _inFlightBytes = max(0, _inFlightBytes - expectedLen);
@@ -2749,6 +3172,25 @@ class _RangeSession {
       if (_cancelToken.isCancelled || entry.disposed) {
         entry.notifySessionsToPump();
         return;
+      }
+
+      // Adaptive slow single-connection detection: if VIP tier is unknown and
+      // chunk 0 measures < 500 KB/s per connection, automatically switch
+      // remaining chunks into non-VIP high-concurrency 512 KB sprint mode!
+      if (index == 0 &&
+          entry.isVipAccount == null &&
+          !entry.isNonVipBoost &&
+          data.length >= 64 * 1024 &&
+          elapsedMs >= 150) {
+        final singleConnBps = data.length * 1000.0 / elapsedMs;
+        if (singleConnBps < LocalStreamProxy.adaptiveSlowSingleConnThresholdBps) {
+          entry.activateNonVipBoost(
+            allowChunkResize: !proxy.hasCustomChunkSize,
+            allowConcurrencyBoost: !proxy.hasCustomMaxConcurrency,
+            allowWindowBoost: !proxy.hasCustomMaxBufferedChunks,
+            allowHedgeRelax: !proxy.hasCustomHedgeConfig,
+          );
+        }
       }
 
       entry.putHotBlock(upstreamStart, data);
@@ -3058,7 +3500,22 @@ class _RangeSession {
           var streamEndedNormally = false;
           final done = Completer<void>();
           activeDone = done;
+          Timer? idleTimer;
 
+          void resetIdleTimer() {
+            idleTimer?.cancel();
+            idleTimer = Timer(proxy.idleChunkTimeout, () {
+              if (!done.isCompleted) {
+                done.completeError(
+                  TimeoutException(
+                    'Chunk idle stall > ${proxy.idleChunkTimeout.inSeconds}s',
+                  ),
+                );
+              }
+            });
+          }
+
+          resetIdleTimer();
           sub = res.listen(
             (piece) {
               if (isAborted()) {
@@ -3068,6 +3525,7 @@ class _RangeSession {
                 return;
               }
               if (piece.isEmpty) return;
+              resetIdleTimer();
               entry.speedMeter.record(piece.length);
               onBytesProgress?.call(piece.length);
               final remaining = expectedLen - offset;
@@ -3099,7 +3557,11 @@ class _RangeSession {
           );
           _activeSubs.add(sub);
 
-          await done.future.timeout(proxy.chunkTimeout);
+          try {
+            await done.future.timeout(proxy.chunkTimeout);
+          } finally {
+            idleTimer?.cancel();
+          }
 
           _activeSubs.remove(sub);
           if (!streamEndedNormally) {

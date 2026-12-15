@@ -122,6 +122,8 @@ class _PlayerPageState extends State<PlayerPage> {
   int _proxyActiveWorkers = 0;
   int _proxyEffectiveWorkers = 0;
   int _proxyMaxWorkers = 0;
+  int _throttledBufferTicks = 0;
+  bool _hasAutoSwitchedThrottledStream = false;
   double _volume = 100.0;
   double _lastNonZeroVolume = 100.0;
   double _speed = 1.0;
@@ -314,6 +316,82 @@ class _PlayerPageState extends State<PlayerPage> {
         _proxyMaxWorkers = nextMax;
       });
     }
+
+    // Account-level UID global bucket hard-throttle guard:
+    // If multi-connection original download stays < 650 KB/s for 6 consecutive
+    // seconds while the player is actively buffering, smoothly switch to the
+    // highest available cloud-transcoded rate-limit-free variant (e.g. 4K流畅/超清).
+    _checkAccountThrottleAutoSwitch(
+      speedBps: nextSpeed,
+      activeWorkers: nextActive,
+      maxWorkers: nextMax,
+    );
+  }
+
+  void _checkAccountThrottleAutoSwitch({
+    required double speedBps,
+    required int activeWorkers,
+    required int maxWorkers,
+  }) {
+    if (widget.isLiveMode ||
+        _isResolving ||
+        !_isProxyAccelerated ||
+        _hasAutoSwitchedThrottledStream ||
+        _variants.length <= 1) {
+      _throttledBufferTicks = 0;
+      return;
+    }
+    final currentVariant =
+        (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
+            ? _variants[_selectedVariantIndex]
+            : null;
+    if (currentVariant == null ||
+        LocalStreamProxy.isPlaylistUrl(currentVariant.url)) {
+      _throttledBufferTicks = 0;
+      return;
+    }
+    final isStuckThrottled = _isBuffering &&
+        activeWorkers > 0 &&
+        maxWorkers >= 8 &&
+        speedBps > 0 &&
+        speedBps < 650 * 1024;
+    if (!isStuckThrottled) {
+      _throttledBufferTicks = 0;
+      return;
+    }
+    _throttledBufferTicks++;
+    if (_throttledBufferTicks < 12) return; // 12 * 500ms = 6s sustained throttle
+
+    final fallbackIdx = _findRateLimitFreeFallbackVariantIndex();
+    if (fallbackIdx == null) {
+      _throttledBufferTicks = 0;
+      return;
+    }
+    _hasAutoSwitchedThrottledStream = true;
+    _throttledBufferTicks = 0;
+    final target = _variants[fallbackIdx];
+    _showHudHint('检测到账号原画限速，已自动切换至免限速 ${target.label}');
+    unawaited(
+      _openVariantAt(
+        fallbackIdx,
+        preservePosition: true,
+        isAutoFallback: true,
+      ),
+    );
+  }
+
+  int? _findRateLimitFreeFallbackVariantIndex() {
+    for (var i = _selectedVariantIndex + 1; i < _variants.length; i++) {
+      final v = _variants[i];
+      if (LocalStreamProxy.isPlaylistUrl(v.url) ||
+          v.label.contains('流畅') ||
+          v.label.contains('2K') ||
+          v.label.contains('超清') ||
+          v.label.contains('1080')) {
+        return i;
+      }
+    }
+    return null;
   }
 
   Future<void> _releaseActiveProxy() async {
@@ -324,6 +402,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _proxyActiveWorkers = 0;
     _proxyEffectiveWorkers = 0;
     _proxyMaxWorkers = 0;
+    _throttledBufferTicks = 0;
     _doviContainer = null;
     _doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
@@ -1095,8 +1174,11 @@ class _PlayerPageState extends State<PlayerPage> {
                 headers: stream.headers,
                 useLocalProxy: stream.useLocalProxy,
                 mirrorUrls: stream.mirrorUrls,
+                isVip: stream.isVip,
               ),
             ];
+      _hasAutoSwitchedThrottledStream = false;
+      _throttledBufferTicks = 0;
 
       setState(() {
         _variants = variants;
@@ -1177,9 +1259,13 @@ class _PlayerPageState extends State<PlayerPage> {
       _bufferingPercent = 0;
       _activeDoviEngine = ActiveDoviEngine.none;
       _resolvingHint = shouldUseProxy
-          ? (variant.mirrorUrls.length > 1
-              ? '正在启动 16 路多节点极速缓冲 (${variant.label})...'
-              : '正在启动 8 路并发缓冲 (${variant.label})...')
+          ? (LocalStreamProxy.isPlaylistUrl(variant.url)
+              ? '正在启动 4 路并发 HLS 预取缓冲 (${variant.label})...'
+              : (variant.isVip == false
+                  ? '正在启动 24 路非会员并发加速 (${variant.label})...'
+                  : (variant.mirrorUrls.length > 1
+                      ? '正在启动 16 路多节点极速缓冲 (${variant.label})...'
+                      : '正在启动 8 路并发缓冲 (${variant.label})...')))
           : (isAutoFallback
               ? '正在自动兼容重连 (${variant.label})...'
               : '正在切换至 ${variant.label}...');
@@ -1201,6 +1287,7 @@ class _PlayerPageState extends State<PlayerPage> {
       useLocalProxy: shouldUseProxy,
       fileName: epFileName,
       mirrorUrls: variant.mirrorUrls,
+      isVip: variant.isVip,
     );
 
     if (!mounted || activeSeq != _loadSeq) {

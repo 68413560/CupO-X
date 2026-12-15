@@ -33,6 +33,7 @@ class StreamVariant {
     this.headers = const {},
     this.useLocalProxy = false,
     this.mirrorUrls = const [],
+    this.isVip,
   });
 
   final String label;
@@ -40,6 +41,7 @@ class StreamVariant {
   final Map<String, String> headers;
   final bool useLocalProxy;
   final List<String> mirrorUrls;
+  final bool? isVip;
 
   StreamVariant copyWith({
     String? label,
@@ -47,6 +49,7 @@ class StreamVariant {
     Map<String, String>? headers,
     bool? useLocalProxy,
     List<String>? mirrorUrls,
+    bool? isVip,
   }) {
     return StreamVariant(
       label: label ?? this.label,
@@ -54,6 +57,7 @@ class StreamVariant {
       headers: headers ?? this.headers,
       useLocalProxy: useLocalProxy ?? this.useLocalProxy,
       mirrorUrls: mirrorUrls ?? this.mirrorUrls,
+      isVip: isVip ?? this.isVip,
     );
   }
 
@@ -63,6 +67,7 @@ class StreamVariant {
         'headers': headers,
         'useLocalProxy': useLocalProxy,
         if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
+        if (isVip != null) 'isVip': isVip,
       };
 
   factory StreamVariant.fromJson(Map<String, dynamic> json) {
@@ -82,6 +87,7 @@ class StreamVariant {
       useLocalProxy:
           json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
       mirrorUrls: mirrors,
+      isVip: json['isVip'] is bool ? json['isVip'] as bool : null,
     );
   }
 }
@@ -96,6 +102,7 @@ class PlayableStream {
     this.variants = const [],
     this.useLocalProxy = false,
     this.mirrorUrls = const [],
+    this.isVip,
   });
 
   final String url;
@@ -106,6 +113,7 @@ class PlayableStream {
   final List<StreamVariant> variants;
   final bool useLocalProxy;
   final List<String> mirrorUrls;
+  final bool? isVip;
 
   PlayableStream copyWith({
     String? url,
@@ -116,6 +124,7 @@ class PlayableStream {
     List<StreamVariant>? variants,
     bool? useLocalProxy,
     List<String>? mirrorUrls,
+    bool? isVip,
   }) {
     return PlayableStream(
       url: url ?? this.url,
@@ -126,6 +135,7 @@ class PlayableStream {
       variants: variants ?? this.variants,
       useLocalProxy: useLocalProxy ?? this.useLocalProxy,
       mirrorUrls: mirrorUrls ?? this.mirrorUrls,
+      isVip: isVip ?? this.isVip,
     );
   }
 
@@ -138,6 +148,7 @@ class PlayableStream {
         'variants': variants.map((v) => v.toJson()).toList(),
         'useLocalProxy': useLocalProxy,
         if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
+        if (isVip != null) 'isVip': isVip,
       };
 
   factory PlayableStream.fromJson(Map<String, dynamic> json) {
@@ -176,6 +187,7 @@ class PlayableStream {
       useLocalProxy:
           json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
       mirrorUrls: mirrors,
+      isVip: json['isVip'] is bool ? json['isVip'] as bool : null,
     );
   }
 }

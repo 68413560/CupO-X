@@ -5,7 +5,6 @@ import 'package:dio/dio.dart';
 import '../models/playback_models.dart';
 import '../utils/http_client.dart';
 import '../utils/title_cleaner.dart';
-import 'local_stream_proxy.dart';
 
 class CloudShareFile {
   const CloudShareFile({
@@ -108,8 +107,11 @@ class QuarkDriveEngine {
     caseSensitive: false,
   );
 
+  static const Duration _vipCacheTtl = Duration(minutes: 30);
+
   final HttpClient _http;
   final Random _random = Random();
+  final Map<String, ({bool isVip, DateTime expiresAt})> _vipCache = {};
 
   static ({String pwdId, String passcode})? parseShareUrl(String url) {
     final match = _shareUrlRegex.firstMatch(url);
@@ -318,6 +320,11 @@ class QuarkDriveEngine {
         // Quota fetch is best-effort.
       }
 
+      _vipCache[trimmed] = (
+        isVip: isVip,
+        expiresAt: DateTime.now().add(_vipCacheTtl),
+      );
+
       return CloudAccountInfo(
         nickname: nickname,
         totalBytes: totalBytes,
@@ -327,6 +334,29 @@ class QuarkDriveEngine {
     } catch (_) {
       return null;
     }
+  }
+
+  /// Resolves and caches (30 min) whether the Quark account for [cookie] is
+  /// VIP/SVIP. Defaults safely to `false` (non-VIP high-concurrency boost) on
+  /// network error or timeout so free accounts never stall on oversized chunks.
+  Future<bool> _resolveIsVipCached(String cookie) async {
+    final key = cookie.trim();
+    if (key.isEmpty) return false;
+    final now = DateTime.now();
+    final cached = _vipCache[key];
+    if (cached != null && now.isBefore(cached.expiresAt)) {
+      return cached.isVip;
+    }
+    try {
+      final info = await verifyCookie(key).timeout(
+        const Duration(seconds: 4),
+        onTimeout: () => null,
+      );
+      if (info != null) {
+        return info.isVip;
+      }
+    } catch (_) {}
+    return false;
   }
 
   // ---------------------------------------------------------------------------
@@ -571,8 +601,9 @@ class QuarkDriveEngine {
       }
     }
 
-    // Fetch lossless 4K original URL and CDN transcoded qualities concurrently
-    // so users get accelerated 4K original playback plus instant quality switching.
+    // Fetch lossless 4K original URL, CDN transcoded qualities, and cached VIP
+    // tier concurrently so non-VIP accounts automatically enter high-concurrency
+    // small-chunk boost mode with zero extra startup latency.
     final results = await Future.wait<Object?>([
       _fetchDownloadUrl(
         savedFid: savedFid,
@@ -585,37 +616,43 @@ class QuarkDriveEngine {
         cookie: activeCookie,
         onSetCookies: absorbSetCookies,
       ),
+      _resolveIsVipCached(activeCookie),
     ]);
     final direct = results[0] as PlayableStream?;
     final transcodedVariants =
         (results[1] as List<StreamVariant>?) ?? const <StreamVariant>[];
+    final isVip = (results[2] as bool?) ?? false;
 
     if (direct != null) {
-      final useProxy = !LocalStreamProxy.isPlaylistUrl(direct.url);
+      final useProxy = true;
       final variants = <StreamVariant>[
         StreamVariant(
           label: direct.qualityLabel.isNotEmpty ? direct.qualityLabel : '4K 原画',
           url: direct.url,
           headers: direct.headers,
           useLocalProxy: useProxy,
+          isVip: isVip,
         ),
-        ...transcodedVariants,
+        ...transcodedVariants.map((v) => v.copyWith(isVip: isVip)),
       ];
       return direct.copyWith(
         useLocalProxy: useProxy,
         variants: variants,
+        isVip: isVip,
       );
     }
 
     if (transcodedVariants.isNotEmpty) {
-      final primary = transcodedVariants.first;
+      final enriched = transcodedVariants.map((v) => v.copyWith(isVip: isVip)).toList();
+      final primary = enriched.first;
       return PlayableStream(
         url: primary.url,
         headers: primary.headers,
         title: fileName,
         qualityLabel: primary.label,
-        variants: transcodedVariants,
+        variants: enriched,
         useLocalProxy: primary.useLocalProxy,
+        isVip: isVip,
       );
     }
 
@@ -1003,7 +1040,7 @@ class QuarkDriveEngine {
                 label: labels[target] ?? target.toUpperCase(),
                 url: url,
                 headers: headers,
-                useLocalProxy: !LocalStreamProxy.isPlaylistUrl(url),
+                useLocalProxy: true,
               ),
             );
             break;
