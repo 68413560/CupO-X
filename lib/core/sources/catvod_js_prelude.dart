@@ -3251,13 +3251,24 @@ const String kCatVodJsPrelude = r'''
     'buffer': { default: { Buffer: CompatBuffer }, Buffer: CompatBuffer }
   };
 
-  // Module registry for bundled relative ESM modules
+  // Module registry for bundled relative ESM / CJS modules
   global.__cupoModules = global.__cupoModules || {};
   global.__cupoRequire = function (id) {
     if (global.__cupoModules[id]) return global.__cupoModules[id];
     if (global.__cupoBuiltins[id]) return global.__cupoBuiltins[id];
     return {};
   };
+
+  // Pure-ES2018 CJS & CatVodNode hook fallbacks for mobile JSC / Android WebView
+  if (typeof global.require !== 'function') {
+    global.require = global.__cupoRequire;
+  }
+  if (typeof global.catDartServerPort !== 'function') {
+    global.catDartServerPort = function () { return 0; };
+  }
+  if (typeof global.messageToDart !== 'function') {
+    global.messageToDart = async function () { return null; };
+  }
 
   // Async evaluation envelope used by iOS JSC / macOS JSC / Android WebView
   global.__cupoRunAsync = function (callId, asyncFn) {

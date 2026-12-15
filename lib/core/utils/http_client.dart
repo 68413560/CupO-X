@@ -60,6 +60,46 @@ class HttpClient {
 
   Dio get dio => _dio;
 
+  /// Strips embedded `user:pass@` from [rawUrl] so Dart `Dio`/`HttpClient`/DoH
+  /// sockets never drop credentials on first request, and returns the
+  /// corresponding `Authorization: Basic <base64>` header when absent.
+  static ({String cleanUrl, Map<String, String> authHeaders}) extractBasicAuth(
+    String rawUrl, {
+    Map<String, String>? existingHeaders,
+  }) {
+    final trimmed = rawUrl.trim();
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.userInfo.isEmpty) {
+      return (cleanUrl: trimmed, authHeaders: const {});
+    }
+    final cleanUri = uri.replace(userInfo: '');
+    final hasAuth = existingHeaders?.keys.any(
+          (k) => k.toLowerCase() == 'authorization',
+        ) ??
+        false;
+    if (hasAuth) {
+      return (cleanUrl: cleanUri.toString(), authHeaders: const {});
+    }
+    String decodedInfo;
+    try {
+      decodedInfo = Uri.decodeComponent(uri.userInfo);
+    } catch (_) {
+      decodedInfo = uri.userInfo;
+    }
+    final token = base64Encode(utf8.encode(decodedInfo));
+    return (
+      cleanUrl: cleanUri.toString(),
+      authHeaders: {'Authorization': 'Basic $token'},
+    );
+  }
+
+  /// Removes `user:pass@` from [rawUrl] for safe logging / UI display.
+  static String stripUserInfoForDisplay(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || uri.userInfo.isEmpty) return rawUrl.trim();
+    return uri.replace(userInfo: '').toString();
+  }
+
   Future<Response<String>> getResponse(
     String url, {
     Map<String, dynamic>? queryParameters,
@@ -69,12 +109,14 @@ class HttpClient {
     bool followRedirects = true,
     bool Function(int?)? validateStatus,
   }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
     final mergedHeaders = <String, dynamic>{
       'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
       ...?headers,
     };
     return _dio.get<String>(
-      url,
+      auth.cleanUrl,
       queryParameters: queryParameters,
       options: Options(
         headers: mergedHeaders,
@@ -113,12 +155,14 @@ class HttpClient {
     Duration? receiveTimeout,
     bool followRedirects = true,
   }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
     final mergedHeaders = <String, dynamic>{
       'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
       ...?headers,
     };
     final response = await _dio.get<List<int>>(
-      url,
+      auth.cleanUrl,
       queryParameters: queryParameters,
       options: Options(
         headers: mergedHeaders,
@@ -213,9 +257,13 @@ class HttpClient {
     Duration? receiveTimeout,
     bool forceBypass = false,
   }) {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
+    final mergedHeaders = auth.authHeaders.isEmpty
+        ? headers
+        : <String, String>{...auth.authHeaders, ...?headers};
     return dohResolver.getTextWithBypass(
-      url,
-      headers: headers,
+      auth.cleanUrl,
+      headers: mergedHeaders,
       receiveTimeout: receiveTimeout,
       forceBypass: forceBypass,
     );
@@ -249,8 +297,10 @@ class HttpClient {
     Duration? receiveTimeout,
     bool Function(int?)? validateStatus,
   }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
     final mergedHeaders = <String, dynamic>{
       'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
       ...?headers,
     };
     final body = (contentType == Headers.jsonContentType &&
@@ -259,7 +309,7 @@ class HttpClient {
         ? jsonEncode(data)
         : data;
     return _dio.post<String>(
-      url,
+      auth.cleanUrl,
       data: body,
       queryParameters: queryParameters,
       options: Options(

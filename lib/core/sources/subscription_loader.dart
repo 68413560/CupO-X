@@ -1,18 +1,27 @@
 import 'dart:convert';
 
+import 'package:dio/dio.dart';
+
 import '../models/site_config.dart';
 import '../utils/http_client.dart';
 import '../utils/json_comment_stripper.dart';
 import '../utils/title_cleaner.dart';
+import 'catpaw_bundle_host.dart';
 
-/// Parses user-supplied TVBox JSON subscriptions, single Apple CMS API URLs,
-/// or custom pan-directory HTML sites. Automatically filters and counts
-/// unsupported Android `.jar` (`type: 3` + `csp_*`) spiders without crashing.
+/// Parses user-supplied TVBox JSON subscriptions, CatVodNode / CatPawOpen
+/// `*.js.md5` & `index.js` aggregate server bundles, single `.js` spiders,
+/// single Apple CMS API URLs, or custom pan-directory HTML sites.
+/// Automatically filters and counts unsupported Android `.jar` (`type: 3` +
+/// `csp_*`) spiders without crashing.
 class SubscriptionLoader {
-  SubscriptionLoader({HttpClient? httpClient})
-      : _http = httpClient ?? HttpClient();
+  SubscriptionLoader({
+    HttpClient? httpClient,
+    CatPawBundleHost? catPawHost,
+  })  : _http = httpClient ?? HttpClient(),
+        _catPawHost = catPawHost ?? CatPawBundleHost.shared;
 
   final HttpClient _http;
+  final CatPawBundleHost _catPawHost;
 
   Future<SubscriptionImportResult> loadFromUrl(
     String rawUrl, {
@@ -34,12 +43,23 @@ class SubscriptionLoader {
 
     final uri = Uri.tryParse(url);
     if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) {
-      throw FormatException('无效的订阅或站源地址: $url');
+      throw FormatException('无效的订阅或站源地址: ${HttpClient.stripUserInfoForDisplay(url)}');
     }
 
-    // Direct CatVodOpen / TVBox `.js` spider URL heuristic.
+    // CatVodNode / CatPawOpen `*.js.md5` community bundle manifest:
+    // fetch MD5 hash (verifying Basic Auth if present), map to sibling `.js`,
+    // and enumerate all `/config` sites automatically.
+    if (CatPawBundleHost.isJsMd5Url(url)) {
+      return _loadJsMd5Bundle(url);
+    }
+
+    // Direct CatVodOpen / TVBox `.js` spider or `index.js` aggregate bundle URL.
     final lowerUrl = url.toLowerCase();
     if (_isJsPath(url)) {
+      if (CatPawBundleHost.isLikelyBundleEntryFilename(url)) {
+        final maybeBundle = await _tryLoadJsAggregateBundle(url);
+        if (maybeBundle != null) return maybeBundle;
+      }
       final seg = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : uri.host;
       final cleanName = TitleCleaner.cleanSiteName(
         seg.replaceFirst(RegExp(r'\.m?js$', caseSensitive: false), ''),
@@ -67,7 +87,15 @@ class SubscriptionLoader {
       return SubscriptionImportResult(sites: [site]);
     }
 
-    final rawText = await _http.getText(url);
+    final String rawText;
+    try {
+      rawText = await _http.getText(url);
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
+      }
+      rethrow;
+    }
     final trimmed = rawText.trimLeft();
 
     // If the URL returned an XML CMS feed directly.
@@ -148,11 +176,121 @@ class SubscriptionLoader {
     return parseSubscriptionText(rawText, baseUrl: url);
   }
 
+  Future<SubscriptionImportResult> _loadJsMd5Bundle(String md5Url) async {
+    String md5Text = '';
+    try {
+      md5Text = (await _http.getText(
+        md5Url,
+        receiveTimeout: const Duration(seconds: 15),
+      ))
+          .trim();
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
+      }
+      // Some mirrors omit/block `.md5` while serving `.js`; still attempt sibling `.js`.
+    } catch (_) {
+      // Fall through to sibling `.js`.
+    }
+
+    final jsUrl = CatPawBundleHost.stripMd5Suffix(md5Url);
+    final expectedMd5 = RegExp(r'^[0-9a-fA-F]{16,64}$').hasMatch(md5Text)
+        ? md5Text.toLowerCase()
+        : '';
+
+    final String jsSource;
+    try {
+      jsSource = await _http.getText(
+        jsUrl,
+        receiveTimeout: const Duration(seconds: 60),
+      );
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
+      }
+      rethrow;
+    }
+
+    if (CatPawBundleHost.looksLikeCatPawNodeBundle(jsSource)) {
+      final configJson = await _catPawHost.fetchConfigJson(
+        jsUrl,
+        expectedMd5: expectedMd5,
+        prefetchedJsSource: jsSource,
+      );
+      final parsed = parseSubscriptionText(
+        configJson,
+        baseUrl: jsUrl,
+        catPawBundleUrl: jsUrl,
+      );
+      return SubscriptionImportResult(
+        sites: parsed.sites,
+        lives: parsed.lives,
+        skippedJarCount: parsed.skippedJarCount,
+        warnings: [
+          '已识别 CatVodNode 聚合包（${HttpClient.stripUserInfoForDisplay(jsUrl)}），加载 ${parsed.sites.length} 个站源',
+          ...parsed.warnings,
+        ],
+      );
+    }
+
+    // Fallback: `.js.md5` points to a single CatVodOpen `.js` spider.
+    final uri = Uri.parse(jsUrl);
+    final seg = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : uri.host;
+    final cleanName = TitleCleaner.cleanSiteName(
+      seg.replaceFirst(RegExp(r'\.m?js$', caseSensitive: false), ''),
+    );
+    return SubscriptionImportResult(
+      sites: [
+        SiteConfig(
+          key: _makeSiteKey(cleanName.isNotEmpty ? cleanName : uri.host, 0),
+          name: cleanName.isNotEmpty ? cleanName : uri.host,
+          type: SiteType.catvodJs,
+          apiUrl: jsUrl,
+        ),
+      ],
+    );
+  }
+
+  Future<SubscriptionImportResult?> _tryLoadJsAggregateBundle(
+    String jsUrl,
+  ) async {
+    String jsSource;
+    try {
+      jsSource = await _http.getText(
+        jsUrl,
+        receiveTimeout: const Duration(seconds: 45),
+      );
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
+
+    if (!CatPawBundleHost.looksLikeCatPawNodeBundle(jsSource)) {
+      return null;
+    }
+
+    final configJson = await _catPawHost.fetchConfigJson(
+      jsUrl,
+      prefetchedJsSource: jsSource,
+    );
+    return parseSubscriptionText(
+      configJson,
+      baseUrl: jsUrl,
+      catPawBundleUrl: jsUrl,
+    );
+  }
+
   /// Pure offline parser for TVBox / CupO-X subscription text (handles comments,
-  /// BOM, Base64 wrapping, `.jar` filtering, and `lives` extraction).
+  /// BOM, Base64 wrapping, `.jar` filtering, CatPawNode `/spider/*` routing,
+  /// and `lives` extraction).
   SubscriptionImportResult parseSubscriptionText(
     String rawText, {
     String? baseUrl,
+    String? catPawBundleUrl,
   }) {
     final cleaned = JsonCommentStripper.decodeSubscriptionPayload(rawText);
     if (cleaned.isEmpty) {
@@ -213,7 +351,11 @@ class SubscriptionLoader {
         var ext = _stringifyExt(item['ext']);
         final jarField = (item['jar'] ?? '').toString().trim();
 
-        final isJsSite = _isCatvodJsSite(rawType, api, ext);
+        final isCatPawRoute = catPawBundleUrl != null &&
+            catPawBundleUrl.isNotEmpty &&
+            api.startsWith('/spider/');
+
+        final isJsSite = isCatPawRoute || _isCatvodJsSite(rawType, api, ext);
         if (!isJsSite && _isUnsupportedAndroidJarSite(rawType, api, jarField)) {
           skippedJarCount++;
           continue;
@@ -227,7 +369,10 @@ class SubscriptionLoader {
         }
 
         String resolvedApi;
-        if (siteType == SiteType.catvodJs) {
+        if (isCatPawRoute) {
+          resolvedApi =
+              CatPawBundleHost.buildBundleSiteUrl(catPawBundleUrl, api);
+        } else if (siteType == SiteType.catvodJs) {
           if (_isJsPath(api)) {
             resolvedApi = _resolveRelativeUrl(baseUrl, api);
             if (_isJsPath(ext) || _looksLikeRelativePath(ext)) {

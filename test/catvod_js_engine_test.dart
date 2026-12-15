@@ -10,9 +10,11 @@ import 'package:cupo_x/core/cloud/quark_drive.dart';
 import 'package:cupo_x/core/models/playback_models.dart';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/models/vod_item.dart';
+import 'package:cupo_x/core/sources/catpaw_bundle_host.dart';
 import 'package:cupo_x/core/sources/catvod_dart_fallback.dart';
 import 'package:cupo_x/core/sources/catvod_js_engine.dart';
 import 'package:cupo_x/core/sources/catvod_js_prelude.dart';
+import 'package:cupo_x/core/utils/http_client.dart' as cupo_http;
 import 'package:cupo_x/core/sources/lan_push_server.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/sources/subscription_loader.dart';
@@ -1503,6 +1505,208 @@ export function __jsEvalReturn() { return { init, home }; }
       } finally {
         await engine.dispose();
         await server.close(force: true);
+      }
+    });
+  });
+
+  group('v1.0.23 CatVodNode index.js.md5 Aggregate Bundle & Basic Auth', () {
+    HttpOverrides? prevOverrides;
+
+    setUp(() {
+      prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+    });
+
+    tearDown(() {
+      HttpOverrides.global = prevOverrides;
+    });
+
+    test('HttpClient.extractBasicAuth converts user:pass@ to Basic Authorization & redacts display URL', () {
+      final parsed = cupo_http.HttpClient.extractBasicAuth(
+        'https://alice:s3cr3t@demo.example.invalid/cat/index.js.md5?v=1',
+      );
+      expect(parsed.cleanUrl, 'https://demo.example.invalid/cat/index.js.md5?v=1');
+      expect(
+        parsed.authHeaders['Authorization'],
+        'Basic ${base64Encode(utf8.encode('alice:s3cr3t'))}',
+      );
+      expect(
+        cupo_http.HttpClient.stripUserInfoForDisplay(
+          'https://alice:s3cr3t@demo.example.invalid/cat/index.js.md5',
+        ),
+        'https://demo.example.invalid/cat/index.js.md5',
+      );
+      expect(CatPawBundleHost.isJsMd5Url('https://demo.example.invalid/index.js.md5'), isTrue);
+      expect(
+        CatPawBundleHost.stripMd5Suffix('https://alice:s3cr3t@demo.example.invalid/cat/index.js.md5'),
+        'https://alice:s3cr3t@demo.example.invalid/cat/index.js',
+      );
+    });
+
+    test('imports Basic-Auth *.js.md5 CatVodNode bundle, enumerates /config sites & runs 6-step lifecycle + 401 guard', () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      final expectedAuth = 'Basic ${base64Encode(utf8.encode('demoUser:demoPass'))}';
+      final authSeenPaths = <String>[];
+
+      // Synthetic CatVodNode CJS Fastify-style aggregate bundle (0 external deps)
+      const syntheticBundleJs = r'''
+'use strict';
+module.exports = {
+  async start(cfg) {
+    const brand = (cfg && cfg.brand) || 'MockCatPaw';
+    const srv = globalThis.catServerFactory((req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        let body = {};
+        try {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          if (raw) body = JSON.parse(raw);
+        } catch (_) {}
+        res.setHeader('Content-Type', 'application/json; charset=utf-8');
+        if (req.method === 'GET' && req.url === '/config') {
+          res.end(JSON.stringify({
+            video: {
+              sites: [
+                { key: 'nodejs_demo_vod', name: brand + '测试站', type: 3, api: '/spider/demo_vod/3', searchable: 1, quickSearch: 1 },
+                { key: 'nodejs_demo_2', name: brand + '二号站', type: 3, api: '/spider/demo_2/3', searchable: 1, quickSearch: 0 }
+              ]
+            }
+          }));
+          return;
+        }
+        if (req.url === '/spider/demo_vod/3/init') {
+          res.end(JSON.stringify({ ok: true }));
+          return;
+        }
+        if (req.url === '/spider/demo_vod/3/home') {
+          res.end(JSON.stringify({
+            class: [{ type_id: 'movie', type_name: '电影' }],
+            list: [{ vod_id: 'm100', vod_name: '测试影片', vod_pic: 'https://img.example.invalid/p.jpg', vod_remarks: '4K' }]
+          }));
+          return;
+        }
+        if (req.url === '/spider/demo_vod/3/category') {
+          res.end(JSON.stringify({
+            list: [{ vod_id: 'm200', vod_name: '分类影片_' + body.id + '_p' + body.page, vod_pic: '', vod_remarks: 'HD' }]
+          }));
+          return;
+        }
+        if (req.url === '/spider/demo_vod/3/search') {
+          res.end(JSON.stringify({
+            list: [{ vod_id: 's300', vod_name: '搜索命中:' + body.wd, vod_pic: '', vod_remarks: '1080P' }]
+          }));
+          return;
+        }
+        if (req.url === '/spider/demo_vod/3/detail') {
+          res.end(JSON.stringify({
+            list: [{ vod_id: body.id, vod_play_from: '极速线路', vod_play_url: '第1集$ep_777' }]
+          }));
+          return;
+        }
+        if (req.url === '/spider/demo_vod/3/play') {
+          res.end(JSON.stringify({ parse: 0, url: '/proxy/stream/' + body.id + '.m3u8' }));
+          return;
+        }
+        res.statusCode = 404;
+        res.end('{}');
+      });
+    });
+    await new Promise((resolve) => srv.listen(9988, '127.0.0.1', resolve));
+    return srv;
+  }
+};
+''';
+
+      server.listen((req) async {
+        final authHeader = req.headers.value(HttpHeaders.authorizationHeader);
+        if (authHeader != expectedAuth) {
+          req.response.statusCode = HttpStatus.unauthorized;
+          req.response.write('Invalid credentials');
+          await req.response.close();
+          return;
+        }
+        authSeenPaths.add(req.uri.path);
+        if (req.uri.path == '/cat/index.js.md5') {
+          req.response.write('abcdef0123456789abcdef0123456789');
+        } else if (req.uri.path == '/cat/index.js') {
+          req.response.headers.contentType =
+              ContentType('application', 'javascript', charset: 'utf-8');
+          req.response.write(syntheticBundleJs);
+        } else if (req.uri.path == '/cat/index.config.js') {
+          req.response.headers.contentType =
+              ContentType('application', 'javascript', charset: 'utf-8');
+          req.response.write('module.exports = { brand: "合成聚合" };');
+        } else {
+          req.response.statusCode = HttpStatus.notFound;
+        }
+        await req.response.close();
+      });
+
+      final tempCache = await Directory.systemTemp.createTemp('cupox_catpaw_test_');
+      final host = CatPawBundleHost(cacheRoot: tempCache);
+      final loader = SubscriptionLoader(catPawHost: host);
+      final engine = CatVodJsEngine(
+        runtimeMode: CatVodJsRuntimeMode.hostProcess,
+        catPawHost: host,
+      );
+
+      try {
+        // 1. Wrong Basic Auth credentials -> clear Chinese 401 message
+        await expectLater(
+          loader.loadFromUrl(
+            'http://wrong:pass@127.0.0.1:${server.port}/cat/index.js.md5',
+          ),
+          throwsA(
+            isA<FormatException>().having(
+              (e) => e.message,
+              'message',
+              contains('HTTP 401'),
+            ),
+          ),
+        );
+
+        // 2. Valid Basic Auth `*.js.md5` -> auto-maps to sibling `index.js` + `index.config.js`
+        final imported = await loader.loadFromUrl(
+          'http://demoUser:demoPass@127.0.0.1:${server.port}/cat/index.js.md5',
+        );
+        expect(authSeenPaths, containsAll(['/cat/index.js.md5', '/cat/index.js', '/cat/index.config.js']));
+        expect(imported.sites, hasLength(2));
+        final site = imported.sites.first;
+        expect(site.type, SiteType.catvodJs);
+        expect(site.name, '合成聚合测试站');
+        expect(CatPawBundleHost.isCatPawBundleSiteUrl(site.apiUrl), isTrue);
+
+        // 3. Full 6-step lifecycle through CatVodJsEngine
+        final home = await engine.fetchHome(site);
+        expect(home.categories, hasLength(1));
+        expect(home.items.single.title, '测试影片');
+
+        final catItems = await engine.fetchCategory(site, 'movie', page: 2);
+        expect(catItems.single.title, '分类影片_movie_p2');
+
+        final searchItems = await engine.search(site, '星际');
+        expect(searchItems.single.title, '搜索命中:星际');
+
+        final detail = await engine.fetchDetail(site, 'm100', fallbackTitle: '测试影片');
+        expect(detail, isNotNull);
+        expect(detail!.title, '测试影片');
+        expect(detail.playSources.single.episodes.single.url, 'ep_777');
+
+        final play = await engine.resolvePlay(site, flag: '极速线路', id: 'ep_777');
+        expect(play.url, matches(RegExp(r'^http://127\.0\.0\.1:\d+/proxy/stream/ep_777\.m3u8$')));
+
+        // 4. Direct `index.js` URL (without `.md5`) also enumerates all sites
+        final directImport = await loader.loadFromUrl(
+          'http://demoUser:demoPass@127.0.0.1:${server.port}/cat/index.js',
+        );
+        expect(directImport.sites, hasLength(2));
+      } finally {
+        await engine.dispose();
+        await server.close(force: true);
+        if (tempCache.existsSync()) {
+          await tempCache.delete(recursive: true);
+        }
       }
     });
   });

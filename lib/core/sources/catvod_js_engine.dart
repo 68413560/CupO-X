@@ -16,6 +16,7 @@ import '../utils/gbk_decoder.dart';
 import '../utils/http_client.dart' as cupo_http;
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
+import 'catpaw_bundle_host.dart';
 import 'catvod_dart_fallback.dart';
 import 'catvod_js_prelude.dart';
 import 'cms_source_engine.dart';
@@ -78,8 +79,11 @@ class CatVodJsEngine {
     this.runtimeMode = CatVodJsRuntimeMode.auto,
     MethodChannel? channel,
     this.nodeRpcTimeout = const Duration(seconds: 30),
+    CatPawBundleHost? catPawHost,
   })  : _http = httpClient ?? cupo_http.HttpClient(),
-        _channel = channel ?? const MethodChannel(kChannelName);
+        _channel = channel ?? const MethodChannel(kChannelName),
+        _catPawHost = catPawHost ?? CatPawBundleHost.shared,
+        _ownsCatPawHost = catPawHost != null;
 
   static const String kChannelName = 'com.cupo.x/js_runtime';
   static const int maxImportDepth = 8;
@@ -89,6 +93,9 @@ class CatVodJsEngine {
   final CatVodJsRuntimeMode runtimeMode;
   final MethodChannel _channel;
   final Duration nodeRpcTimeout;
+  final CatPawBundleHost _catPawHost;
+  final bool _ownsCatPawHost;
+  final Set<String> _initializedCatPawSites = {};
 
   final Map<String, String> _moduleSourceCache = {};
   final Map<String, String> _localStore = {};
@@ -134,6 +141,7 @@ class CatVodJsEngine {
   Future<void> clearCache() async {
     _moduleSourceCache.clear();
     _categoryFiltersCache.clear();
+    _initializedCatPawSites.clear();
     final oldSessions = _sessions.values.toList();
     _sessions.clear();
     final drv = _driver;
@@ -154,6 +162,32 @@ class CatVodJsEngine {
     if (drv != null) {
       await drv.dispose();
     }
+    if (_ownsCatPawHost) {
+      await _catPawHost.dispose();
+    }
+  }
+
+  Future<void> _ensureCatPawSiteInitialized(
+    SiteConfig site,
+    ({String bundleUrl, String spiderPath}) bundleSite,
+  ) async {
+    final initKey = '${bundleSite.bundleUrl}|${bundleSite.spiderPath}|${site.ext}';
+    if (_initializedCatPawSites.contains(initKey)) return;
+    dynamic extBody = const <String, dynamic>{};
+    final trimmed = site.ext.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        final dec = jsonDecode(trimmed);
+        if (dec is Map) extBody = Map<String, dynamic>.from(dec);
+      } catch (_) {}
+    }
+    await _catPawHost.callSpider(
+      bundleUrl: bundleSite.bundleUrl,
+      spiderPath: bundleSite.spiderPath,
+      action: 'init',
+      body: extBody is Map<String, dynamic> ? extBody : const <String, dynamic>{},
+    );
+    _initializedCatPawSites.add(initKey);
   }
 
   // ---------------------------------------------------------------------------
@@ -163,14 +197,31 @@ class CatVodJsEngine {
   /// Ensures the spider script + relative ESM imports are bundled, evaluated,
   /// and `init(ext)` has completed for [site].
   Future<void> ensureInitialized(SiteConfig site) async {
+    final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
+    if (bundleSite != null) {
+      await _ensureCatPawSiteInitialized(site, bundleSite);
+      return;
+    }
     await _getOrInitSession(site);
   }
 
   /// Calls `home(true)` and automatically falls back to `homeVod()` when
   /// `home()` returns categories without an inline video list.
   Future<HomePageData> fetchHome(SiteConfig site) async {
-    final session = await _getOrInitSession(site);
-    final rawHome = await _callSpider(session, 'home', const [true]);
+    final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
+    final dynamic rawHome;
+    if (bundleSite != null) {
+      await _ensureCatPawSiteInitialized(site, bundleSite);
+      rawHome = await _catPawHost.callSpider(
+        bundleUrl: bundleSite.bundleUrl,
+        spiderPath: bundleSite.spiderPath,
+        action: 'home',
+        body: const {'filter': true},
+      );
+    } else {
+      final session = await _getOrInitSession(site);
+      rawHome = await _callSpider(session, 'home', const [true]);
+    }
     final homeMap = _decodeSpiderMap(rawHome);
 
     final categories = <VodCategory>[];
@@ -203,7 +254,18 @@ class CatVodJsEngine {
     var items = _parseVodList(homeMap['list'], site);
     if (items.isEmpty) {
       try {
-        final rawHomeVod = await _callSpider(session, 'homeVod', const []);
+        final dynamic rawHomeVod;
+        if (bundleSite != null) {
+          rawHomeVod = await _catPawHost.callSpider(
+            bundleUrl: bundleSite.bundleUrl,
+            spiderPath: bundleSite.spiderPath,
+            action: 'homeVod',
+            body: const {},
+          );
+        } else {
+          final session = await _getOrInitSession(site);
+          rawHomeVod = await _callSpider(session, 'homeVod', const []);
+        }
         final homeVodMap = _decodeSpiderMap(rawHomeVod);
         items = _parseVodList(homeVodMap['list'], site);
       } catch (_) {
@@ -216,8 +278,20 @@ class CatVodJsEngine {
 
   /// Explicitly calls `homeVod()`.
   Future<List<VodItem>> fetchHomeVod(SiteConfig site) async {
-    final session = await _getOrInitSession(site);
-    final raw = await _callSpider(session, 'homeVod', const []);
+    final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
+    final dynamic raw;
+    if (bundleSite != null) {
+      await _ensureCatPawSiteInitialized(site, bundleSite);
+      raw = await _catPawHost.callSpider(
+        bundleUrl: bundleSite.bundleUrl,
+        spiderPath: bundleSite.spiderPath,
+        action: 'homeVod',
+        body: const {},
+      );
+    } else {
+      final session = await _getOrInitSession(site);
+      raw = await _callSpider(session, 'homeVod', const []);
+    }
     final map = _decodeSpiderMap(raw);
     return _parseVodList(map['list'], site);
   }
@@ -229,18 +303,35 @@ class CatVodJsEngine {
     int page = 1,
     BrowseFilterSelection? filters,
   }) async {
-    final session = await _getOrInitSession(site);
     final extend = <String, String>{
       if (filters?.sortBy.isNotEmpty == true) 'by': filters!.sortBy,
       if (filters?.genreClass.isNotEmpty == true) 'class': filters!.genreClass,
       if (filters?.area.isNotEmpty == true) 'area': filters!.area,
       if (filters?.year.isNotEmpty == true) 'year': filters!.year,
     };
-    final raw = await _callSpider(
-      session,
-      'category',
-      [typeId, '$page', extend.isNotEmpty, extend],
-    );
+    final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
+    final dynamic raw;
+    if (bundleSite != null) {
+      await _ensureCatPawSiteInitialized(site, bundleSite);
+      raw = await _catPawHost.callSpider(
+        bundleUrl: bundleSite.bundleUrl,
+        spiderPath: bundleSite.spiderPath,
+        action: 'category',
+        body: {
+          'id': typeId,
+          'page': '$page',
+          'filter': extend.isNotEmpty,
+          'filters': extend,
+        },
+      );
+    } else {
+      final session = await _getOrInitSession(site);
+      raw = await _callSpider(
+        session,
+        'category',
+        [typeId, '$page', extend.isNotEmpty, extend],
+      );
+    }
     final map = _decodeSpiderMap(raw);
     return _parseVodList(map['list'], site);
   }
@@ -254,8 +345,20 @@ class CatVodJsEngine {
   }) async {
     if (vodId.trim().isEmpty) return null;
     try {
-      final session = await _getOrInitSession(site);
-      final raw = await _callSpider(session, 'detail', [vodId]);
+      final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
+      final dynamic raw;
+      if (bundleSite != null) {
+        await _ensureCatPawSiteInitialized(site, bundleSite);
+        raw = await _catPawHost.callSpider(
+          bundleUrl: bundleSite.bundleUrl,
+          spiderPath: bundleSite.spiderPath,
+          action: 'detail',
+          body: {'id': vodId},
+        );
+      } else {
+        final session = await _getOrInitSession(site);
+        raw = await _callSpider(session, 'detail', [vodId]);
+      }
       final map = _decodeSpiderMap(raw);
       final items = _parseVodList(
         map['list'],
@@ -300,8 +403,20 @@ class CatVodJsEngine {
     final kw = keyword.trim();
     if (kw.isEmpty) return const [];
     try {
-      final session = await _getOrInitSession(site);
-      final raw = await _callSpider(session, 'search', [kw, quick, '$page']);
+      final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
+      final dynamic raw;
+      if (bundleSite != null) {
+        await _ensureCatPawSiteInitialized(site, bundleSite);
+        raw = await _catPawHost.callSpider(
+          bundleUrl: bundleSite.bundleUrl,
+          spiderPath: bundleSite.spiderPath,
+          action: 'search',
+          body: {'wd': kw, 'quick': quick, 'page': '$page'},
+        );
+      } else {
+        final session = await _getOrInitSession(site);
+        raw = await _callSpider(session, 'search', [kw, quick, '$page']);
+      }
       final map = _decodeSpiderMap(raw);
       return _parseVodList(map['list'], site);
     } catch (e) {
@@ -319,13 +434,36 @@ class CatVodJsEngine {
     List<String> flags = const [],
   }) async {
     try {
-      final session = await _getOrInitSession(site);
-      final raw = await _callSpider(session, 'play', [flag, id, flags]);
+      final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
+      final dynamic raw;
+      if (bundleSite != null) {
+        await _ensureCatPawSiteInitialized(site, bundleSite);
+        raw = await _catPawHost.callSpider(
+          bundleUrl: bundleSite.bundleUrl,
+          spiderPath: bundleSite.spiderPath,
+          action: 'play',
+          body: {'flag': flag, 'id': id, 'flags': flags},
+        );
+      } else {
+        final session = await _getOrInitSession(site);
+        raw = await _callSpider(session, 'play', [flag, id, flags]);
+      }
       final map = _decodeSpiderMap(raw);
 
       final headers = _extractHeadersMap(map['header'] ?? map['headers']);
       final parseFlag = _asInt(map['parse']);
       final jxFlag = _asInt(map['jx']);
+
+      String normalizeCandidate(String rawCandidate) {
+        final unwrapped = CmsSourceEngine.unwrapPushUrl(rawCandidate);
+        if (bundleSite != null) {
+          return _catPawHost.resolveLocalPlayUrl(
+            bundleSite.bundleUrl,
+            unwrapped,
+          );
+        }
+        return unwrapped;
+      }
 
       final rawUrl = map['url'];
       var primaryUrl = '';
@@ -335,8 +473,7 @@ class CatVodJsEngine {
         // CatVodOpen multi-quality array: ["4K", "https://...", "1080P", "https://..."]
         for (var i = 0; i + 1 < rawUrl.length; i += 2) {
           final label = rawUrl[i].toString().trim();
-          final candidate =
-              CmsSourceEngine.unwrapPushUrl(rawUrl[i + 1].toString());
+          final candidate = normalizeCandidate(rawUrl[i + 1].toString());
           if (candidate.isEmpty) continue;
           if (primaryUrl.isEmpty) primaryUrl = candidate;
           variants.add(
@@ -348,10 +485,10 @@ class CatVodJsEngine {
           );
         }
         if (primaryUrl.isEmpty && rawUrl.isNotEmpty) {
-          primaryUrl = CmsSourceEngine.unwrapPushUrl(rawUrl.first.toString());
+          primaryUrl = normalizeCandidate(rawUrl.first.toString());
         }
       } else if (rawUrl != null) {
-        primaryUrl = CmsSourceEngine.unwrapPushUrl(rawUrl.toString());
+        primaryUrl = normalizeCandidate(rawUrl.toString());
       }
 
       if (primaryUrl.isEmpty) {
