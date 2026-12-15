@@ -923,7 +923,7 @@ class LanPushServer {
   <div class="card">
     <div id="panel-url" class="panel active">
       <h2>推送在线订阅 URL</h2>
-      <p class="desc">支持 TVBox JSON 订阅链接、单站 CMS 或网盘目录站地址，推送后设备自动导入并刷新首页。</p>
+      <p class="desc">支持 CatVodOpen 猫源 (.js / config.json)、TVBox JSON 订阅链接、单站 CMS 或网盘目录站地址，推送后设备自动导入并刷新首页。</p>
       <label for="subUrl">订阅地址 (http / https)</label>
       <input id="subUrl" type="text" placeholder="https://.../cupo_x_sources.json" autocomplete="off" />
       <button class="primary" onclick="pushData('subscription_url', document.getElementById('subUrl').value, this)">一键推送订阅</button>
@@ -958,7 +958,7 @@ class LanPushServer {
 
     <div id="panel-json" class="panel">
       <h2>粘贴 JSON 或上传本地 .json 文件</h2>
-      <p class="desc">可直接选择手机里的 <code>cupo_x_sources.json</code> 文件，或直接粘贴整段 JSON / Base64 订阅内容。</p>
+      <p class="desc">可直接选择手机里的 <code>cupo_x_sources.json</code> 或 CatVodOpen 配置，或直接粘贴整段 JSON / Base64 订阅内容。</p>
       <div class="file-row">
         <label class="file-btn" style="margin:0;">
           选择本地 .json 文件

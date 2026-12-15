@@ -1,7 +1,8 @@
 enum SiteType {
   cmsJson,
   cmsXml,
-  panHtml;
+  panHtml,
+  catvodJs;
 
   String toJsonValue() => name;
 
@@ -11,6 +12,8 @@ enum SiteType {
         return SiteType.cmsXml;
       case 'panHtml':
         return SiteType.panHtml;
+      case 'catvodJs':
+        return SiteType.catvodJs;
       case 'cmsJson':
       default:
         return SiteType.cmsJson;
@@ -42,6 +45,7 @@ class SiteConfig {
   final bool enabled;
 
   bool get isPanSite => type == SiteType.panHtml;
+  bool get isCatvodJs => type == SiteType.catvodJs;
 
   SiteConfig copyWith({
     String? key,

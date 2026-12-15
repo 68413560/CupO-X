@@ -1,0 +1,696 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:cupo_x/core/cloud/local_stream_proxy.dart';
+import 'package:cupo_x/core/cloud/pan_resolver.dart';
+import 'package:cupo_x/core/cloud/quark_drive.dart';
+import 'package:cupo_x/core/models/playback_models.dart';
+import 'package:cupo_x/core/models/site_config.dart';
+import 'package:cupo_x/core/models/vod_item.dart';
+import 'package:cupo_x/core/sources/catvod_dart_fallback.dart';
+import 'package:cupo_x/core/sources/catvod_js_engine.dart';
+import 'package:cupo_x/core/sources/lan_push_server.dart';
+import 'package:cupo_x/core/sources/source_manager.dart';
+import 'package:cupo_x/core/sources/subscription_loader.dart';
+import 'package:cupo_x/core/storage/storage_service.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _StubQuarkDriveEngine extends QuarkDriveEngine {
+  bool expandCalled = false;
+  bool resolveCalled = false;
+  String? lastPwdId;
+
+  @override
+  Future<String> getShareStoken(
+    String pwdId, {
+    String passcode = '',
+    String cookie = '',
+  }) async {
+    expandCalled = true;
+    lastPwdId = pwdId;
+    return 'stub_stoken_$pwdId';
+  }
+
+  @override
+  Future<List<CloudShareFile>> listShareVideos(
+    String pwdId,
+    String stoken, {
+    String cookie = '',
+    String pdirFid = '0',
+    int depth = 0,
+  }) async {
+    return const [
+      CloudShareFile(
+        fid: 'fid_ep01',
+        fileName: '流浪地球2.4K.Remux.mkv',
+        shareFidToken: 'tok_ep01',
+        size: 1024 * 1024 * 500,
+      ),
+    ];
+  }
+
+  @override
+  Future<PlayableStream> resolveDirectStream({
+    required String pwdId,
+    required String fid,
+    required String shareFidToken,
+    required String fileName,
+    required String cookie,
+    String passcode = '',
+    String stoken = '',
+    Future<void> Function(String updatedCookie)? onCookieUpdated,
+  }) async {
+    resolveCalled = true;
+    lastPwdId = pwdId;
+    return const PlayableStream(
+      url: 'https://quark-cdn.example.com/4k/remux.mkv',
+      headers: {'Referer': 'https://pan.quark.cn/'},
+      title: '流浪地球2.4K.Remux.mkv',
+      qualityLabel: '4K 原画',
+      useLocalProxy: true,
+    );
+  }
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('CatVodOpen Subscription & Relative Path Resolution', () {
+    final loader = SubscriptionLoader();
+
+    test(
+      'parses CatVodOpen {"video":{"sites":[...]}} and resolves relative .js paths',
+      () {
+        const configJson = '''
+{
+  "video": {
+    "sites": [
+      {
+        "key": "cat_nodejs",
+        "name": "猫源测试站",
+        "type": 3,
+        "api": "./nodejs/test_spider.js",
+        "searchable": 1,
+        "quickSearch": 1,
+        "ext": "./ext/config.json"
+      },
+      {
+        "key": "cat_parent_rel",
+        "name": "上级目录猫源",
+        "type": 3,
+        "api": "../js/parent_spider.js"
+      },
+      {
+        "key": "cat_ext_js",
+        "name": "Ext指向JS",
+        "type": 3,
+        "api": "drpy_js",
+        "ext": "./spiders/ext_spider.js"
+      },
+      {
+        "key": "android_jar_only",
+        "name": "仅安卓JAR源",
+        "type": 3,
+        "api": "csp_AndroidOnly",
+        "jar": "./spider.jar"
+      }
+    ]
+  },
+  "lives": [
+    { "name": "央视高清", "url": "./live/tv.m3u" }
+  ]
+}
+''';
+
+        final res = loader.parseSubscriptionText(
+          configJson,
+          baseUrl: 'https://cat.example.com/repo/sub/config.json',
+        );
+
+        expect(res.skippedJarCount, 1);
+        expect(res.sites, hasLength(3));
+
+        expect(res.sites[0].key, 'cat_nodejs');
+        expect(res.sites[0].type, SiteType.catvodJs);
+        expect(
+          res.sites[0].apiUrl,
+          'https://cat.example.com/repo/sub/nodejs/test_spider.js',
+        );
+        expect(
+          res.sites[0].ext,
+          'https://cat.example.com/repo/sub/ext/config.json',
+        );
+
+        expect(res.sites[1].key, 'cat_parent_rel');
+        expect(res.sites[1].type, SiteType.catvodJs);
+        expect(
+          res.sites[1].apiUrl,
+          'https://cat.example.com/repo/js/parent_spider.js',
+        );
+
+        expect(res.sites[2].key, 'cat_ext_js');
+        expect(res.sites[2].type, SiteType.catvodJs);
+        expect(
+          res.sites[2].apiUrl,
+          'https://cat.example.com/repo/sub/spiders/ext_spider.js',
+        );
+
+        expect(res.lives, hasLength(1));
+        expect(res.lives.first.url, 'https://cat.example.com/repo/sub/live/tv.m3u');
+      },
+    );
+
+    test('parses TVBox top-level {"sites":[...]} JS spiders and LanPush JSON', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('cupox_catvod_sub_');
+      final storage = StorageService(supportDirectory: tmpDir);
+      await storage.init();
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+      try {
+        const tvboxJson = '''
+{
+  "sites": [
+    {
+      "key": "tvbox_js_1",
+      "name": "极速猫源",
+      "type": 3,
+      "api": "https://cdn.example.com/spiders/demo_open.js",
+      "ext": {"site": "https://demo.example.com"}
+    }
+  ]
+}
+''';
+
+        final pushRes = await LanPushServer.applyPayloadToSourceManager(
+          manager,
+          const LanPushPayload(
+            type: LanPushType.subscriptionJson,
+            value: tvboxJson,
+          ),
+        );
+        expect(pushRes.ok, isTrue);
+        expect(pushRes.siteCount, 1);
+        expect(manager.sites.single.type, SiteType.catvodJs);
+        expect(
+          manager.sites.single.apiUrl,
+          'https://cdn.example.com/spiders/demo_open.js',
+        );
+      } finally {
+        await manager.catvodJsEngine.dispose();
+        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      }
+    });
+  });
+
+  group('CatVodCrypto & CatVodHtmlSelector', () {
+    test('matches standard MD5 / SHA1 / SHA256 vectors and AES CBC/ECB round-trip', () {
+      expect(CatVodCrypto.md5Hex('hello'), '5d41402abc4b2a76b9719d911017c592');
+      expect(
+        CatVodCrypto.sha1Hex('hello'),
+        'aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d',
+      );
+      expect(
+        CatVodCrypto.sha256Hex('hello'),
+        '2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824',
+      );
+
+      final key = utf8.encode('1234567890abcdef');
+      final iv = utf8.encode('abcdef1234567890');
+      const plain = 'https://cdn.example.com/hls/secret_4k.m3u8?token=xyz';
+
+      final encCbc = CatVodCrypto.aesEncrypt(utf8.encode(plain), key, iv: iv, mode: 'CBC');
+      final decCbc = utf8.decode(
+        CatVodCrypto.aesDecrypt(encCbc, key, iv: iv, mode: 'CBC'),
+      );
+      expect(decCbc, plain);
+
+      final encEcb = CatVodCrypto.aesEncrypt(utf8.encode(plain), key, mode: 'ECB');
+      final decEcb = utf8.decode(
+        CatVodCrypto.aesDecrypt(encEcb, key, mode: 'ECB'),
+      );
+      expect(decEcb, plain);
+    });
+
+    test('evaluates pdfa, pdfh, and pd with &&, ||, :eq(n), Text, Html, and relative URLs', () {
+      const html = '''
+<div class="grid">
+  <div class="card">
+    <a class="link" href="/vod/101.html" title="流浪地球2">
+      <img data-original="/img/wandering.jpg" src="/img/placeholder.png" />
+      <h3 class="title">流浪地球2<span class="badge">AD</span></h3>
+    </a>
+    <div class="meta"><span>4K</span><span>2023</span></div>
+  </div>
+  <div class="card">
+    <a class="link" href="/vod/102.html">
+      <img src="/img/threebody.jpg" />
+      <h3 class="title">三体</h3>
+    </a>
+    <div class="meta"><span>全30集</span><span>2023</span></div>
+  </div>
+</div>
+''';
+
+      final cards = CatVodHtmlSelector.pdfa(html, '.grid&&.card');
+      expect(cards, hasLength(2));
+      expect(CatVodHtmlSelector.pdfh(cards[0], '.title--span&&Text'), '流浪地球2');
+      expect(CatVodHtmlSelector.pdfh(cards[0], '.meta span:eq(1)&&Text'), '2023');
+      expect(CatVodHtmlSelector.pdfh(cards[1], '.meta span:eq(-1)&&Text'), '2023');
+      expect(
+        CatVodHtmlSelector.pd(cards[0], 'img&&data-original||src', 'https://vod.test/list/'),
+        'https://vod.test/img/wandering.jpg',
+      );
+      expect(
+        CatVodHtmlSelector.pd(cards[1], 'img&&data-original||src', 'https://vod.test/list/'),
+        'https://vod.test/img/threebody.jpg',
+      );
+      expect(
+        CatVodHtmlSelector.pdfh(cards[0], '.meta&&Html'),
+        contains('<span>4K</span>'),
+      );
+    });
+  });
+
+  group('CatVodJsEngine End-to-End 6-Step Lifecycle (Node & Pure-Dart Fallback)', () {
+    late HttpServer server;
+    late String baseUrl;
+    late String encryptedStreamB64;
+    HttpOverrides? prevOverrides;
+
+    const aesKey = 'cupox_aes_16key!';
+    const aesIv = 'cupox_aes_16_iv!';
+    const realStreamUrl = 'https://cdn.example.com/hls/wandering_4k.m3u8';
+
+    setUp(() async {
+      prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+      final cipherBytes = CatVodCrypto.aesEncrypt(
+        utf8.encode(realStreamUrl),
+        utf8.encode(aesKey),
+        iv: utf8.encode(aesIv),
+        mode: 'CBC',
+      );
+      encryptedStreamB64 = base64Encode(cipherBytes);
+
+      server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      baseUrl = 'http://127.0.0.1:${server.port}';
+
+      server.listen((req) async {
+        final path = req.uri.path;
+        final res = req.response;
+        res.headers.set('Cache-Control', 'no-store');
+
+        if (path == '/sub/config.json') {
+          res.headers.contentType = ContentType.json;
+          res.write(jsonEncode({
+            'video': {
+              'sites': [
+                {
+                  'key': 'cat_e2e',
+                  'name': '全链路猫源测试',
+                  'type': 3,
+                  'api': './nodejs/test_spider.js',
+                  'searchable': 1,
+                  'quickSearch': 1,
+                  'ext': baseUrl,
+                },
+              ],
+            },
+          }));
+        } else if (path == '/sub/nodejs/helper.js') {
+          res.headers.contentType = ContentType('application', 'javascript', charset: 'utf-8');
+          res.write('''
+export function formatRemarks(raw) {
+  return '[' + String(raw || '').trim() + ']';
+}
+
+export function decryptPlayUrl(cipherB64, keyStr, ivStr) {
+  const key = CryptoJS.enc.Utf8.parse(keyStr);
+  const iv = CryptoJS.enc.Utf8.parse(ivStr);
+  const decrypted = CryptoJS.AES.decrypt(cipherB64, key, {
+    iv: iv,
+    mode: CryptoJS.mode.CBC,
+    padding: CryptoJS.pad.Pkcs7
+  });
+  return decrypted.toString(CryptoJS.enc.Utf8);
+}
+''');
+        } else if (path == '/sub/nodejs/test_spider.js') {
+          res.headers.contentType = ContentType('application', 'javascript', charset: 'utf-8');
+          res.write('''
+import { formatRemarks, decryptPlayUrl } from './helper.js';
+
+let host = '';
+
+async function init(ext) {
+  host = String(ext || '');
+  local.set('cat_e2e', 'init_sig', md5X(host));
+}
+
+async function home(filter) {
+  return JSON.stringify({
+    class: [
+      { type_id: '1', type_name: '电影' },
+      { type_id: '2', type_name: '剧集' }
+    ],
+    filters: {
+      '1': [
+        {
+          key: 'area',
+          name: '地区',
+          value: [
+            { n: '全部', v: '' },
+            { n: '中国大陆', v: '中国大陆' },
+            { n: '美国', v: '美国' }
+          ]
+        }
+      ]
+    },
+    list: []
+  });
+}
+
+async function homeVod() {
+  const r = await req(host + '/index.html', { headers: { 'X-Spider': 'cat_e2e' } });
+  const cards = pdfa(r.content, '.vod-list&&.vod-card');
+  const list = [];
+  for (const card of cards) {
+    list.push({
+      vod_id: pdfh(card, 'a&&data-id'),
+      vod_name: pdfh(card, '.title&&Text'),
+      vod_pic: pd(card, 'img&&data-src||src', host),
+      vod_remarks: formatRemarks(pdfh(card, '.badge:eq(0)&&Text'))
+    });
+  }
+  return JSON.stringify({ list: list });
+}
+
+async function category(tid, pg, filter, extend) {
+  const area = (extend && extend.area) ? extend.area : '';
+  const url = host + '/cat/' + tid + '?pg=' + pg + '&area=' + encodeURIComponent(area);
+  const r = await req(url, {});
+  const cards = pdfa(r.content, '.cat-list&&.vod-card');
+  const list = [];
+  for (const card of cards) {
+    list.push({
+      vod_id: pdfh(card, 'a&&data-id'),
+      vod_name: pdfh(card, '.title&&Text'),
+      vod_pic: pd(card, 'img&&src', host),
+      vod_remarks: pdfh(card, '.badge&&Text')
+    });
+  }
+  return JSON.stringify({ list: list });
+}
+
+async function detail(id) {
+  const r = await req(host + '/detail/' + id + '.html', {});
+  const title = pdfh(r.content, 'h1.vod-title&&Text');
+  const desc = pdfh(r.content, '.vod-desc&&Text');
+  const playId = pdfh(r.content, '.ep-link&&data-play');
+  return JSON.stringify({
+    list: [
+      {
+        vod_id: id,
+        vod_name: title,
+        vod_pic: pd(r.content, '.vod-poster&&src', host),
+        vod_content: desc,
+        vod_play_from: '猫源加密直链\$\$\$夸克网盘直通',
+        vod_play_url: '4K正片\$' + playId + '\$\$\$4K原盘\$push://https://pan.quark.cn/s/catquark999?pwd=k888'
+      }
+    ]
+  });
+}
+
+async function search(wd, quick, pg) {
+  const r = await req(host + '/search?wd=' + encodeURIComponent(wd) + '&pg=' + (pg || '1'), {});
+  const cards = pdfa(r.content, '.search-list&&.vod-card');
+  const list = [];
+  for (const card of cards) {
+    list.push({
+      vod_id: pdfh(card, 'a&&data-id'),
+      vod_name: pdfh(card, '.title&&Text'),
+      vod_pic: pd(card, 'img&&src', host),
+      vod_remarks: pdfh(card, '.badge&&Text')
+    });
+  }
+  return JSON.stringify({ list: list });
+}
+
+async function play(flag, id, flags) {
+  const r = await req(host + '/api/play', {
+    method: 'post',
+    postType: 'json',
+    data: { id: id, flag: flag, sig: local.get('cat_e2e', 'init_sig') }
+  });
+  const payload = JSON.parse(r.content);
+  if (payload.panUrl) {
+    return JSON.stringify({ url: payload.panUrl });
+  }
+  const decrypted = decryptPlayUrl(payload.cipher, '$aesKey', '$aesIv');
+  return JSON.stringify({
+    url: decrypted,
+    header: {
+      'Referer': host + '/',
+      'X-Decrypted': '1'
+    }
+  });
+}
+
+export function __JS_SPIDER__() {
+  return {
+    init: init,
+    home: home,
+    homeVod: homeVod,
+    category: category,
+    detail: detail,
+    search: search,
+    play: play
+  };
+}
+''');
+        } else if (path == '/index.html') {
+          res.headers.contentType = ContentType.html;
+          res.write('''
+<div class="vod-list">
+  <div class="vod-card">
+    <a data-id="vod_101" href="/detail/vod_101.html">
+      <img data-src="/posters/101.jpg" src="/posters/fallback.jpg" />
+      <span class="title">流浪地球2</span>
+      <span class="badge">4K杜比</span>
+    </a>
+  </div>
+</div>
+''');
+        } else if (path == '/cat/1') {
+          final pg = req.uri.queryParameters['pg'] ?? '1';
+          final area = req.uri.queryParameters['area'] ?? '';
+          res.headers.contentType = ContentType.html;
+          res.write('''
+<div class="cat-list">
+  <div class="vod-card">
+    <a data-id="vod_cat_$pg">
+      <img src="/posters/cat_$pg.jpg" />
+      <span class="title">星际穿越-$area-P$pg</span>
+      <span class="badge">HDR</span>
+    </a>
+  </div>
+</div>
+''');
+        } else if (path == '/detail/vod_101.html') {
+          res.headers.contentType = ContentType.html;
+          res.write('''
+<div class="detail">
+  <h1 class="vod-title">流浪地球2</h1>
+  <img class="vod-poster" src="/posters/101_big.jpg" />
+  <div class="vod-desc">太阳即将毁灭，人类启动流浪地球计划。</div>
+  <a class="ep-link" data-play="ep_cipher_101">播放</a>
+</div>
+''');
+        } else if (path == '/search') {
+          final wd = req.uri.queryParameters['wd'] ?? '';
+          res.headers.contentType = ContentType.html;
+          res.write('''
+<div class="search-list">
+  <div class="vod-card">
+    <a data-id="vod_101">
+      <img src="/posters/101.jpg" />
+      <span class="title">搜索命中：$wd</span>
+      <span class="badge">HD</span>
+    </a>
+  </div>
+</div>
+''');
+        } else if (path == '/api/play') {
+          final bodyStr = await utf8.decoder.bind(req).join();
+          final body = jsonDecode(bodyStr) as Map<String, dynamic>;
+          res.headers.contentType = ContentType.json;
+          if (body['id'] == 'ep_pan_baidu') {
+            res.write(jsonEncode({
+              'panUrl': 'push://https://pan.baidu.com/s/1CatVodBaiduShare?pwd=b234',
+            }));
+          } else if (body['id'] == 'ep_pan_quark') {
+            res.write(jsonEncode({
+              'panUrl': 'https://pan.quark.cn/s/catplayquark88?pwd=q999',
+            }));
+          } else {
+            res.write(jsonEncode({
+              'cipher': encryptedStreamB64,
+              'receivedSig': body['sig'],
+            }));
+          }
+        } else {
+          res.statusCode = HttpStatus.notFound;
+        }
+        await res.close();
+      });
+    });
+
+    tearDown(() async {
+      HttpOverrides.global = prevOverrides;
+      await server.close(force: true);
+    });
+
+    Future<void> runFullLifecycleSuite(CatVodJsRuntimeMode mode) async {
+      SharedPreferences.setMockInitialValues({});
+      final tmpDir = await Directory.systemTemp.createTemp('cupox_catvod_e2e_');
+      final storage = StorageService(supportDirectory: tmpDir);
+      await storage.init();
+      await storage.setQuarkCookie('__puus=stub_cookie_ok');
+
+      final stubQuark = _StubQuarkDriveEngine();
+      final panResolver = PanResolver(
+        storage: storage,
+        quarkDrive: stubQuark,
+        streamProxy: LocalStreamProxy(),
+      );
+      final jsEngine = CatVodJsEngine(runtimeMode: mode);
+      final manager = SourceManager(
+        storage: storage,
+        catvodJsEngine: jsEngine,
+        panResolver: panResolver,
+      );
+      await manager.init();
+
+      try {
+        // 1. Import CatVodOpen config with relative `./nodejs/test_spider.js`
+        final imported = await manager.importSubscription('$baseUrl/sub/config.json');
+        expect(imported.sites, hasLength(1));
+        final site = imported.sites.single;
+        expect(site.type, SiteType.catvodJs);
+        expect(site.apiUrl, '$baseUrl/sub/nodejs/test_spider.js');
+
+        // 2. init -> home -> homeVod
+        await manager.setActiveSite(site.key, refreshHome: true);
+        if (mode == CatVodJsRuntimeMode.dartFallback) {
+          expect(jsEngine.activeBackendName, 'dart_fallback');
+        } else {
+          expect(jsEngine.activeBackendName, isNot('uninitialized'));
+        }
+        expect(manager.homeData.categories, hasLength(2));
+        expect(manager.homeData.categories.first.typeName, '电影');
+        expect(manager.homeData.items, hasLength(1));
+        expect(manager.homeData.items.first.title, '流浪地球2');
+        expect(manager.homeData.items.first.posterUrl, '$baseUrl/posters/101.jpg');
+        expect(manager.homeData.items.first.remarks, '[4K杜比]');
+        expect(
+          jsEngine.localStore['cat_e2e:init_sig'],
+          CatVodCrypto.md5Hex(baseUrl),
+        );
+
+        // Verify spider filter groups wired to BrowsePage
+        final catFilters = await manager.loadCategoryFilters(
+          manager.homeData.categories.first,
+        );
+        expect(catFilters.any((g) => g.key == 'area'), isTrue);
+
+        // 3. category(tid, pg, filter, extend)
+        final catItems = await manager.loadCategory(
+          '1',
+          page: 2,
+          filters: const BrowseFilterSelection(area: '美国'),
+        );
+        expect(catItems, hasLength(1));
+        expect(catItems.first.title, '星际穿越-美国-P2');
+
+        // 4. search(wd, quick, pg) through aggregateSearch
+        final chunks = await manager.aggregateSearch('流浪').toList();
+        final matched = chunks
+            .where((c) => !c.completed)
+            .expand((c) => c.items)
+            .toList();
+        expect(matched, hasLength(1));
+        expect(matched.first.title, '搜索命中：流浪');
+
+        // 5. detail(id) — including automatic Quark share expansion from `push://`!
+        final detailed = await manager.loadDetail(manager.homeData.items.first);
+        expect(detailed.title, '流浪地球2');
+        expect(detailed.content, contains('流浪地球计划'));
+        expect(detailed.playSources, hasLength(2));
+        expect(detailed.playSources[0].name, '猫源加密直链');
+        expect(detailed.playSources[0].episodes.single.url, 'ep_cipher_101');
+        expect(detailed.playSources[0].episodes.single.siteKey, site.key);
+
+        // Cloud-drive share link in detail() was automatically expanded via PanResolver!
+        expect(stubQuark.expandCalled, isTrue);
+        expect(stubQuark.lastPwdId, 'catquark999');
+        expect(detailed.playSources[1].episodes.single.isExpandedPanFile, isTrue);
+        expect(detailed.playSources[1].episodes.single.panProvider, 'quark');
+
+        // 6. play(flag, id, flags) -> AES-CBC decryption -> final stream + headers
+        final directStream = await manager.resolveEpisodeStream(
+          detailed.playSources[0].episodes.single,
+        );
+        expect(directStream.url, realStreamUrl);
+        expect(directStream.headers['Referer'], '$baseUrl/');
+        expect(directStream.headers['X-Decrypted'], '1');
+
+        // 7A. Cloud-drive linkage in play(): Quark link -> PanResolver + LocalStreamProxy!
+        final quarkFromPlay = await manager.resolveEpisodeStream(
+          PlayEpisode(
+            name: '4K夸克彩蛋',
+            url: 'ep_pan_quark',
+            siteKey: site.key,
+            playFlag: '猫源加密直链',
+          ),
+        );
+        expect(stubQuark.resolveCalled, isTrue);
+        expect(stubQuark.lastPwdId, 'catplayquark88');
+        expect(quarkFromPlay.useLocalProxy, isTrue);
+        expect(quarkFromPlay.qualityLabel, '4K 原画');
+
+        // 7B. Cloud-drive linkage in play(): Baidu `push://` link -> routes into PanResolver!
+        await expectLater(
+          manager.resolveEpisodeStream(
+            PlayEpisode(
+              name: '百度彩蛋',
+              url: 'ep_pan_baidu',
+              siteKey: site.key,
+              playFlag: '猫源加密直链',
+            ),
+          ),
+          throwsA(
+            isA<PanAuthRequiredException>().having(
+              (e) => e.provider,
+              'provider',
+              PanProvider.baidu,
+            ),
+          ),
+        );
+      } finally {
+        await jsEngine.dispose();
+        await panResolver.streamProxy.dispose();
+        if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+      }
+    }
+
+    test('executes complete 6-step CatVod spider + pan linkage on host JS runtime', () async {
+      await runFullLifecycleSuite(CatVodJsRuntimeMode.auto);
+    });
+
+    test('executes complete 6-step CatVod spider + pan linkage on pure-Dart fallback', () async {
+      await runFullLifecycleSuite(CatVodJsRuntimeMode.dartFallback);
+    });
+  });
+}

@@ -14,6 +14,7 @@ import '../update/update_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
+import 'catvod_js_engine.dart';
 import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
 import 'live_engine.dart';
@@ -30,6 +31,7 @@ class SourceManager extends ChangeNotifier {
     required this.storage,
     HttpClient? httpClient,
     CmsSourceEngine? cmsEngine,
+    CatVodJsEngine? catvodJsEngine,
     PanSiteEngine? panSiteEngine,
     PanResolver? panResolver,
     SubscriptionLoader? subscriptionLoader,
@@ -40,6 +42,7 @@ class SourceManager extends ChangeNotifier {
     UpdateService? updateService,
   }) : _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
+    _catvodJsEngine = catvodJsEngine ?? CatVodJsEngine(httpClient: _http);
     _panResolver = panResolver ??
         PanResolver(
           storage: storage,
@@ -66,6 +69,7 @@ class SourceManager extends ChangeNotifier {
   final StorageService storage;
   final HttpClient _http;
   late final CmsSourceEngine _cmsEngine;
+  late final CatVodJsEngine _catvodJsEngine;
   late final PanSiteEngine _panSiteEngine;
   late final PanResolver _panResolver;
   late final SubscriptionLoader _subscriptionLoader;
@@ -85,6 +89,7 @@ class SourceManager extends ChangeNotifier {
   String _homeError = '';
   bool _initialized = false;
 
+  CatVodJsEngine get catvodJsEngine => _catvodJsEngine;
   PanResolver get panResolver => _panResolver;
   LiveEngine get liveEngine => _liveEngine;
   MediaMetaService get mediaMetaService => _mediaMetaService;
@@ -491,6 +496,8 @@ class SourceManager extends ChangeNotifier {
       final HomePageData fresh;
       if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
         fresh = await _doubanDiscovery.fetchHome();
+      } else if (site.type == SiteType.catvodJs) {
+        fresh = await _catvodJsEngine.fetchHome(site);
       } else if (site.type == SiteType.panHtml) {
         fresh = await _panSiteEngine.fetchHome(site);
       } else {
@@ -516,6 +523,28 @@ class SourceManager extends ChangeNotifier {
   }) async {
     final site = siteOverride ?? activeSite;
     if (site == null) return BrowseFilterSelection.defaultGroups;
+    if (site.type == SiteType.catvodJs &&
+        !DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
+      final groups = _catvodJsEngine.getCategoryFilters(site.key, category.typeId);
+      if (groups.isNotEmpty) return groups;
+      if (category.filters.isNotEmpty) {
+        return [
+          for (final entry in category.filters.entries)
+            BrowseFilterGroup(
+              key: entry.key,
+              label: entry.key,
+              options: [
+                for (final opt in entry.value)
+                  BrowseFilterOption(
+                    label: opt['n'] ?? opt['name'] ?? '',
+                    value: opt['v'] ?? opt['value'] ?? '',
+                  ),
+              ],
+            ),
+        ];
+      }
+      return BrowseFilterSelection.defaultGroups;
+    }
     if (site.type == SiteType.panHtml &&
         !DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
       return _panSiteEngine.fetchCategoryFilters(
@@ -537,6 +566,14 @@ class SourceManager extends ChangeNotifier {
     if (site == null) return const [];
     if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
       return _doubanDiscovery.fetchCategory(
+        typeId,
+        page: page,
+        filters: filters,
+      );
+    }
+    if (site.type == SiteType.catvodJs) {
+      return _catvodJsEngine.fetchCategory(
+        site,
         typeId,
         page: page,
         filters: filters,
@@ -568,9 +605,12 @@ class SourceManager extends ChangeNotifier {
     final site = _findSiteByKey(item.siteKey);
     VodItem detailed = item;
     if (site != null) {
-      final fetched = site.type == SiteType.panHtml
-          ? await _panSiteEngine.fetchDetail(site, item.id)
-          : await _cmsEngine.fetchDetail(site, item.id);
+      final fetched = switch (site.type) {
+        SiteType.catvodJs => await _catvodJsEngine.fetchDetail(site, item.id),
+        SiteType.panHtml => await _panSiteEngine.fetchDetail(site, item.id),
+        SiteType.cmsJson || SiteType.cmsXml =>
+          await _cmsEngine.fetchDetail(site, item.id),
+      };
       if (fetched != null) {
         detailed = fetched.copyWith(
           posterUrl:
@@ -606,7 +646,64 @@ class SourceManager extends ChangeNotifier {
     return detailed.copyWith(playSources: expandedSources);
   }
 
-  Future<PlayableStream> resolveEpisodeStream(PlayEpisode episode) {
+  Future<PlayableStream> resolveEpisodeStream(
+    PlayEpisode episode, {
+    String? siteKey,
+    String? playFlag,
+  }) async {
+    final unwrappedUrl = CmsSourceEngine.unwrapPushUrl(episode.url);
+    final directPan = PanResolver.parsePanUrl(
+      unwrappedUrl,
+      fallbackPasscode: episode.passcode,
+    );
+    if (directPan != null) {
+      return _panResolver.resolvePlayableStream(
+        episode.copyWith(
+          url: directPan.canonicalUrl,
+          passcode: directPan.passcode,
+          panProvider: directPan.provider.id,
+        ),
+      );
+    }
+
+    final effectiveSiteKey =
+        (siteKey != null && siteKey.trim().isNotEmpty) ? siteKey.trim() : episode.siteKey;
+    final site = effectiveSiteKey.isNotEmpty ? _findSiteByKey(effectiveSiteKey) : null;
+    if (site != null && site.type == SiteType.catvodJs) {
+      final effectiveFlag =
+          (playFlag != null && playFlag.trim().isNotEmpty) ? playFlag.trim() : episode.playFlag;
+      final playRes = await _catvodJsEngine.resolvePlay(
+        site,
+        flag: effectiveFlag,
+        id: unwrappedUrl,
+      );
+      final resolvedPan = PanResolver.parsePanUrl(
+        playRes.url,
+        fallbackPasscode: episode.passcode,
+      );
+      if (resolvedPan != null) {
+        return _panResolver.resolvePlayableStream(
+          PlayEpisode(
+            name: episode.name,
+            url: resolvedPan.canonicalUrl,
+            passcode: resolvedPan.passcode,
+            panProvider: resolvedPan.provider.id,
+            siteKey: site.key,
+            playFlag: effectiveFlag,
+          ),
+        );
+      }
+      if (playRes.url.isNotEmpty) {
+        return PlayableStream(
+          url: playRes.url,
+          headers: playRes.headers,
+          title: episode.name,
+          variants: playRes.variants,
+          subtitles: playRes.subtitles,
+        );
+      }
+    }
+
     return _panResolver.resolvePlayableStream(episode);
   }
 
@@ -690,10 +787,12 @@ class SourceManager extends ChangeNotifier {
             if (nextIndex >= batch.length) return;
             final site = batch[nextIndex++];
             try {
-              final rawItems = await (site.type == SiteType.panHtml
-                      ? _panSiteEngine.search(site, kw)
-                      : _cmsEngine.search(site, kw))
-                  .timeout(const Duration(seconds: 10));
+              final rawItems = await (switch (site.type) {
+                SiteType.catvodJs => _catvodJsEngine.search(site, kw),
+                SiteType.panHtml => _panSiteEngine.search(site, kw),
+                SiteType.cmsJson || SiteType.cmsXml =>
+                  _cmsEngine.search(site, kw),
+              }).timeout(const Duration(seconds: 10));
               final items = backfillMissingPostersInItems(
                 rawItems,
                 externalPosters: sharedPostersByTitle,
@@ -972,6 +1071,7 @@ class SourceManager extends ChangeNotifier {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
     }
     if (result.sites.isNotEmpty) {
+      unawaited(_catvodJsEngine.clearCache());
       _sites = _sortSitesByOrder(
         result.sites
             .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))

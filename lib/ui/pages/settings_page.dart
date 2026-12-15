@@ -506,7 +506,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 // 1. Subscription & Sites
                 _SettingsSection(
                   title: '站源与订阅',
-                  subtitle: '支持 TVBox JSON 订阅、网盘目录站 (panHtml) 与苹果 CMS JSON/XML',
+                  subtitle:
+                      '支持 CatVodOpen 猫源 (.js)、TVBox JSON 订阅、网盘目录站 (panHtml) 与苹果 CMS JSON/XML',
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -603,11 +604,15 @@ class _SettingsPageState extends State<SettingsPage> {
                               Icon(
                                 site.isPanSite
                                     ? Icons.cloud_done_rounded
-                                    : Icons.dns_outlined,
+                                    : (site.isCatvodJs
+                                        ? Icons.code_rounded
+                                        : Icons.dns_outlined),
                                 size: 18,
                                 color: site.isPanSite
                                     ? CupoColors.gold
-                                    : CupoColors.textSecondary,
+                                    : (site.isCatvodJs
+                                        ? const Color(0xFF38BDF8)
+                                        : CupoColors.textSecondary),
                               ),
                               const SizedBox(width: 10),
                               Expanded(
@@ -2253,6 +2258,7 @@ class _AddSiteDialogState extends State<_AddSiteDialog> {
               children: [
                 for (final entry in const [
                   (SiteType.panHtml, '网盘目录站 (panHtml)'),
+                  (SiteType.catvodJs, '猫源 JS (CatVodOpen)'),
                   (SiteType.cmsJson, '苹果 CMS JSON'),
                   (SiteType.cmsXml, '苹果 CMS XML'),
                 ])

@@ -37,8 +37,23 @@ class SubscriptionLoader {
       throw FormatException('无效的订阅或站源地址: $url');
     }
 
-    // Direct Apple CMS API heuristic.
+    // Direct CatVodOpen / TVBox `.js` spider URL heuristic.
     final lowerUrl = url.toLowerCase();
+    if (_isJsPath(url)) {
+      final seg = uri.pathSegments.isNotEmpty ? uri.pathSegments.last : uri.host;
+      final cleanName = TitleCleaner.cleanSiteName(
+        seg.replaceFirst(RegExp(r'\.m?js$', caseSensitive: false), ''),
+      );
+      final site = SiteConfig(
+        key: _makeSiteKey(cleanName.isNotEmpty ? cleanName : uri.host, 0),
+        name: cleanName.isNotEmpty ? cleanName : uri.host,
+        type: SiteType.catvodJs,
+        apiUrl: url,
+      );
+      return SubscriptionImportResult(sites: [site]);
+    }
+
+    // Direct Apple CMS API heuristic.
     if (lowerUrl.contains('/provide/vod')) {
       final isXml = lowerUrl.contains('/at/xml') ||
           lowerUrl.contains('at=xml') ||
@@ -90,9 +105,13 @@ class SubscriptionLoader {
     final decoded = HttpClient.decodeLenientJson(decodedText);
 
     // Handle TVBox multi-warehouse index (`{"urls": [{"url": "...", "name": "..."}]}`).
+    final hasVideoSites = decoded is Map &&
+        decoded['video'] is Map &&
+        (decoded['video'] as Map)['sites'] is List;
     if (decoded is Map &&
         decoded['urls'] is List &&
-        decoded['sites'] == null) {
+        decoded['sites'] == null &&
+        !hasVideoSites) {
       final urls = decoded['urls'] as List;
       final failedWarnings = <String>[];
       for (final entry in urls) {
@@ -150,8 +169,10 @@ class SubscriptionLoader {
     }
 
     // Check if the payload is actually a single Apple CMS JSON response rather
-    // than a TVBox subscription file.
-    if (root['sites'] == null &&
+    // than a TVBox / CatVodOpen subscription file.
+    final videoNode = root['video'] is Map ? root['video'] as Map : null;
+    final hasRootSites = root['sites'] is List || videoNode?['sites'] is List;
+    if (!hasRootSites &&
         (root['class'] is List || root['list'] is List) &&
         baseUrl != null &&
         baseUrl.isNotEmpty) {
@@ -174,11 +195,14 @@ class SubscriptionLoader {
     final warnings = <String>[];
     var skippedJarCount = 0;
 
-    final rawSites = root['sites'];
-    if (rawSites is List) {
+    final rawSitesList = <dynamic>[
+      if (root['sites'] is List) ...(root['sites'] as List),
+      if (videoNode?['sites'] is List) ...(videoNode!['sites'] as List),
+    ];
+    if (rawSitesList.isNotEmpty) {
       final usedKeys = <String>{};
-      for (var i = 0; i < rawSites.length; i++) {
-        final item = rawSites[i];
+      for (var i = 0; i < rawSitesList.length; i++) {
+        final item = rawSitesList[i];
         if (item is! Map) continue;
 
         final rawKey = (item['key'] ?? '').toString().trim();
@@ -186,20 +210,40 @@ class SubscriptionLoader {
         final cleanName = TitleCleaner.cleanSiteName(rawName);
         final api = (item['api'] ?? item['apiUrl'] ?? '').toString().trim();
         final rawType = item['type'];
-        final ext = _stringifyExt(item['ext']);
+        var ext = _stringifyExt(item['ext']);
         final jarField = (item['jar'] ?? '').toString().trim();
 
-        if (_isUnsupportedAndroidJarSite(rawType, api, jarField)) {
+        final isJsSite = _isCatvodJsSite(rawType, api, ext);
+        if (!isJsSite && _isUnsupportedAndroidJarSite(rawType, api, jarField)) {
           skippedJarCount++;
           continue;
         }
 
-        final siteType = _detectSiteType(rawType, api);
+        final siteType = isJsSite
+            ? SiteType.catvodJs
+            : _detectSiteType(rawType, api);
         if (siteType == null) {
           continue;
         }
 
-        final resolvedApi = _resolveRelativeUrl(baseUrl, api);
+        String resolvedApi;
+        if (siteType == SiteType.catvodJs) {
+          if (_isJsPath(api)) {
+            resolvedApi = _resolveRelativeUrl(baseUrl, api);
+            if (_isJsPath(ext) || _looksLikeRelativePath(ext)) {
+              ext = _resolveRelativeUrl(baseUrl, ext);
+            }
+          } else if (_isJsPath(ext)) {
+            // TVBox config where `ext` points directly to the `.js` spider script
+            // (e.g. `type: 3, api: "drpy" / "js", ext: "./js/demo.js"`).
+            resolvedApi = _resolveRelativeUrl(baseUrl, ext);
+          } else {
+            resolvedApi = _resolveRelativeUrl(baseUrl, api);
+          }
+        } else {
+          resolvedApi = _resolveRelativeUrl(baseUrl, api);
+        }
+
         if (!(resolvedApi.startsWith('http://') ||
             resolvedApi.startsWith('https://'))) {
           continue;
@@ -226,12 +270,13 @@ class SubscriptionLoader {
       }
     }
 
-    final rawLives = root['lives'];
-    if (rawLives is List) {
-      for (final entry in rawLives) {
-        if (entry is! Map) continue;
-        _extractLiveSources(entry, baseUrl, lives);
-      }
+    final rawLivesList = <dynamic>[
+      if (root['lives'] is List) ...(root['lives'] as List),
+      if (videoNode?['lives'] is List) ...(videoNode!['lives'] as List),
+    ];
+    for (final entry in rawLivesList) {
+      if (entry is! Map) continue;
+      _extractLiveSources(entry, baseUrl, lives);
     }
 
     if (skippedJarCount > 0) {
@@ -265,6 +310,43 @@ class SubscriptionLoader {
       type: type,
       apiUrl: trimmedUrl,
     );
+  }
+
+  static bool _isJsPath(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return false;
+    // Ignore JSON objects/arrays in `ext`.
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) return false;
+    final clean = trimmed.split('#').first.split('?').first.trim().toLowerCase();
+    return clean.endsWith('.js') || clean.endsWith('.mjs');
+  }
+
+  static bool _looksLikeRelativePath(String raw) {
+    final t = raw.trim();
+    return t.startsWith('./') || t.startsWith('../');
+  }
+
+  static bool _isCatvodJsSite(dynamic rawType, String api, String ext) {
+    if (rawType is String && rawType.trim() == 'catvodJs') {
+      return true;
+    }
+    if (_isJsPath(api)) return true;
+    final typeInt = rawType is num
+        ? rawType.toInt()
+        : int.tryParse((rawType ?? '').toString());
+    if (_isJsPath(ext)) {
+      // `ext` is a `.js` URL/path (e.g. type: 3 JS spider or drpy-style config).
+      if (typeInt == 3 || typeInt == null || api.isEmpty) {
+        return true;
+      }
+      final lowerApi = api.toLowerCase();
+      if (lowerApi.contains('drpy') ||
+          lowerApi.contains('js') ||
+          lowerApi.startsWith('csp_')) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static bool _isUnsupportedAndroidJarSite(
@@ -302,8 +384,11 @@ class SubscriptionLoader {
           return SiteType.cmsXml;
         case 'panHtml':
           return SiteType.panHtml;
+        case 'catvodJs':
+          return SiteType.catvodJs;
       }
     }
+    if (_isJsPath(api)) return SiteType.catvodJs;
 
     final typeInt = rawType is num
         ? rawType.toInt()

@@ -1077,7 +1077,11 @@ class _PlayerPageState extends State<PlayerPage> {
     await _releaseActiveProxy();
 
     try {
-      final stream = await widget.sourceManager.resolveEpisodeStream(ep);
+      final stream = await widget.sourceManager.resolveEpisodeStream(
+        ep,
+        siteKey: widget.vod?.siteKey,
+        playFlag: _currentSource?.name,
+      );
       if (!mounted || seq != _loadSeq) return;
 
       final variants = stream.variants.isNotEmpty
