@@ -17,14 +17,20 @@ class MpvErrorClassifier {
     milliseconds: 600,
   );
 
+  /// Maximum single-tick forward delta still treated as natural playback
+  /// rather than a seek/resume jump.
+  static const Duration defaultMaxNaturalStep = Duration(milliseconds: 2000);
+
+  /// Minimum consecutive natural forward ticks required so a single jump or
+  /// jitter can never falsely dismiss a real error.
+  static const int defaultMinNaturalSteps = 2;
+
   static final RegExp _streamUrlPattern = RegExp(
     r'\b(?:https?|rtsp|rtmp|hls|file)://',
   );
 
   static final RegExp _mediaFileOpenPattern = RegExp(
-    r'\b(?:failed|could not|unable|cannot|can'
-    "'"
-    r't)\s+to\s+open\b.*\.(?:mp4|mkv|m3u8|ts|mov|webm|flv|avi|mpd|wmv|m4v)\b',
+    r"\b(?:failed\s+to|could\s+not|couldn't|unable\s+to|cannot|can't)\s+(?:to\s+)?open\b.*\.(?:mp4|mkv|m3u8|ts|mov|webm|flv|avi|mpd|wmv|m4v)\b",
   );
 
   static final RegExp _hwBackendPattern = RegExp(
@@ -63,6 +69,7 @@ class MpvErrorClassifier {
     'cannot open file',
     "can't open file",
     'could not open file',
+    "couldn't open file",
     'failed to open file',
     'unable to open file',
   ];
@@ -181,18 +188,22 @@ class MpvErrorClassifier {
   /// Pure decision rule for playback-advance self-healing of an active
   /// `_player.stream.error` banner.
   ///
-  /// Explicit load/resolve/auth errors (`isFromMpvStream == false`) are NEVER
-  /// auto-cleared by playback progress.
+  /// Explicit load/resolve/auth errors (`isFromMpvStream == false`) and
+  /// buffering states (`isBuffering == true`) are NEVER auto-cleared.
   static bool shouldAutoClearStreamError({
     required String errorMessage,
     required bool isFromMpvStream,
     required bool isPlaying,
+    bool isBuffering = false,
     required Duration? errorAnchorPosition,
     required Duration currentPosition,
     Duration advanceThreshold = defaultSelfHealAdvanceThreshold,
   }) {
     if (errorMessage.trim().isEmpty) return false;
-    if (!isFromMpvStream || !isPlaying || errorAnchorPosition == null) {
+    if (!isFromMpvStream ||
+        !isPlaying ||
+        isBuffering ||
+        errorAnchorPosition == null) {
       return false;
     }
     return (currentPosition - errorAnchorPosition) >= advanceThreshold;
@@ -200,19 +211,40 @@ class MpvErrorClassifier {
 }
 
 /// Tracks whether the currently displayed player error came from
-/// `_player.stream.error` and auto-heals it once real playback advances.
+/// `_player.stream.error` and auto-heals it once real, continuous playback
+/// advances without seek jumps or buffering stalls.
 class MpvStreamErrorSelfHealState {
   bool _isFromMpvStream = false;
   Duration? _anchorPosition;
+  Duration? _lastObservedPosition;
+  Duration _accumulatedAdvance = Duration.zero;
+  int _naturalStepCount = 0;
 
   bool get isFromMpvStream => _isFromMpvStream;
   Duration? get anchorPosition => _anchorPosition;
+  Duration get accumulatedAdvance => _accumulatedAdvance;
+  int get naturalStepCount => _naturalStepCount;
 
   /// Marks the active error as originating from `_player.stream.error` at
   /// [currentPosition].
   void recordStreamError(Duration currentPosition) {
     _isFromMpvStream = true;
     _anchorPosition = currentPosition;
+    _lastObservedPosition = currentPosition;
+    _accumulatedAdvance = Duration.zero;
+    _naturalStepCount = 0;
+  }
+
+  /// Re-anchors tracking after an explicit seek or resume jump so the jump
+  /// itself is never mistaken for natural playback advancement.
+  ///
+  /// Pass `null` to wait for the next valid playback tick as the new anchor.
+  void reanchor(Duration? nextPosition) {
+    if (!_isFromMpvStream) return;
+    _anchorPosition = nextPosition;
+    _lastObservedPosition = nextPosition;
+    _accumulatedAdvance = Duration.zero;
+    _naturalStepCount = 0;
   }
 
   /// Clears stream-error tracking (call whenever `_errorMessage` is cleared or
@@ -220,41 +252,81 @@ class MpvStreamErrorSelfHealState {
   void clear() {
     _isFromMpvStream = false;
     _anchorPosition = null;
+    _lastObservedPosition = null;
+    _accumulatedAdvance = Duration.zero;
+    _naturalStepCount = 0;
   }
 
   /// Evaluates a new playback [position] tick.
   ///
-  /// Returns `true` when the active `stream.error` banner should be cleared
-  /// because real playback has progressed by at least [advanceThreshold].
+  /// Returns `true` only when real, continuous, non-buffering playback has
+  /// naturally progressed across at least [minNaturalSteps] ticks for a total
+  /// of at least [advanceThreshold] (while rejecting backward seeks and
+  /// single-tick forward jumps larger than [maxNaturalStep]).
   bool onPlaybackPosition({
     required String errorMessage,
     required bool isPlaying,
+    bool isBuffering = false,
     required Duration position,
     Duration advanceThreshold =
         MpvErrorClassifier.defaultSelfHealAdvanceThreshold,
+    Duration maxNaturalStep = MpvErrorClassifier.defaultMaxNaturalStep,
+    int minNaturalSteps = MpvErrorClassifier.defaultMinNaturalSteps,
   }) {
-    if (errorMessage.trim().isEmpty ||
-        !_isFromMpvStream ||
-        _anchorPosition == null) {
+    if (errorMessage.trim().isEmpty || !_isFromMpvStream) {
       return false;
     }
-    if (!isPlaying) return false;
+    if (!isPlaying || isBuffering) return false;
 
-    // If playback restarted at an earlier timestamp or user sought backwards,
-    // re-anchor so subsequent real forward playback can still self-heal.
-    if (position < _anchorPosition!) {
+    if (_anchorPosition == null || _lastObservedPosition == null) {
       _anchorPosition = position;
+      _lastObservedPosition = position;
+      _accumulatedAdvance = Duration.zero;
+      _naturalStepCount = 0;
       return false;
     }
 
-    if (MpvErrorClassifier.shouldAutoClearStreamError(
-      errorMessage: errorMessage,
-      isFromMpvStream: _isFromMpvStream,
-      isPlaying: isPlaying,
-      errorAnchorPosition: _anchorPosition,
-      currentPosition: position,
-      advanceThreshold: advanceThreshold,
-    )) {
+    final stepDelta = position - _lastObservedPosition!;
+
+    // Stalled at the same timestamp -> never accumulate.
+    if (stepDelta == Duration.zero) {
+      return false;
+    }
+
+    // Backward seek / stream reset -> re-anchor and reset accumulated progress.
+    if (stepDelta < Duration.zero) {
+      _anchorPosition = position;
+      _lastObservedPosition = position;
+      _accumulatedAdvance = Duration.zero;
+      _naturalStepCount = 0;
+      return false;
+    }
+
+    // Large forward jump (e.g. seek / resume jump) -> treat as seek re-anchor
+    // rather than genuine playback progress.
+    if (stepDelta > maxNaturalStep) {
+      _anchorPosition = position;
+      _lastObservedPosition = position;
+      _accumulatedAdvance = Duration.zero;
+      _naturalStepCount = 0;
+      return false;
+    }
+
+    _lastObservedPosition = position;
+    _accumulatedAdvance += stepDelta;
+    _naturalStepCount += 1;
+
+    if (_naturalStepCount >= minNaturalSteps &&
+        _accumulatedAdvance >= advanceThreshold &&
+        MpvErrorClassifier.shouldAutoClearStreamError(
+          errorMessage: errorMessage,
+          isFromMpvStream: _isFromMpvStream,
+          isPlaying: isPlaying,
+          isBuffering: isBuffering,
+          errorAnchorPosition: _anchorPosition,
+          currentPosition: position,
+          advanceThreshold: advanceThreshold,
+        )) {
       clear();
       return true;
     }

@@ -454,6 +454,7 @@ class _PlayerPageState extends State<PlayerPage> {
         final shouldAutoClearError = _streamErrorSelfHeal.onPlaybackPosition(
           errorMessage: _errorMessage,
           isPlaying: _isPlaying,
+          isBuffering: _isBuffering,
           position: pos,
         );
         if (shouldAutoClearError) {
@@ -486,6 +487,7 @@ class _PlayerPageState extends State<PlayerPage> {
           _pendingSeekMs = 0;
           if (seekMs > 2000 && seekMs < dur.inMilliseconds - 3000) {
             final target = Duration(milliseconds: seekMs);
+            _streamErrorSelfHeal.reanchor(target);
             _player.seek(target);
             _showHudHint('已续播至 ${formatPlaybackTime(target.inMilliseconds)}');
           }
@@ -694,6 +696,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
     final url = _activeStreamUrl;
     if (url != null && url.isNotEmpty) {
+      _streamErrorSelfHeal.clear();
       await _mpvTuningFuture;
       if (!mounted) return;
       await _player.open(
@@ -744,6 +747,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _pendingSeekMs = resumeMs > 1500 ? resumeMs : 0;
       final url = _activeStreamUrl;
       if (url != null && url.isNotEmpty) {
+        _streamErrorSelfHeal.clear();
         await _mpvTuningFuture;
         if (!mounted) return;
         await _player.open(
@@ -901,6 +905,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
+    _streamErrorSelfHeal.reanchor(target);
     await _player.seek(target);
   }
 

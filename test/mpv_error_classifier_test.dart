@@ -39,6 +39,8 @@ void main() {
         'dxva2: unsupported profile for av1',
         // Linux VAAPI / VDPAU / Vulkan
         'vaapi: error creating context, falling back to software',
+        'Cannot open libva',
+        'Failed to open VAAPI device /dev/dri/renderD128',
         'vdpau: device creation failed',
         'vulkan: failed to create instance',
         // Apple VideoToolbox
@@ -70,6 +72,11 @@ void main() {
         'Failed to open https://cdn.example.com/movie_4k.mkv.',
         'Failed to open https://cdn.example.com/d3d11va_vulkan_hdr.mkv',
         'Could not open file /tmp/nvdec_sample.mp4',
+        'Could not open /tmp/nvdec_sample.mp4',
+        'Cannot open /movies/d3d11va_4k.mkv',
+        "Can't open /data/vulkan_hdr.m3u8",
+        "Couldn't open /tmp/cuda_demo.ts",
+        'Unable to open /tmp/videotoolbox_clip.mov',
         'HTTP error 403 Forbidden',
         'HTTP error 404 Not Found',
         'HTTP error 502 Bad Gateway',
@@ -98,50 +105,173 @@ void main() {
   });
 
   group('MpvStreamErrorSelfHealState & shouldAutoClearStreamError', () {
-    test('auto-clears stream.error overlay once playing position advances >= 600ms', () {
-      final tracker = MpvStreamErrorSelfHealState();
-      const errMsg = '播放异常：Some unknown transient libmpv error';
+    test(
+      'auto-clears stream.error overlay once playing position advances continuously >= 600ms',
+      () {
+        final tracker = MpvStreamErrorSelfHealState();
+        const errMsg = '播放异常：Some unknown transient libmpv error';
 
-      tracker.recordStreamError(const Duration(milliseconds: 1200));
-      expect(tracker.isFromMpvStream, isTrue);
+        tracker.recordStreamError(const Duration(milliseconds: 1200));
+        expect(tracker.isFromMpvStream, isTrue);
 
-      // Still paused -> must not clear even if position moves.
-      expect(
-        tracker.onPlaybackPosition(
-          errorMessage: errMsg,
-          isPlaying: false,
-          position: const Duration(milliseconds: 2500),
-        ),
-        isFalse,
-      );
+        // Still paused -> must not clear even if position moves.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: false,
+            position: const Duration(milliseconds: 2500),
+          ),
+          isFalse,
+        );
 
-      // Playing but advance < 600ms -> keep error visible.
-      expect(
-        tracker.onPlaybackPosition(
-          errorMessage: errMsg,
-          isPlaying: true,
-          position: const Duration(milliseconds: 1799),
-        ),
-        isFalse,
-      );
-      expect(tracker.isFromMpvStream, isTrue);
+        // Buffering -> must not clear even if playing & position moves.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            isBuffering: true,
+            position: const Duration(milliseconds: 2500),
+          ),
+          isFalse,
+        );
+        expect(
+          MpvErrorClassifier.shouldAutoClearStreamError(
+            errorMessage: errMsg,
+            isFromMpvStream: true,
+            isPlaying: true,
+            isBuffering: true,
+            errorAnchorPosition: const Duration(milliseconds: 1200),
+            currentPosition: const Duration(milliseconds: 2500),
+          ),
+          isFalse,
+        );
 
-      // Playing and advance == 600ms -> auto-clear and reset tracker.
-      expect(
-        tracker.onPlaybackPosition(
-          errorMessage: errMsg,
-          isPlaying: true,
-          position: const Duration(milliseconds: 1800),
-        ),
-        isTrue,
-      );
-      expect(tracker.isFromMpvStream, isFalse);
-      expect(tracker.anchorPosition, isNull);
-    });
+        // Playing, not buffering, step 1 (< 600ms) -> keep error visible.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            isBuffering: false,
+            position: const Duration(milliseconds: 1500),
+          ),
+          isFalse,
+        );
+        expect(tracker.isFromMpvStream, isTrue);
+
+        // Step 2 still < 600ms total -> keep error visible.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            isBuffering: false,
+            position: const Duration(milliseconds: 1799),
+          ),
+          isFalse,
+        );
+
+        // Step 3 reaches 600ms continuous advance -> auto-clear & reset.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            isBuffering: false,
+            position: const Duration(milliseconds: 1800),
+          ),
+          isTrue,
+        );
+        expect(tracker.isFromMpvStream, isFalse);
+        expect(tracker.anchorPosition, isNull);
+      },
+    );
+
+    test(
+      'rejects large forward seek jumps and explicit reanchor without clearing real error',
+      () {
+        final tracker = MpvStreamErrorSelfHealState();
+        const errMsg = '播放异常：Seek-sensitive error';
+
+        tracker.recordStreamError(const Duration(seconds: 2));
+
+        // Large forward jump (+45s, e.g. resume seek or scrubbing) -> re-anchors
+        // instead of clearing.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            position: const Duration(seconds: 47),
+          ),
+          isFalse,
+        );
+        expect(tracker.isFromMpvStream, isTrue);
+        expect(tracker.anchorPosition, const Duration(seconds: 47));
+        expect(tracker.accumulatedAdvance, Duration.zero);
+
+        // Single small forward jump (+900ms) alone is insufficient (< 2 steps).
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            position: const Duration(milliseconds: 47900),
+          ),
+          isFalse,
+        );
+
+        // Explicit manual seek reanchor wipes accumulated progress.
+        tracker.reanchor(const Duration(seconds: 90));
+        expect(tracker.anchorPosition, const Duration(seconds: 90));
+        expect(tracker.accumulatedAdvance, Duration.zero);
+        expect(tracker.naturalStepCount, 0);
+
+        // Stalled at new seek target -> does not clear.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            position: const Duration(seconds: 90),
+          ),
+          isFalse,
+        );
+
+        // Explicit null reanchor waits for next position tick to set anchor.
+        tracker.reanchor(null);
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            position: const Duration(seconds: 95),
+          ),
+          isFalse,
+        );
+        expect(tracker.anchorPosition, const Duration(seconds: 95));
+
+        // Two consecutive natural ticks totaling >= 600ms -> heals cleanly.
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            position: const Duration(milliseconds: 95300),
+          ),
+          isFalse,
+        );
+        expect(
+          tracker.onPlaybackPosition(
+            errorMessage: errMsg,
+            isPlaying: true,
+            position: const Duration(milliseconds: 95650),
+          ),
+          isTrue,
+        );
+        expect(tracker.isFromMpvStream, isFalse);
+      },
+    );
 
     test('never auto-clears explicit resolve/load/auth errors', () {
       final tracker = MpvStreamErrorSelfHealState();
       tracker.clear();
+
+      // Reanchor while not tracking a stream error must remain a no-op.
+      tracker.reanchor(const Duration(seconds: 10));
+      expect(tracker.isFromMpvStream, isFalse);
 
       expect(
         tracker.onPlaybackPosition(
@@ -191,7 +321,15 @@ void main() {
         isFalse,
       );
 
-      // Once playback genuinely advances >= 600ms from the new anchor, heal.
+      // Once playback genuinely advances continuously >= 600ms from new anchor, heal.
+      expect(
+        tracker.onPlaybackPosition(
+          errorMessage: errMsg,
+          isPlaying: true,
+          position: const Duration(milliseconds: 300),
+        ),
+        isFalse,
+      );
       expect(
         tracker.onPlaybackPosition(
           errorMessage: errMsg,
