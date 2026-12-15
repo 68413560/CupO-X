@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -36,6 +36,25 @@ class SettingsPage extends StatefulWidget {
 
   final SourceManager sourceManager;
 
+  /// Resolves the subscription URL to submit from the settings text field:
+  /// when the user leaves the masked echo (`https://user:***@host/...`)
+  /// untouched, preserves [persistedRealUrl] so embedded credentials are not
+  /// lost and plaintext passwords are never displayed on screen.
+  @visibleForTesting
+  static String resolveSubmittedSubscriptionUrl({
+    required String inputText,
+    required String persistedRealUrl,
+  }) {
+    final trimmedInput = inputText.trim();
+    final trimmedPersisted = persistedRealUrl.trim();
+    if (trimmedInput.isEmpty) return '';
+    if (trimmedPersisted.isNotEmpty &&
+        trimmedInput == HttpClient.maskUserInfoForDisplay(trimmedPersisted)) {
+      return trimmedPersisted;
+    }
+    return trimmedInput;
+  }
+
   @override
   State<SettingsPage> createState() => _SettingsPageState();
 }
@@ -45,6 +64,7 @@ class _SettingsPageState extends State<SettingsPage> {
   final TextEditingController _tmdbController = TextEditingController();
   final FocusNode _settingsRootFocus = FocusNode(debugLabel: 'SettingsRoot');
 
+  String _persistedSubscriptionUrl = '';
   bool _isImporting = false;
   CloudAccountInfo? _quarkAccount;
   CloudAccountInfo? _ucAccount;
@@ -54,12 +74,18 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _checkingBaidu = false;
   int _metaCacheCount = 0;
 
+  void _syncSubscriptionUrlField(String realUrl) {
+    final trimmed = realUrl.trim();
+    _persistedSubscriptionUrl = trimmed;
+    _subUrlController.text = HttpClient.maskUserInfoForDisplay(trimmed);
+  }
+
   @override
   void initState() {
     super.initState();
     final storage = widget.sourceManager.storage;
     if (storage.isInitialized) {
-      _subUrlController.text = storage.subscriptionUrl;
+      _syncSubscriptionUrlField(storage.subscriptionUrl);
       _tmdbController.text = storage.tmdbToken;
       _loadAsyncStatuses();
     }
@@ -160,7 +186,15 @@ class _SettingsPageState extends State<SettingsPage> {
   // ---------------------------------------------------------------------------
 
   Future<void> _importSubscription() async {
-    final url = _subUrlController.text.trim();
+    final persisted = _persistedSubscriptionUrl.isNotEmpty
+        ? _persistedSubscriptionUrl
+        : (widget.sourceManager.storage.isInitialized
+            ? widget.sourceManager.storage.subscriptionUrl
+            : '');
+    final url = SettingsPage.resolveSubmittedSubscriptionUrl(
+      inputText: _subUrlController.text,
+      persistedRealUrl: persisted,
+    );
     if (url.isEmpty) {
       _toast('请先输入订阅或站源 URL');
       return;
@@ -169,6 +203,11 @@ class _SettingsPageState extends State<SettingsPage> {
     try {
       final res = await widget.sourceManager.importSubscription(url);
       if (!mounted) return;
+      _syncSubscriptionUrlField(
+        widget.sourceManager.storage.isInitialized
+            ? widget.sourceManager.storage.subscriptionUrl
+            : url,
+      );
       final msg =
           '导入 ${res.sites.length} 个跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源'
           '${res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : ''}';
@@ -177,7 +216,7 @@ class _SettingsPageState extends State<SettingsPage> {
         unawaited(widget.sourceManager.loadHome(forceRefresh: true));
       }
     } catch (e) {
-      if (mounted) _toast('导入失败：$e');
+      if (mounted) _toast('导入失败：${HttpClient.redactCredentialsInText('$e')}');
     } finally {
       if (mounted) setState(() => _isImporting = false);
     }
@@ -201,13 +240,15 @@ class _SettingsPageState extends State<SettingsPage> {
       try {
         final imported = await widget.sourceManager.importSubscription(rawUrl);
         if (!mounted) return;
-        _subUrlController.text = widget.sourceManager.storage.subscriptionUrl;
+        _syncSubscriptionUrlField(widget.sourceManager.storage.subscriptionUrl);
         _toast('已自动解析聚合猫源，导入 ${imported.sites.length} 个站源');
         if (imported.sites.isNotEmpty) {
           unawaited(widget.sourceManager.loadHome(forceRefresh: true));
         }
       } catch (e) {
-        if (mounted) _toast('添加猫源失败：$e');
+        if (mounted) {
+          _toast('添加猫源失败：${HttpClient.redactCredentialsInText('$e')}');
+        }
       } finally {
         if (mounted) setState(() => _isImporting = false);
       }
@@ -255,7 +296,7 @@ class _SettingsPageState extends State<SettingsPage> {
         if (!mounted || !result.ok) return;
         final storage = widget.sourceManager.storage;
         if (payload.type == LanPushType.subscriptionUrl) {
-          _subUrlController.text = storage.subscriptionUrl;
+          _syncSubscriptionUrlField(storage.subscriptionUrl);
         } else if (payload.type == LanPushType.tmdbToken) {
           _tmdbController.text = storage.tmdbToken;
         } else if (payload.type == LanPushType.quarkCookie ||
@@ -263,7 +304,7 @@ class _SettingsPageState extends State<SettingsPage> {
           unawaited(_loadAsyncStatuses());
         }
         setState(() {});
-        _toast('扫码推送成功：${result.message}');
+        _toast('扫码推送成功：${HttpClient.redactCredentialsInText(result.message)}');
       },
     );
   }
@@ -665,7 +706,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                       ),
                                     ),
                                     Text(
-                                      '${site.type.name} · ${HttpClient.stripUserInfoForDisplay(site.apiUrl)}',
+                                      '${site.type.name} · ${HttpClient.maskUserInfoForDisplay(site.apiUrl)}',
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(

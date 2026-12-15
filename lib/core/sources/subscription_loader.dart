@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:dio/dio.dart';
 
@@ -17,11 +18,20 @@ class SubscriptionLoader {
   SubscriptionLoader({
     HttpClient? httpClient,
     CatPawBundleHost? catPawHost,
+    bool? isMobilePlatform,
   })  : _http = httpClient ?? HttpClient(),
-        _catPawHost = catPawHost ?? CatPawBundleHost.shared;
+        _catPawHost = catPawHost ?? CatPawBundleHost.shared,
+        _isMobilePlatform =
+            isMobilePlatform ?? (Platform.isIOS || Platform.isAndroid);
+
+  /// Threshold above which an unknown `*.js.md5` / `index.js` target on a
+  /// mobile device without local Node runtime is assumed to be a multi-MB
+  /// CatVodNode aggregate bundle rather than a single-site spider.
+  static const int _kMobileLargeBundleHeadBytes = 256 * 1024;
 
   final HttpClient _http;
   final CatPawBundleHost _catPawHost;
+  final bool _isMobilePlatform;
 
   Future<SubscriptionImportResult> loadFromUrl(
     String rawUrl, {
@@ -38,12 +48,16 @@ class SubscriptionLoader {
 
     final seen = visited ?? <String>{};
     if (!seen.add(url)) {
-      throw FormatException('检测到多仓订阅循环引用: $url');
+      throw FormatException(
+        '检测到多仓订阅循环引用: ${HttpClient.maskUserInfoForDisplay(url)}',
+      );
     }
 
     final uri = Uri.tryParse(url);
     if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) {
-      throw FormatException('无效的订阅或站源地址: ${HttpClient.stripUserInfoForDisplay(url)}');
+      throw FormatException(
+        '无效的订阅或站源地址: ${HttpClient.maskUserInfoForDisplay(url)}',
+      );
     }
 
     // CatVodNode / CatPawOpen `*.js.md5` community bundle manifest:
@@ -157,13 +171,15 @@ class SubscriptionLoader {
                 lives: nested.lives,
                 skippedJarCount: nested.skippedJarCount,
                 warnings: [
-                  '检测到多仓订阅，已自动加载线路：${entry['name'] ?? subUrl}',
+                  '检测到多仓订阅，已自动加载线路：${entry['name'] ?? HttpClient.maskUserInfoForDisplay(subUrl)}',
                   ...failedWarnings,
                   ...nested.warnings,
                 ],
               );
             } catch (e) {
-              failedWarnings.add('备选仓「${entry['name'] ?? subUrl}」加载失败：$e');
+              failedWarnings.add(
+                '备选仓「${entry['name'] ?? HttpClient.maskUserInfoForDisplay(subUrl)}」加载失败：${HttpClient.redactCredentialsInText('$e')}',
+              );
             }
           }
         }
@@ -174,6 +190,45 @@ class SubscriptionLoader {
     }
 
     return parseSubscriptionText(rawText, baseUrl: url);
+  }
+
+  Future<void> _guardMobileLargeBundleBeforeDownload(
+    String jsUrl, {
+    required bool fromMd5Manifest,
+  }) async {
+    if (!_isMobilePlatform) return;
+    if (await _catPawHost.hasNodeRuntime()) return;
+
+    // On mobile (iOS / Android) without a local Node.js runtime, a conventional
+    // `index.js.md5` / `bundle.js.md5` / `server.js.md5` manifest is a
+    // CatVodNode aggregate server bundle — fail fast before downloading 10MB+.
+    if (fromMd5Manifest && CatPawBundleHost.isLikelyBundleEntryFilename(jsUrl)) {
+      throw const CatPawNodeRuntimeUnavailableException();
+    }
+
+    // For custom-named `*.js.md5` or direct `index.js` URLs on mobile, perform
+    // a lightweight HEAD probe to detect multi-MB bundles without wasting
+    // mobile bandwidth, while letting small single-site `.js` spiders through.
+    try {
+      final head = await _http.headResponse(
+        jsUrl,
+        receiveTimeout: const Duration(seconds: 8),
+      );
+      final rawLen = head.headers.value('content-length')?.trim() ?? '';
+      final contentLength = int.tryParse(rawLen) ?? 0;
+      if (contentLength >= _kMobileLargeBundleHeadBytes) {
+        throw const CatPawNodeRuntimeUnavailableException();
+      }
+    } on CatPawNodeRuntimeUnavailableException {
+      rethrow;
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
+      }
+      // If HEAD is unsupported/blocked, fall through to GET probe.
+    } catch (_) {
+      // Fall through cleanly.
+    }
   }
 
   Future<SubscriptionImportResult> _loadJsMd5Bundle(String md5Url) async {
@@ -197,6 +252,8 @@ class SubscriptionLoader {
     final expectedMd5 = RegExp(r'^[0-9a-fA-F]{16,64}$').hasMatch(md5Text)
         ? md5Text.toLowerCase()
         : '';
+
+    await _guardMobileLargeBundleBeforeDownload(jsUrl, fromMd5Manifest: true);
 
     final String jsSource;
     try {
@@ -227,7 +284,7 @@ class SubscriptionLoader {
         lives: parsed.lives,
         skippedJarCount: parsed.skippedJarCount,
         warnings: [
-          '已识别 CatVodNode 聚合包（${HttpClient.stripUserInfoForDisplay(jsUrl)}），加载 ${parsed.sites.length} 个站源',
+          '已识别 CatVodNode 聚合包（${HttpClient.maskUserInfoForDisplay(jsUrl)}），加载 ${parsed.sites.length} 个站源',
           ...parsed.warnings,
         ],
       );
@@ -254,6 +311,7 @@ class SubscriptionLoader {
   Future<SubscriptionImportResult?> _tryLoadJsAggregateBundle(
     String jsUrl,
   ) async {
+    await _guardMobileLargeBundleBeforeDownload(jsUrl, fromMd5Manifest: false);
     String jsSource;
     try {
       jsSource = await _http.getText(

@@ -1265,6 +1265,88 @@ class DohResolver {
     );
   }
 
+  static const Set<int> _redirectStatusCodes = {301, 302, 303, 307, 308};
+
+  static int effectivePort(Uri uri) {
+    if (uri.hasPort && uri.port > 0) return uri.port;
+    return uri.scheme.toLowerCase() == 'https' ? 443 : 80;
+  }
+
+  /// RFC 6454 origin comparison (`scheme`, case-insensitive `host`, effective
+  /// `port`). Returns `false` on cross-host, port change, or HTTPS->HTTP
+  /// downgrade.
+  static bool isSameOrigin(Uri a, Uri b) {
+    return a.scheme.toLowerCase() == b.scheme.toLowerCase() &&
+        a.host.toLowerCase() == b.host.toLowerCase() &&
+        effectivePort(a) == effectivePort(b);
+  }
+
+  static String _maskUrlForError(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || uri.userInfo.isEmpty) return rawUrl;
+    final info = uri.userInfo;
+    final colon = info.indexOf(':');
+    final masked = colon >= 0 ? '${info.substring(0, colon)}:***' : '***';
+    return uri.replace(userInfo: masked).toString();
+  }
+
+  static String _encodeBasicAuthFromUserInfo(String userInfo) {
+    String decodedInfo;
+    try {
+      decodedInfo = Uri.decodeComponent(userInfo);
+    } catch (_) {
+      decodedInfo = userInfo;
+    }
+    return 'Basic ${base64Encode(utf8.encode(decodedInfo))}';
+  }
+
+  static ({Uri cleanUri, Map<String, String> headers}) _extractInitialUriAuth(
+    Uri uri,
+    Map<String, String> headers,
+  ) {
+    final nextHeaders = Map<String, String>.from(headers);
+    if (uri.userInfo.isEmpty) {
+      return (cleanUri: uri, headers: nextHeaders);
+    }
+    final hasAuth =
+        nextHeaders.keys.any((k) => k.toLowerCase() == 'authorization');
+    if (!hasAuth) {
+      nextHeaders['Authorization'] =
+          _encodeBasicAuthFromUserInfo(uri.userInfo);
+    }
+    return (cleanUri: uri.replace(userInfo: ''), headers: nextHeaders);
+  }
+
+  /// Prepares the next hop URI and headers for a manual 301/302/303/307/308
+  /// redirect. On any cross-origin redirect (different host, port, or scheme
+  /// such as HTTPS->HTTP downgrade), strips all case-insensitive
+  /// `Authorization`, `Proxy-Authorization`, and `Cookie` headers. If [nextUri]
+  /// explicitly embeds its own `userInfo`, applies Basic Auth for [nextUri] and
+  /// strips `userInfo` from the wire URL.
+  static ({Uri nextUri, Map<String, String> headers}) prepareRedirectRequest({
+    required Uri currentUri,
+    required Uri nextUri,
+    required Map<String, String> headers,
+  }) {
+    final nextHeaders = Map<String, String>.from(headers);
+    if (!isSameOrigin(currentUri, nextUri)) {
+      nextHeaders.removeWhere((k, _) {
+        final lower = k.toLowerCase();
+        return lower == 'authorization' ||
+            lower == 'proxy-authorization' ||
+            lower == 'cookie';
+      });
+    }
+    var cleanNext = nextUri;
+    if (nextUri.userInfo.isNotEmpty) {
+      nextHeaders.removeWhere((k, _) => k.toLowerCase() == 'authorization');
+      nextHeaders['Authorization'] =
+          _encodeBasicAuthFromUserInfo(nextUri.userInfo);
+      cleanNext = nextUri.replace(userInfo: '');
+    }
+    return (nextUri: cleanNext, headers: nextHeaders);
+  }
+
   Future<({T data, String contentType, int statusCode})> _executeDirect<T>(
     String url, {
     Dio? dio,
@@ -1273,13 +1355,16 @@ class DohResolver {
     Duration? receiveTimeout,
   }) async {
     final client = dio ?? _directDio;
-    var currentUrl = url;
+    final initial = _extractInitialUriAuth(Uri.parse(url), headers);
+    var currentUri = initial.cleanUri;
+    var activeHeaders = initial.headers;
     for (var hop = 0; hop < 4; hop++) {
+      final currentUrl = currentUri.toString();
       final mergedHeaders = <String, dynamic>{
         'User-Agent': defaultUserAgent,
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...headers,
+        ...activeHeaders,
       };
       final resp = await client.get<T>(
         currentUrl,
@@ -1292,18 +1377,26 @@ class DohResolver {
         ),
       );
       final code = resp.statusCode ?? 0;
-      if (code >= 300 && code < 400) {
+      if (_redirectStatusCodes.contains(code)) {
         final loc = resp.headers.value('location')?.trim() ?? '';
         if (loc.isNotEmpty) {
-          currentUrl = Uri.parse(currentUrl).resolve(loc).toString();
+          final resolved = currentUri.resolve(loc);
+          final prepared = prepareRedirectRequest(
+            currentUri: currentUri,
+            nextUri: resolved,
+            headers: activeHeaders,
+          );
+          currentUri = prepared.nextUri;
+          activeHeaders = prepared.headers;
           continue;
         }
       }
       return _validateResponse<T>(currentUrl, resp, responseType);
     }
+    final safeUrl = _maskUrlForError(url);
     throw DioException(
-      requestOptions: RequestOptions(path: url),
-      message: 'Too many redirects for $url',
+      requestOptions: RequestOptions(path: safeUrl),
+      message: 'Too many redirects for $safeUrl',
     );
   }
 
@@ -1316,7 +1409,9 @@ class DohResolver {
     InternetAddress? sourceAddress,
     Duration? receiveTimeout,
   }) async {
-    var targetUri = originalUri;
+    final initial = _extractInitialUriAuth(originalUri, callerHeaders);
+    var targetUri = initial.cleanUri;
+    var activeHeaders = initial.headers;
     for (var hop = 0; hop < 4; hop++) {
       final isHttps = targetUri.scheme.toLowerCase() == 'https';
       final path = targetUri.path.isEmpty ? '/' : targetUri.path;
@@ -1348,7 +1443,7 @@ class DohResolver {
       final mergedHeaders = <String, dynamic>{
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...callerHeaders,
+        ...activeHeaders,
         'Host': targetUri.authority,
         'User-Agent': userAgent,
       };
@@ -1365,13 +1460,19 @@ class DohResolver {
       );
 
       final code = resp.statusCode ?? 0;
-      if (code >= 300 && code < 400) {
+      if (_redirectStatusCodes.contains(code)) {
         final loc = resp.headers.value('location')?.trim() ?? '';
         if (loc.isNotEmpty) {
           final next = targetUri.resolve(loc);
           if (next.host.toLowerCase() == originalUri.host.toLowerCase() ||
               next.host.isEmpty) {
-            targetUri = next;
+            final prepared = prepareRedirectRequest(
+              currentUri: targetUri,
+              nextUri: next,
+              headers: activeHeaders,
+            );
+            targetUri = prepared.nextUri;
+            activeHeaders = prepared.headers;
             continue;
           }
         }
@@ -1379,7 +1480,8 @@ class DohResolver {
       return _validateResponse<T>(requestUrl, resp, responseType);
     }
     throw DioException(
-      requestOptions: RequestOptions(path: originalUri.toString()),
+      requestOptions:
+          RequestOptions(path: _maskUrlForError(originalUri.toString())),
       message: 'Too many redirects via DoH IP $ip',
     );
   }
@@ -1394,7 +1496,9 @@ class DohResolver {
     required ResponseType responseType,
     Duration? receiveTimeout,
   }) async {
-    var targetUri = originalUri;
+    final initial = _extractInitialUriAuth(originalUri, callerHeaders);
+    var targetUri = initial.cleanUri;
+    var activeHeaders = initial.headers;
     for (var hop = 0; hop < 4; hop++) {
       final isHttps = targetUri.scheme.toLowerCase() == 'https';
       final path = targetUri.path.isEmpty ? '/' : targetUri.path;
@@ -1407,7 +1511,7 @@ class DohResolver {
       final mergedHeaders = <String, String>{
         'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
-        ...callerHeaders,
+        ...activeHeaders,
         'Host': targetUri.authority,
         'User-Agent': userAgent,
       };
@@ -1439,11 +1543,17 @@ class DohResolver {
       }
 
       final code = resp.statusCode;
-      if (code >= 300 && code < 400 && resp.location.isNotEmpty) {
+      if (_redirectStatusCodes.contains(code) && resp.location.isNotEmpty) {
         final next = targetUri.resolve(resp.location);
         if (next.host.toLowerCase() == originalUri.host.toLowerCase() ||
             next.host.isEmpty) {
-          targetUri = next;
+          final prepared = prepareRedirectRequest(
+            currentUri: targetUri,
+            nextUri: next,
+            headers: activeHeaders,
+          );
+          targetUri = prepared.nextUri;
+          activeHeaders = prepared.headers;
           continue;
         }
       }

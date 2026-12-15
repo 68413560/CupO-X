@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import '../utils/http_client.dart' as cupo_http;
 import 'source_manager.dart';
 
 /// Supported configuration payload types pushed from a phone browser over LAN.
@@ -204,7 +205,8 @@ class LanPushServer {
         } catch (e) {
           return LanPushResult(
             ok: false,
-            message: '在线订阅拉取或解析失败：$e',
+            message:
+                '在线订阅拉取或解析失败：${cupo_http.HttpClient.redactCredentialsInText('$e')}',
             statusCode: HttpStatus.badRequest,
           );
         }

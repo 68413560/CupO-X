@@ -82,8 +82,9 @@ class CatVodJsEngine {
     CatPawBundleHost? catPawHost,
   })  : _http = httpClient ?? cupo_http.HttpClient(),
         _channel = channel ?? const MethodChannel(kChannelName),
-        _catPawHost = catPawHost ?? CatPawBundleHost.shared,
-        _ownsCatPawHost = catPawHost != null;
+        _catPawHost = catPawHost ?? CatPawBundleHost.shared {
+    _catPawHost.addOnBundleStoppedListener(_onCatPawBundleStopped);
+  }
 
   static const String kChannelName = 'com.cupo.x/js_runtime';
   static const int maxImportDepth = 8;
@@ -94,8 +95,8 @@ class CatVodJsEngine {
   final MethodChannel _channel;
   final Duration nodeRpcTimeout;
   final CatPawBundleHost _catPawHost;
-  final bool _ownsCatPawHost;
-  final Set<String> _initializedCatPawSites = {};
+  final Map<String, int> _initializedCatPawSites = {};
+  final Map<String, String> _initializedCatPawCacheKeys = {};
 
   final Map<String, String> _moduleSourceCache = {};
   final Map<String, String> _localStore = {};
@@ -115,8 +116,24 @@ class CatVodJsEngine {
   /// Recent structured runtime/parsing error messages for diagnostics & tests.
   List<String> get recentErrors => List.unmodifiable(_recentErrors);
 
+  void _onCatPawBundleStopped(String cacheKey, int instanceId) {
+    final toRemove = <String>[];
+    _initializedCatPawSites.forEach((initKey, boundId) {
+      if (boundId == instanceId ||
+          _initializedCatPawCacheKeys[initKey] == cacheKey) {
+        toRemove.add(initKey);
+      }
+    });
+    for (final k in toRemove) {
+      _initializedCatPawSites.remove(k);
+      _initializedCatPawCacheKeys.remove(k);
+    }
+  }
+
   void _recordError(String stage, String siteKey, Object error) {
-    final entry = '[CatVodJsEngine][$siteKey][$stage] $error';
+    final safeSite = cupo_http.HttpClient.redactCredentialsInText(siteKey);
+    final safeErr = cupo_http.HttpClient.redactCredentialsInText('$error');
+    final entry = '[CatVodJsEngine][$safeSite][$stage] $safeErr';
     _recentErrors.add(entry);
     if (_recentErrors.length > 50) {
       _recentErrors.removeAt(0);
@@ -137,13 +154,44 @@ class CatVodJsEngine {
     return _categoryFiltersCache['$siteKey::$typeId'] ?? const [];
   }
 
-  /// Clears cached JS modules & spider sessions (e.g. after subscription update).
-  Future<void> clearCache() async {
+  /// Stops any running or starting CatPawNode bundle processes not referenced
+  /// by [keepBundleUrls] (even when backed by [CatPawBundleHost.shared]).
+  Future<void> stopUnusedCatPawBundles({
+    Set<String> keepBundleUrls = const {},
+  }) async {
+    if (keepBundleUrls.isEmpty) {
+      _initializedCatPawSites.clear();
+      _initializedCatPawCacheKeys.clear();
+      await _catPawHost.disposeAll();
+      return;
+    }
+    final keepKeys = keepBundleUrls
+        .map(CatPawBundleHost.bundleCacheKey)
+        .toSet();
+    final activeKeys = _catPawHost.activeBundleKeys;
+    for (final key in activeKeys) {
+      if (!keepKeys.contains(key)) {
+        await _catPawHost.stopBundle(key);
+        _initializedCatPawSites.removeWhere(
+          (initKey, _) => _initializedCatPawCacheKeys[initKey] == key,
+        );
+        _initializedCatPawCacheKeys.removeWhere((_, v) => v == key);
+      }
+    }
+  }
+
+  /// Clears cached JS modules, spider sessions, and stops stale CatPawNode
+  /// bundle hosts (preserving only bundles listed in [keepBundleUrls]).
+  Future<void> clearCache({Set<String> keepBundleUrls = const {}}) async {
     _moduleSourceCache.clear();
     _categoryFiltersCache.clear();
-    _initializedCatPawSites.clear();
     final oldSessions = _sessions.values.toList();
     _sessions.clear();
+    await stopUnusedCatPawBundles(keepBundleUrls: keepBundleUrls);
+    if (keepBundleUrls.isNotEmpty) {
+      _initializedCatPawSites.clear();
+      _initializedCatPawCacheKeys.clear();
+    }
     final drv = _driver;
     if (drv != null) {
       for (final s in oldSessions) {
@@ -155,6 +203,7 @@ class CatVodJsEngine {
   }
 
   Future<void> dispose() async {
+    _catPawHost.removeOnBundleStoppedListener(_onCatPawBundleStopped);
     await clearCache();
     final drv = _driver;
     _driver = null;
@@ -162,17 +211,17 @@ class CatVodJsEngine {
     if (drv != null) {
       await drv.dispose();
     }
-    if (_ownsCatPawHost) {
-      await _catPawHost.dispose();
-    }
   }
 
   Future<void> _ensureCatPawSiteInitialized(
     SiteConfig site,
     ({String bundleUrl, String spiderPath}) bundleSite,
   ) async {
-    final initKey = '${bundleSite.bundleUrl}|${bundleSite.spiderPath}|${site.ext}';
-    if (_initializedCatPawSites.contains(initKey)) return;
+    final cacheKey = CatPawBundleHost.bundleCacheKey(bundleSite.bundleUrl);
+    final initKey = '$cacheKey|${bundleSite.spiderPath}|${site.ext}';
+    final instanceId =
+        await _catPawHost.ensureBundleInstanceId(bundleSite.bundleUrl);
+    if (_initializedCatPawSites[initKey] == instanceId) return;
     dynamic extBody = const <String, dynamic>{};
     final trimmed = site.ext.trim();
     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
@@ -185,9 +234,49 @@ class CatVodJsEngine {
       bundleUrl: bundleSite.bundleUrl,
       spiderPath: bundleSite.spiderPath,
       action: 'init',
-      body: extBody is Map<String, dynamic> ? extBody : const <String, dynamic>{},
+      body:
+          extBody is Map<String, dynamic> ? extBody : const <String, dynamic>{},
     );
-    _initializedCatPawSites.add(initKey);
+    final currentId = _catPawHost.getRunningInstanceId(bundleSite.bundleUrl);
+    if (currentId == instanceId) {
+      _initializedCatPawSites[initKey] = instanceId;
+      _initializedCatPawCacheKeys[initKey] = cacheKey;
+    }
+  }
+
+  Future<dynamic> _callCatPawAction(
+    SiteConfig site,
+    ({String bundleUrl, String spiderPath}) bundleSite, {
+    required String action,
+    Map<String, dynamic>? body,
+  }) async {
+    await _ensureCatPawSiteInitialized(site, bundleSite);
+    try {
+      return await _catPawHost.callSpider(
+        bundleUrl: bundleSite.bundleUrl,
+        spiderPath: bundleSite.spiderPath,
+        action: action,
+        body: body,
+      );
+    } on SocketException {
+      await _catPawHost.stopBundle(bundleSite.bundleUrl);
+      await _ensureCatPawSiteInitialized(site, bundleSite);
+      return _catPawHost.callSpider(
+        bundleUrl: bundleSite.bundleUrl,
+        spiderPath: bundleSite.spiderPath,
+        action: action,
+        body: body,
+      );
+    } on HttpException {
+      await _catPawHost.stopBundle(bundleSite.bundleUrl);
+      await _ensureCatPawSiteInitialized(site, bundleSite);
+      return _catPawHost.callSpider(
+        bundleUrl: bundleSite.bundleUrl,
+        spiderPath: bundleSite.spiderPath,
+        action: action,
+        body: body,
+      );
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -211,10 +300,9 @@ class CatVodJsEngine {
     final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
     final dynamic rawHome;
     if (bundleSite != null) {
-      await _ensureCatPawSiteInitialized(site, bundleSite);
-      rawHome = await _catPawHost.callSpider(
-        bundleUrl: bundleSite.bundleUrl,
-        spiderPath: bundleSite.spiderPath,
+      rawHome = await _callCatPawAction(
+        site,
+        bundleSite,
         action: 'home',
         body: const {'filter': true},
       );
@@ -256,9 +344,9 @@ class CatVodJsEngine {
       try {
         final dynamic rawHomeVod;
         if (bundleSite != null) {
-          rawHomeVod = await _catPawHost.callSpider(
-            bundleUrl: bundleSite.bundleUrl,
-            spiderPath: bundleSite.spiderPath,
+          rawHomeVod = await _callCatPawAction(
+            site,
+            bundleSite,
             action: 'homeVod',
             body: const {},
           );
@@ -281,10 +369,9 @@ class CatVodJsEngine {
     final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
     final dynamic raw;
     if (bundleSite != null) {
-      await _ensureCatPawSiteInitialized(site, bundleSite);
-      raw = await _catPawHost.callSpider(
-        bundleUrl: bundleSite.bundleUrl,
-        spiderPath: bundleSite.spiderPath,
+      raw = await _callCatPawAction(
+        site,
+        bundleSite,
         action: 'homeVod',
         body: const {},
       );
@@ -312,10 +399,9 @@ class CatVodJsEngine {
     final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
     final dynamic raw;
     if (bundleSite != null) {
-      await _ensureCatPawSiteInitialized(site, bundleSite);
-      raw = await _catPawHost.callSpider(
-        bundleUrl: bundleSite.bundleUrl,
-        spiderPath: bundleSite.spiderPath,
+      raw = await _callCatPawAction(
+        site,
+        bundleSite,
         action: 'category',
         body: {
           'id': typeId,
@@ -348,10 +434,9 @@ class CatVodJsEngine {
       final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
       final dynamic raw;
       if (bundleSite != null) {
-        await _ensureCatPawSiteInitialized(site, bundleSite);
-        raw = await _catPawHost.callSpider(
-          bundleUrl: bundleSite.bundleUrl,
-          spiderPath: bundleSite.spiderPath,
+        raw = await _callCatPawAction(
+          site,
+          bundleSite,
           action: 'detail',
           body: {'id': vodId},
         );
@@ -406,10 +491,9 @@ class CatVodJsEngine {
       final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
       final dynamic raw;
       if (bundleSite != null) {
-        await _ensureCatPawSiteInitialized(site, bundleSite);
-        raw = await _catPawHost.callSpider(
-          bundleUrl: bundleSite.bundleUrl,
-          spiderPath: bundleSite.spiderPath,
+        raw = await _callCatPawAction(
+          site,
+          bundleSite,
           action: 'search',
           body: {'wd': kw, 'quick': quick, 'page': '$page'},
         );
@@ -437,10 +521,9 @@ class CatVodJsEngine {
       final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
       final dynamic raw;
       if (bundleSite != null) {
-        await _ensureCatPawSiteInitialized(site, bundleSite);
-        raw = await _catPawHost.callSpider(
-          bundleUrl: bundleSite.bundleUrl,
-          spiderPath: bundleSite.spiderPath,
+        raw = await _callCatPawAction(
+          site,
+          bundleSite,
           action: 'play',
           body: {'flag': flag, 'id': id, 'flags': flags},
         );
@@ -623,7 +706,10 @@ class CatVodJsEngine {
         try {
           raw = await _fetchModuleSource(modUrl);
         } catch (e) {
-          _recordError('bundle', entryUrl, 'Dependency fetch failed ($modUrl): $e');
+          final safeEntry = cupo_http.HttpClient.maskUserInfoForDisplay(entryUrl);
+          final safeMod = cupo_http.HttpClient.maskUserInfoForDisplay(modUrl);
+          final safeErr = cupo_http.HttpClient.redactCredentialsInText('$e');
+          _recordError('bundle', safeEntry, 'Dependency fetch failed ($safeMod): $safeErr');
           const stub = '// unavailable external dependency degraded safely';
           _moduleSourceCache[modUrl] = stub;
           orderedModules.add((id: modUrl, body: stub));
@@ -633,10 +719,12 @@ class CatVodJsEngine {
           throw const CatVodUnsupportedBytecodeException();
         }
         if (_looksLikeHtmlErrorPage(raw)) {
+          final safeEntry = cupo_http.HttpClient.maskUserInfoForDisplay(entryUrl);
+          final safeMod = cupo_http.HttpClient.maskUserInfoForDisplay(modUrl);
           _recordError(
             'bundle',
-            entryUrl,
-            'Dependency returned HTML error/WAF page ($modUrl); degraded safely',
+            safeEntry,
+            'Dependency returned HTML error/WAF page ($safeMod); degraded safely',
           );
           const stub = '// HTML error page dependency degraded safely';
           _moduleSourceCache[modUrl] = stub;
@@ -2054,12 +2142,12 @@ class CatVodJsEngine {
   }
 
   static Future<String?> _findExecutable(List<String> names) async {
+    if (names.any((n) => n == 'node' || n == 'node.exe')) {
+      final nodePath = await CatPawBundleHost.findNodeExecutable();
+      if (nodePath != null) return nodePath;
+    }
     final candidates = <String>[
       ...names,
-      if (Platform.isMacOS) ...[
-        '/opt/homebrew/bin/node',
-        '/usr/local/bin/node',
-      ],
     ];
     for (final bin in candidates) {
       try {

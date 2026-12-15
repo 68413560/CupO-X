@@ -93,11 +93,86 @@ class HttpClient {
     );
   }
 
-  /// Removes `user:pass@` from [rawUrl] for safe logging / UI display.
+  static final RegExp _urlCredentialsPattern = RegExp(
+    r'([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@?#]+)@',
+  );
+  static final RegExp _basicAuthHeaderPattern = RegExp(
+    r'(authorization\s*[:=]\s*basic\s+)[A-Za-z0-9+/=]+',
+    caseSensitive: false,
+  );
+
+  /// Removes `user:pass@` from [rawUrl] for safe logging / cache keying.
   static String stripUserInfoForDisplay(String rawUrl) {
     final uri = Uri.tryParse(rawUrl.trim());
     if (uri == null || uri.userInfo.isEmpty) return rawUrl.trim();
     return uri.replace(userInfo: '').toString();
+  }
+
+  /// Masks embedded credentials in [rawUrl] for UI display & logs
+  /// (e.g. `https://user:pass@host/path` -> `https://user:***@host/path`),
+  /// preserving username hint while never exposing plaintext passwords.
+  static String maskUserInfoForDisplay(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty) return '';
+    final uri = Uri.tryParse(trimmed);
+    if (uri != null && uri.userInfo.isNotEmpty) {
+      final info = uri.userInfo;
+      final colon = info.indexOf(':');
+      final maskedInfo = colon >= 0 ? '${info.substring(0, colon)}:***' : '***';
+      return uri.replace(userInfo: maskedInfo).toString();
+    }
+    return redactCredentialsInText(trimmed);
+  }
+
+  /// Redacts all embedded `scheme://user:pass@` credentials and
+  /// `Authorization: Basic ...` tokens inside arbitrary error messages or logs.
+  static String redactCredentialsInText(String text) {
+    if (text.isEmpty) return text;
+    var out = text;
+    if (out.contains('@')) {
+      out = out.replaceAllMapped(_urlCredentialsPattern, (m) {
+        final schemePrefix = m.group(1)!;
+        final userInfo = m.group(2)!;
+        final colon = userInfo.indexOf(':');
+        final masked =
+            colon >= 0 ? '${userInfo.substring(0, colon)}:***' : '***';
+        return '$schemePrefix$masked@';
+      });
+    }
+    if (out.toLowerCase().contains('basic ')) {
+      out = out.replaceAllMapped(
+        _basicAuthHeaderPattern,
+        (m) => '${m.group(1)}***',
+      );
+    }
+    return out;
+  }
+
+  /// Sends a lightweight `HEAD` request (with embedded Basic Auth extraction)
+  /// to inspect status code & `Content-Length` without downloading large bodies.
+  Future<Response<dynamic>> headResponse(
+    String url, {
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    bool followRedirects = true,
+    bool Function(int?)? validateStatus,
+  }) async {
+    final auth = extractBasicAuth(url, existingHeaders: headers);
+    final mergedHeaders = <String, dynamic>{
+      'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
+      ...auth.authHeaders,
+      ...?headers,
+    };
+    return _dio.head<dynamic>(
+      auth.cleanUrl,
+      options: Options(
+        headers: mergedHeaders,
+        receiveTimeout: receiveTimeout,
+        followRedirects: followRedirects,
+        validateStatus: validateStatus,
+      ),
+    );
   }
 
   Future<Response<String>> getResponse(
@@ -251,6 +326,8 @@ class HttpClient {
 
   /// Fetches text via [dohResolver], automatically bypassing Clash Fake-IP
   /// (`198.18.0.0/15`), EdgeOne `567`, `404 MCP_VCLOUD_LIVE`, or timeouts.
+  /// Any cross-origin / scheme-downgrade redirects inside [dohResolver] strip
+  /// `Authorization`, `Proxy-Authorization`, and `Cookie` automatically.
   Future<String> getTextWithDohBypass(
     String url, {
     Map<String, String>? headers,
@@ -258,12 +335,13 @@ class HttpClient {
     bool forceBypass = false,
   }) {
     final auth = extractBasicAuth(url, existingHeaders: headers);
-    final mergedHeaders = auth.authHeaders.isEmpty
-        ? headers
-        : <String, String>{...auth.authHeaders, ...?headers};
+    final mergedHeaders = <String, String>{
+      ...auth.authHeaders,
+      ...?headers,
+    };
     return dohResolver.getTextWithBypass(
       auth.cleanUrl,
-      headers: mergedHeaders,
+      headers: mergedHeaders.isEmpty ? null : mergedHeaders,
       receiveTimeout: receiveTimeout,
       forceBypass: forceBypass,
     );

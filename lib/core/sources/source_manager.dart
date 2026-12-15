@@ -14,6 +14,7 @@ import '../update/update_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
 import '../utils/title_cleaner.dart';
+import 'catpaw_bundle_host.dart';
 import 'catvod_js_engine.dart';
 import 'cms_source_engine.dart';
 import 'douban_discovery_engine.dart';
@@ -260,6 +261,9 @@ class SourceManager extends ChangeNotifier {
             .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
             .toList(),
       );
+      await _catvodJsEngine.stopUnusedCatPawBundles(
+        keepBundleUrls: _extractCatPawBundleUrls(_sites),
+      );
       await storage.saveSites(_sites);
     }
     if (lives != null && lives.isNotEmpty) {
@@ -276,6 +280,9 @@ class SourceManager extends ChangeNotifier {
       ..removeWhere((s) => s.key == site.key);
     updated.insert(0, site);
     _sites = updated;
+    await _catvodJsEngine.stopUnusedCatPawBundles(
+      keepBundleUrls: _extractCatPawBundleUrls(_sites),
+    );
     await storage.saveSites(_sites);
     if (_activeSiteKey.isEmpty ||
         DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey)) {
@@ -425,6 +432,9 @@ class SourceManager extends ChangeNotifier {
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == siteKey);
     _sites = updated;
+    await _catvodJsEngine.stopUnusedCatPawBundles(
+      keepBundleUrls: _extractCatPawBundleUrls(_sites),
+    );
     await storage.saveSites(_sites);
     if (_activeSiteKey == siteKey) {
       _activeSiteKey = _sites.isNotEmpty ? _sites.first.key : '';
@@ -1128,6 +1138,29 @@ class SourceManager extends ChangeNotifier {
     return pool.first;
   }
 
+  Future<void> clearSubscription() async {
+    _sites = const [];
+    _activeSiteKey = DoubanDiscoveryEngine.siteKey;
+    _homeData = const HomePageData();
+    _homeError = '';
+    await storage.setSubscriptionUrl('');
+    await storage.saveSites(_sites);
+    await storage.setActiveSiteKey(_activeSiteKey);
+    await _catvodJsEngine.clearCache();
+    notifyListeners();
+  }
+
+  static Set<String> _extractCatPawBundleUrls(Iterable<SiteConfig> sites) {
+    final out = <String>{};
+    for (final s in sites) {
+      final parsed = CatPawBundleHost.parseBundleSiteUrl(s.apiUrl);
+      if (parsed != null) {
+        out.add(parsed.bundleUrl);
+      }
+    }
+    return out;
+  }
+
   Future<void> _applyImportResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
@@ -1137,12 +1170,14 @@ class SourceManager extends ChangeNotifier {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
     }
     if (result.sites.isNotEmpty) {
-      unawaited(_catvodJsEngine.clearCache());
-      _sites = _sortSitesByOrder(
+      final nextSites = _sortSitesByOrder(
         result.sites
             .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
             .toList(),
       );
+      final keepBundleUrls = _extractCatPawBundleUrls(nextSites);
+      await _catvodJsEngine.clearCache(keepBundleUrls: keepBundleUrls);
+      _sites = nextSites;
       await storage.saveSites(_sites);
       if (activateFirstSite && _sites.isNotEmpty) {
         final chosen = _pickInitialActiveSite(_sites);
