@@ -119,84 +119,72 @@ class QuarkDriveEngine {
   final Map<String, ({bool isVip, DateTime expiresAt})> _vipCache = {};
 
   /// Normalizes a cookie string into a stable cache key so refreshing
-  /// ephemeral session tokens like `__puus` does not bust the VIP cache.
+  /// ephemeral session tokens like `__puus` does not bust the VIP cache when
+  /// a non-empty primary account identifier (`__pus`, `b-user-id`, `ctoken`)
+  /// is present, while preserving full normalized cookies (including `__puus`)
+  /// when no primary key exists so distinct accounts never collide.
   static String vipCacheKeyFor(String cookie) {
     final trimmed = cookie.trim();
     if (trimmed.isEmpty) return '';
-    final parts = trimmed
-        .split(';')
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty)
-        .toList();
-    for (final p in parts) {
-      final lower = p.toLowerCase();
-      if (lower.startsWith('__pus=') || lower.startsWith('b-user-id=')) {
-        return p;
+    final normalizedPairs = <String>[];
+    final identityPairs = <String, String>{};
+    for (final rawPart in trimmed.split(';')) {
+      final part = rawPart.trim();
+      if (part.isEmpty) continue;
+      final eq = part.indexOf('=');
+      if (eq <= 0) {
+        normalizedPairs.add(part);
+        continue;
+      }
+      final key = part.substring(0, eq).trim().toLowerCase();
+      final value = part.substring(eq + 1).trim();
+      if (key.isEmpty || value.isEmpty) continue;
+      normalizedPairs.add('$key=$value');
+      if (key == '__pus' || key == 'b-user-id' || key == 'ctoken') {
+        identityPairs[key] = value;
       }
     }
-    final stable = parts
-        .where((p) => !p.toLowerCase().startsWith('__puus='))
-        .join('; ');
-    return stable.isNotEmpty ? stable : trimmed;
+    for (final primaryKey in const ['__pus', 'b-user-id', 'ctoken']) {
+      final v = identityPairs[primaryKey];
+      if (v != null && v.isNotEmpty) {
+        return '$primaryKey=$v';
+      }
+    }
+    if (normalizedPairs.isEmpty) return trimmed;
+    normalizedPairs.sort();
+    return 'full:${normalizedPairs.join('; ')}';
   }
 
-  /// Strictly validates Quark / UC `/1/clouddrive/member` `data` payload to
-  /// prevent expired VIP/88VIP/trial accounts from being misclassified as VIP.
-  ///
-  /// Checks `member_type`, `member_status` (`PAID` vs `UNPAID`/`EXPIRED`), and
-  /// all known expiry timestamps (supporting both Unix seconds and ms).
-  static bool isVipMemberData(Map<dynamic, dynamic> data, {DateTime? now}) {
+  /// Resolves tri-state membership status from Quark / UC `/1/clouddrive/member`
+  /// `data` payload:
+  /// - `true`: confirmed active VIP/SVIP/88VIP/trial (any VIP `member_type` with
+  ///   a valid future expiry `exp_at > now` is always `true`, never vetoed by
+  ///   `member_status` `UNPAID`/`FREE`/`TRIAL`).
+  /// - `false`: confirmed non-VIP (`NORMAL`/free, explicit expired timestamp
+  ///   `0 < exp_at <= now`, or all statuses explicitly `EXPIRED`/`INVALID`).
+  /// - `null`: missing/ambiguous payload (must NOT be cached or used to demote
+  ///   original 4K playback).
+  static bool? resolveVipMemberStatus(
+    Map<dynamic, dynamic> data, {
+    DateTime? now,
+  }) {
     final memberType =
         (data['member_type'] ?? '').toString().trim().toUpperCase();
-    if (memberType.isEmpty ||
-        memberType == 'NORMAL' ||
-        memberType == 'FREE' ||
-        memberType == 'NONE' ||
-        memberType.startsWith('EXPIRED') ||
-        memberType.contains('UNPAID')) {
-      return false;
-    }
+    final topStatus = (data['vip_status'] ?? data['status'] ?? '')
+        .toString()
+        .trim()
+        .toUpperCase();
 
-    final isRecognizedVipType =
-        memberType.contains('VIP') || memberType.contains('SVIP');
-    if (!isRecognizedVipType) return false;
-
-    final topStatus =
-        (data['vip_status'] ?? data['status'] ?? '').toString().trim().toUpperCase();
-    if (topStatus == 'EXPIRED' ||
-        topStatus == 'UNPAID' ||
-        topStatus == 'INVALID') {
-      return false;
-    }
-
+    final normalizedMap = <String, String>{};
     if (data['member_status'] is Map) {
       final statusMap = data['member_status'] as Map;
-      final normalizedMap = <String, String>{};
       statusMap.forEach((k, v) {
-        normalizedMap[k.toString().trim().toUpperCase()] =
-            (v ?? '').toString().trim().toUpperCase();
+        final key = k.toString().trim().toUpperCase();
+        final val = (v ?? '').toString().trim().toUpperCase();
+        if (key.isNotEmpty && val.isNotEmpty) {
+          normalizedMap[key] = val;
+        }
       });
-      final directStatus = normalizedMap[memberType];
-      if (directStatus != null &&
-          (directStatus == 'UNPAID' ||
-              directStatus == 'EXPIRED' ||
-              directStatus == 'INVALID')) {
-        return false;
-      }
-      final vipEntries = normalizedMap.entries
-          .where((e) => e.key.contains('VIP') || e.key.contains('SVIP'))
-          .toList();
-      if (vipEntries.isNotEmpty) {
-        final anyPaid = vipEntries.any(
-          (e) =>
-              e.value == 'PAID' ||
-              e.value == 'ACTIVE' ||
-              e.value == 'VALID' ||
-              e.value == '1' ||
-              e.value == 'TRUE',
-        );
-        if (!anyPaid) return false;
-      }
     }
 
     const expiryKeys = <String>[
@@ -224,18 +212,83 @@ class QuarkDriveEngine {
         maxExpiryMs = expMs;
       }
     }
-    if (hasExpiryField) {
-      return maxExpiryMs > nowMs;
+
+    // Empty/anomalous payload with no identity fields at all -> unknown (`null`).
+    if (memberType.isEmpty &&
+        !hasExpiryField &&
+        normalizedMap.isEmpty &&
+        topStatus.isEmpty) {
+      return null;
     }
 
-    // `EXP_SVIP` without any future expiry timestamp is treated conservatively
-    // as expired/non-VIP to avoid false VIP classification.
-    if (memberType == 'EXP_SVIP') {
+    if (memberType == 'NORMAL' ||
+        memberType == 'FREE' ||
+        memberType == 'NONE' ||
+        memberType.startsWith('EXPIRED') ||
+        memberType.contains('UNPAID')) {
       return false;
+    }
+
+    final isRecognizedVipType =
+        memberType.contains('VIP') || memberType.contains('SVIP');
+
+    // Explicit expiry timestamp takes priority over `member_status`
+    // `UNPAID`/`FREE`/`TRIAL` so 88VIP and active trial SVIPs (`EXP_SVIP`) are
+    // never falsely demoted.
+    if (hasExpiryField) {
+      if (maxExpiryMs > nowMs) {
+        return isRecognizedVipType || memberType.isEmpty ? true : false;
+      }
+      return false;
+    }
+
+    if (memberType.isNotEmpty && !isRecognizedVipType) {
+      return false;
+    }
+
+    if (topStatus == 'EXPIRED' || topStatus == 'INVALID') {
+      return false;
+    }
+
+    if (normalizedMap.isNotEmpty) {
+      final directStatus = memberType.isNotEmpty ? normalizedMap[memberType] : null;
+      if (directStatus == 'EXPIRED' || directStatus == 'INVALID') {
+        return false;
+      }
+      final vipEntries = normalizedMap.entries
+          .where((e) => e.key.contains('VIP') || e.key.contains('SVIP'))
+          .toList();
+      if (vipEntries.isNotEmpty) {
+        final anyPaid = vipEntries.any(
+          (e) =>
+              e.value == 'PAID' ||
+              e.value == 'ACTIVE' ||
+              e.value == 'VALID' ||
+              e.value == '1' ||
+              e.value == 'TRUE',
+        );
+        if (anyPaid) return true;
+        final allExpired = vipEntries.every(
+          (e) => e.value == 'EXPIRED' || e.value == 'INVALID',
+        );
+        if (allExpired) return false;
+        // `UNPAID` / `FREE` / `TRIAL` without an expiry timestamp is ambiguous
+        // (e.g. 88VIP / bundled trial): return `null` rather than risking false demotion.
+        return null;
+      }
+    }
+
+    // `EXP_SVIP` without any expiry timestamp or explicit status is ambiguous.
+    if (memberType == 'EXP_SVIP' || memberType.isEmpty) {
+      return null;
     }
 
     return true;
   }
+
+  /// Boolean convenience wrapper around [resolveVipMemberStatus].
+  static bool isVipMemberData(Map<dynamic, dynamic> data, {DateTime? now}) =>
+      resolveVipMemberStatus(data, now: now) == true;
 
   /// Pure dual-channel stream builder for Quark & UC Drive:
   /// - Confirmed non-VIP (`isVip == false`) with available `v2/play` transcoded
@@ -532,12 +585,17 @@ class QuarkDriveEngine {
           '?pr=ucpro&fr=pc&fetch_subscribe=true&__ch=0&fetch_identity=true',
           headers: playbackHeadersFor(trimmed),
         );
-        if (memberJson is Map && memberJson['data'] is Map) {
+        if (memberJson is Map &&
+            _isApiOk(memberJson) &&
+            memberJson['data'] is Map) {
           final data = memberJson['data'] as Map;
           totalBytes = _toInt(data['total_capacity']);
           usedBytes = _toInt(data['use_capacity']);
-          isVip = isVipMemberData(data);
-          vipResolved = true;
+          final resolvedVip = resolveVipMemberStatus(data);
+          if (resolvedVip != null) {
+            isVip = resolvedVip;
+            vipResolved = true;
+          }
         }
       } catch (_) {
         // Quota fetch is best-effort.

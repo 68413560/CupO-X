@@ -362,6 +362,14 @@ class _PlayerPageState extends State<PlayerPage> {
       _throttleGuard.reset();
       return;
     }
+    if (!AccountThrottleAutoSwitchGuard.shouldSamplePlayback(
+      isPlaying: _isPlaying,
+      isDraggingSlider: _isDraggingSlider,
+      hasError: _errorMessage.isNotEmpty,
+      isResolving: _isResolving,
+    )) {
+      return;
+    }
     final currentVariant =
         (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
             ? _variants[_selectedVariantIndex]
@@ -371,10 +379,16 @@ class _PlayerPageState extends State<PlayerPage> {
       _throttleGuard.reset();
       return;
     }
+    final Duration? bufferedAhead = _duration.inMilliseconds > 0
+        ? (_bufferedPosition > _position
+            ? _bufferedPosition - _position
+            : Duration.zero)
+        : null;
     final triggered = _throttleGuard.recordSample(
       isBuffering: _isBuffering,
       speedBps: speedBps,
       activeWorkers: activeWorkers,
+      bufferedAhead: bufferedAhead,
     );
     if (!triggered) return;
 

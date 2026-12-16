@@ -94,7 +94,7 @@ class UcDriveEngine {
     final data = memberJson['data'] as Map;
     final totalBytes = _toInt(data['total_capacity']);
     final usedBytes = _toInt(data['use_capacity']);
-    final isVip = QuarkDriveEngine.isVipMemberData(data);
+    final resolvedVip = QuarkDriveEngine.resolveVipMemberStatus(data);
     if (realNick.isEmpty) {
       realNick = (data['nickname'] ?? '').toString().trim();
     }
@@ -105,8 +105,8 @@ class UcDriveEngine {
       nickname: realNick.isNotEmpty ? realNick : 'UC 网盘用户',
       totalBytes: totalBytes,
       usedBytes: usedBytes,
-      isVip: isVip,
-      vipResolved: true,
+      isVip: resolvedVip ?? false,
+      vipResolved: resolvedVip != null,
     );
   }
 

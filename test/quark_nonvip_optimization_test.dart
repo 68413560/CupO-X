@@ -67,61 +67,112 @@ void main() {
     final futureMs =
         fixedNow.add(const Duration(days: 30)).millisecondsSinceEpoch;
 
-    test('expired VIP/SVIP/EXP_SVIP/UNPAID accounts evaluate to isVip = false', () {
+    test('expired VIP/SVIP/UNPAID/88VIP tri-state membership rules never veto active VIPs', () {
+      // Confirmed non-VIP: NORMAL, expired timestamps (sec/ms), or explicit EXPIRED status.
       expect(
-        QuarkDriveEngine.isVipMemberData(
+        QuarkDriveEngine.resolveVipMemberStatus(
           {'member_type': 'NORMAL'},
           now: fixedNow,
         ),
         isFalse,
       );
       expect(
-        QuarkDriveEngine.isVipMemberData(
+        QuarkDriveEngine.resolveVipMemberStatus(
           {'member_type': 'VIP', 'vip_expired_at': pastSec},
           now: fixedNow,
         ),
         isFalse,
       );
       expect(
-        QuarkDriveEngine.isVipMemberData(
+        QuarkDriveEngine.resolveVipMemberStatus(
           {'member_type': 'SUPER_VIP', 'member_expired_at': pastMs},
           now: fixedNow,
         ),
         isFalse,
       );
       expect(
-        QuarkDriveEngine.isVipMemberData(
+        QuarkDriveEngine.resolveVipMemberStatus(
           {'member_type': 'SVIP', 'svip_exp_at': pastSec},
           now: fixedNow,
         ),
         isFalse,
       );
       expect(
-        QuarkDriveEngine.isVipMemberData(
+        QuarkDriveEngine.resolveVipMemberStatus(
+          {'member_type': 'EXP_SVIP', 'super_vip_exp_at': pastMs},
+          now: fixedNow,
+        ),
+        isFalse,
+      );
+      expect(
+        QuarkDriveEngine.resolveVipMemberStatus(
+          {
+            'member_type': 'SUPER_VIP',
+            'member_status': {'NORMAL': 'EXPIRED', 'SUPER_VIP': 'EXPIRED'},
+          },
+          now: fixedNow,
+        ),
+        isFalse,
+      );
+
+      // Ambiguous payloads without expiry timestamp return `null` (never demote real VIP).
+      expect(
+        QuarkDriveEngine.resolveVipMemberStatus(
           {
             'member_type': 'SUPER_VIP',
             'member_status': {'NORMAL': 'UNPAID', 'SUPER_VIP': 'UNPAID'},
           },
           now: fixedNow,
         ),
-        isFalse,
+        isNull,
       );
       expect(
-        QuarkDriveEngine.isVipMemberData(
+        QuarkDriveEngine.resolveVipMemberStatus(
           {'member_type': 'EXP_SVIP'},
           now: fixedNow,
         ),
-        isFalse,
+        isNull,
       );
       expect(
-        QuarkDriveEngine.isVipMemberData(
-          {'member_type': 'EXP_SVIP', 'super_vip_exp_at': pastMs},
-          now: fixedNow,
-        ),
-        isFalse,
+        QuarkDriveEngine.resolveVipMemberStatus(const {}, now: fixedNow),
+        isNull,
       );
 
-      // Active VIP / SVIP with future seconds or ms timestamps remain true.
+      // P0-1: 88VIP / EXP_SVIP with future `exp_at > now` MUST be true even
+      // when `member_status` carries `UNPAID` / `FREE` / `TRIAL`.
+      expect(
+        QuarkDriveEngine.resolveVipMemberStatus(
+          {
+            'member_type': 'EXP_SVIP',
+            'member_status': {'NORMAL': 'UNPAID', 'SUPER_VIP': 'UNPAID'},
+            'super_vip_exp_at': futureMs,
+          },
+          now: fixedNow,
+        ),
+        isTrue,
+      );
+      expect(
+        QuarkDriveEngine.resolveVipMemberStatus(
+          {
+            'member_type': '88VIP',
+            'member_status': {'VIP': 'FREE'},
+            'vip_expired_at': futureSec,
+          },
+          now: fixedNow,
+        ),
+        isTrue,
+      );
+      expect(
+        QuarkDriveEngine.resolveVipMemberStatus(
+          {
+            'member_type': 'SUPER_VIP',
+            'member_status': {'SUPER_VIP': 'TRIAL'},
+            'member_exp_at': futureSec,
+          },
+          now: fixedNow,
+        ),
+        isTrue,
+      );
       expect(
         QuarkDriveEngine.isVipMemberData(
           {
@@ -140,16 +191,9 @@ void main() {
         ),
         isTrue,
       );
-      expect(
-        QuarkDriveEngine.isVipMemberData(
-          {'member_type': 'EXP_SVIP', 'member_exp_at': futureSec},
-          now: fixedNow,
-        ),
-        isTrue,
-      );
     });
 
-    test('UC parseVerifyResponse also rejects expired VIP timestamps', () {
+    test('UC parseVerifyResponse rejects expired VIPs and marks empty identity payloads unresolved', () {
       final parsed = UcDriveEngine.parseVerifyResponse(
         infoJson: {
           'success': true,
@@ -169,9 +213,95 @@ void main() {
       expect(parsed, isNotNull);
       expect(parsed!.isVip, isFalse);
       expect(parsed.vipResolved, isTrue);
+
+      final emptyIdentity = UcDriveEngine.parseVerifyResponse(
+        infoJson: {
+          'success': true,
+          'data': {'nickname': 'NoMemberTypeUc'},
+        },
+        memberJson: {
+          'status': 200,
+          'code': 0,
+          'data': {'total_capacity': 1024 * 1024},
+        },
+      );
+      expect(emptyIdentity, isNotNull);
+      expect(emptyIdentity!.vipResolved, isFalse);
     });
 
-    test('vipCacheKeyFor ignores rotating __puus session tokens', () {
+    test('P0-2: anomalous HTTP 200 error body or empty data:{} never pollutes 30-min VIP cache', () async {
+      final futureMs =
+          DateTime.now().add(const Duration(days: 60)).millisecondsSinceEpoch;
+      var memberCalls = 0;
+      final dio = Dio()
+        ..httpClientAdapter = _MockAdapter((options) async {
+          final u = options.uri.toString();
+          if (u.contains('pan.quark.cn/account/info')) {
+            return ResponseBody.fromString(
+              jsonEncode({
+                'success': true,
+                'data': {'nickname': 'RealVipUser'},
+              }),
+              200,
+            );
+          }
+          if (u.contains('/1/clouddrive/member')) {
+            memberCalls++;
+            if (memberCalls == 1) {
+              // HTTP 200 with error status/code and empty data
+              return ResponseBody.fromString(
+                jsonEncode({'status': 401, 'code': 41001, 'data': {}}),
+                200,
+              );
+            }
+            if (memberCalls == 2) {
+              // HTTP 200 OK but empty data: {}
+              return ResponseBody.fromString(
+                jsonEncode({'status': 200, 'code': 0, 'data': {}}),
+                200,
+              );
+            }
+            // Third call succeeds with real active VIP
+            return ResponseBody.fromString(
+              jsonEncode({
+                'status': 200,
+                'code': 0,
+                'data': {
+                  'member_type': 'SUPER_VIP',
+                  'super_vip_exp_at': futureMs,
+                  'member_status': {'SUPER_VIP': 'PAID'},
+                },
+              }),
+              200,
+            );
+          }
+          return ResponseBody.fromString('{"status":200,"code":0}', 200);
+        });
+
+      final engine = QuarkDriveEngine(
+        httpClient: cupo_http.HttpClient(dio: dio),
+        transcodeRetryDelay: Duration.zero,
+      );
+      const cookie = '__pus=real_vip_cookie_01; __puus=tok1';
+
+      final first = await engine.verifyCookie(cookie);
+      expect(first, isNotNull);
+      expect(first!.vipResolved, isFalse);
+
+      final second = await engine.verifyCookie(cookie);
+      expect(second, isNotNull);
+      expect(second!.vipResolved, isFalse);
+
+      // Must NOT have cached false from calls 1 & 2 -> call 3 resolves real VIP!
+      final third = await engine.verifyCookie(cookie);
+      expect(third, isNotNull);
+      expect(third!.vipResolved, isTrue);
+      expect(third.isVip, isTrue);
+      expect(memberCalls, 3);
+    });
+
+    test('P1-2: vipCacheKeyFor filters empty identity values and prevents __puus-only cross-account collisions', () {
+      // Stable non-empty `__pus` ignores rotating `__puus`.
       final k1 = QuarkDriveEngine.vipCacheKeyFor(
         '__pus=stable_user_abc; __puus=token_v1; other=1',
       );
@@ -179,6 +309,30 @@ void main() {
         '__pus=stable_user_abc; __puus=token_v2; other=1',
       );
       expect(k1, k2);
+
+      // Empty `b-user-id` falls through to non-empty `ctoken`.
+      final c1 = QuarkDriveEngine.vipCacheKeyFor(
+        'b-user-id= ; ctoken=ct_999; __puus=rot1',
+      );
+      final c2 = QuarkDriveEngine.vipCacheKeyFor(
+        'b-user-id=; ctoken=ct_999; __puus=rot2',
+      );
+      expect(c1, 'ctoken=ct_999');
+      expect(c1, c2);
+
+      // Empty `__pus=` with only `__puus` differing MUST NOT collide across accounts!
+      final emptyPusA = QuarkDriveEngine.vipCacheKeyFor(
+        '__pus=; __puus=account_A; lang=zh',
+      );
+      final emptyPusB = QuarkDriveEngine.vipCacheKeyFor(
+        '__pus=; __puus=account_B; lang=zh',
+      );
+      expect(emptyPusA, isNot(emptyPusB));
+
+      // Pure `__puus`-only UC/Quark cookies MUST NOT collide across accounts!
+      final puusOnlyA = QuarkDriveEngine.vipCacheKeyFor('__puus=uc_acc_1; path=/');
+      final puusOnlyB = QuarkDriveEngine.vipCacheKeyFor('__puus=uc_acc_2; path=/');
+      expect(puusOnlyA, isNot(puusOnlyB));
     });
   });
 
@@ -688,11 +842,93 @@ void main() {
           expect(step(isBuffering: false, speedBps: 2.0 * 1024 * 1024), isFalse);
         }
         expect(guard.accumulatedThrottledMs, 0);
+
+        // P1-1: Pause, slider scrub, error, or resolving must gate off sampling.
+        expect(
+          AccountThrottleAutoSwitchGuard.shouldSamplePlayback(
+            isPlaying: false,
+            isDraggingSlider: false,
+            hasError: false,
+            isResolving: false,
+          ),
+          isFalse,
+        );
+        expect(
+          AccountThrottleAutoSwitchGuard.shouldSamplePlayback(
+            isPlaying: true,
+            isDraggingSlider: true,
+            hasError: false,
+            isResolving: false,
+          ),
+          isFalse,
+        );
+        expect(
+          AccountThrottleAutoSwitchGuard.shouldSamplePlayback(
+            isPlaying: true,
+            isDraggingSlider: false,
+            hasError: true,
+            isResolving: false,
+          ),
+          isFalse,
+        );
+        expect(
+          AccountThrottleAutoSwitchGuard.shouldSamplePlayback(
+            isPlaying: true,
+            isDraggingSlider: false,
+            hasError: false,
+            isResolving: false,
+          ),
+          isTrue,
+        );
+
+        // P1-1: Low-bitrate original video with ample forward buffer (e.g. 30s
+        // cached -> proxy backpressure slows speed to 300 KB/s) MUST NOT trigger!
+        guard.reset();
+        for (var i = 0; i < 20; i++) {
+          t += 500;
+          final trig = guard.recordSample(
+            isBuffering: false,
+            speedBps: 300 * 1024,
+            activeWorkers: 2,
+            bufferedAhead: const Duration(seconds: 30),
+            timestampMs: t,
+          );
+          expect(trig, isFalse);
+        }
+        expect(guard.accumulatedThrottledMs, 0);
+
+        // When forward buffer drops below 4s headroom while active speed stays
+        // < 650 KB/s, it still accumulates and triggers at >= 6s.
+        guard.reset();
+        for (var i = 0; i < 11; i++) {
+          t += 500;
+          expect(
+            guard.recordSample(
+              isBuffering: false,
+              speedBps: 350 * 1024,
+              activeWorkers: 6,
+              bufferedAhead: const Duration(seconds: 2),
+              timestampMs: t,
+            ),
+            isFalse,
+          );
+        }
+        t += 500;
+        expect(
+          guard.recordSample(
+            isBuffering: false,
+            speedBps: 350 * 1024,
+            activeWorkers: 6,
+            bufferedAhead: const Duration(seconds: 2),
+            timestampMs: t,
+          ),
+          isTrue,
+        );
       },
     );
 
     test(
-      'findTranscodedFallbackIndex covers all resolutions (including fMP4 高清/标清) and classifies 429/403 rate limits',
+      'findTranscodedFallbackIndex covers all resolutions, protects 原画 labels & strictly matches HTTP 429/403',
       () {
         final variants = <StreamVariant>[
           const StreamVariant(
@@ -722,6 +958,29 @@ void main() {
           ),
           1,
         );
+
+        // P2: Untagged variants whose label contains `原画` must never be
+        // misclassified as transcoded streams.
+        expect(
+          AccountThrottleAutoSwitchGuard.isTranscodedVariant(
+            const StreamVariant(
+              label: '1080P 原画',
+              url: 'https://dl-pc-zb.pds.quark.cn/orig_1080.mkv',
+            ),
+          ),
+          isFalse,
+        );
+        expect(
+          AccountThrottleAutoSwitchGuard.isTranscodedVariant(
+            const StreamVariant(
+              label: '4K 原画 流畅',
+              url: 'https://dl-pc-zb.pds.quark.cn/orig_4k.m3u8',
+            ),
+          ),
+          isFalse,
+        );
+
+        // P2: Strict HTTP/status 429/403 matching (no false matches on ports/timestamps).
         expect(
           AccountThrottleAutoSwitchGuard.isRateLimitError(
             'tcp: HTTP error 429 Too Many Requests',
@@ -733,8 +992,28 @@ void main() {
           isTrue,
         );
         expect(
+          AccountThrottleAutoSwitchGuard.isRateLimitError('upstream status=429'),
+          isTrue,
+        );
+        expect(
+          AccountThrottleAutoSwitchGuard.isRateLimitError('403 Forbidden'),
+          isTrue,
+        );
+        expect(
           AccountThrottleAutoSwitchGuard.isRateLimitError(
             'Failed to recognize file format',
+          ),
+          isFalse,
+        );
+        expect(
+          AccountThrottleAutoSwitchGuard.isRateLimitError(
+            'Socket timeout at 14:03:429 on 127.0.0.1:4030',
+          ),
+          isFalse,
+        );
+        expect(
+          AccountThrottleAutoSwitchGuard.isRateLimitError(
+            'Audio packet pts=429 dropped after 403 ms',
           ),
           isFalse,
         );
