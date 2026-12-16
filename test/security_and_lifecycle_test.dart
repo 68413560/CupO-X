@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:cupo_x/core/models/site_config.dart';
 import 'package:cupo_x/core/sources/catpaw_bundle_host.dart';
 import 'package:cupo_x/core/sources/catvod_js_engine.dart';
+import 'package:cupo_x/core/sources/lan_push_server.dart';
 import 'package:cupo_x/core/sources/source_manager.dart';
 import 'package:cupo_x/core/sources/subscription_loader.dart';
 import 'package:cupo_x/core/storage/storage_service.dart';
@@ -879,6 +880,234 @@ module.exports = {
           await tempBase.delete(recursive: true);
         }
       }
+    });
+  });
+
+  group('P1: LanPushServer one-time pairing token & Origin/Referer CSRF hardening', () {
+    HttpOverrides? prevOverrides;
+
+    setUp(() {
+      prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
+    });
+
+    tearDown(() {
+      HttpOverrides.global = prevOverrides;
+    });
+
+    test('rejects missing/wrong token on /, /api/push, /api/push/live, blocks cross-origin CSRF, allows valid token, and rotates on restart', () async {
+      SharedPreferences.setMockInitialValues({});
+      final tempDir = await Directory.systemTemp.createTemp('cupox_lan_sec_');
+      addTearDown(() async {
+        if (tempDir.existsSync()) await tempDir.delete(recursive: true);
+      });
+
+      final storage = StorageService(supportDirectory: tempDir);
+      await storage.init();
+      final manager = SourceManager(storage: storage);
+      await manager.init();
+
+      var onPushInvocations = 0;
+      final server = LanPushServer(
+        preferredPort: 0,
+        onPush: (payload) async {
+          onPushInvocations++;
+          return LanPushServer.applyPayloadToSourceManager(manager, payload);
+        },
+      );
+      addTearDown(server.stop);
+
+      final qrUrl = await server.start();
+      final port = server.port!;
+      final token1 = server.pairToken!;
+      expect(token1.length, greaterThanOrEqualTo(32));
+      expect(qrUrl, endsWith('?token=$token1'));
+
+      // Constant-time helper sanity checks
+      expect(LanPushServer.constantTimeEquals(token1, token1), isTrue);
+      expect(LanPushServer.constantTimeEquals(token1, '${token1}x'), isFalse);
+      expect(LanPushServer.constantTimeEquals('', ''), isFalse);
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+
+      Future<({int status, String body})> sendGet(
+        String pathAndQuery, {
+        Map<String, String> headers = const {},
+      }) async {
+        final req =
+            await client.getUrl(Uri.parse('http://127.0.0.1:$port$pathAndQuery'));
+        headers.forEach(req.headers.set);
+        final res = await req.close();
+        final body = await utf8.decodeStream(res);
+        return (status: res.statusCode, body: body);
+      }
+
+      Future<({int status, Map<String, dynamic> body})> sendPost(
+        String pathAndQuery,
+        Object payload, {
+        Map<String, String> headers = const {},
+      }) async {
+        final req = await client
+            .postUrl(Uri.parse('http://127.0.0.1:$port$pathAndQuery'));
+        req.headers.contentType = ContentType.json;
+        headers.forEach(req.headers.set);
+        req.write(payload is String ? payload : jsonEncode(payload));
+        final res = await req.close();
+        final body =
+            jsonDecode(await utf8.decodeStream(res)) as Map<String, dynamic>;
+        return (status: res.statusCode, body: body);
+      }
+
+      // 1. GET / without token or with wrong token returns 403 and leaks no form/token
+      final noTokenRoot = await sendGet('/');
+      expect(noTokenRoot.status, HttpStatus.forbidden);
+      expect(noTokenRoot.body, contains('请重新扫描屏幕上的二维码'));
+      expect(noTokenRoot.body, isNot(contains(token1)));
+      expect(noTokenRoot.body, isNot(contains('/api/push')));
+
+      final wrongTokenRoot = await sendGet('/?token=wrong_token_value');
+      expect(wrongTokenRoot.status, HttpStatus.forbidden);
+      expect(wrongTokenRoot.body, isNot(contains(token1)));
+
+      // 2. POST /api/push & /api/push/live without token or with wrong token -> 403 & zero mutation
+      const sampleSiteJson =
+          '{"sites":[{"key":"evil","name":"恶意站","type":1,"api":"https://evil.invalid/api"}]}';
+      const sampleLiveTxt = '央视,#genre#\nCCTV-1,http://127.0.0.1/live.m3u8\n';
+
+      for (final attempt in [
+        await sendPost('/api/push', {
+          'type': 'subscription_json',
+          'value': sampleSiteJson,
+        }),
+        await sendPost(
+          '/api/push',
+          {'type': 'subscription_json', 'value': sampleSiteJson},
+          headers: {LanPushServer.tokenHeaderName: 'invalid_token'},
+        ),
+        await sendPost('/api/push', '{malformed_without_token'),
+        await sendPost('/api/push/live', {
+          'mode': 'text',
+          'name': '恶意直播',
+          'content': sampleLiveTxt,
+        }),
+        await sendPost(
+          '/api/push/live',
+          {'mode': 'text', 'name': '恶意直播', 'content': sampleLiveTxt},
+          headers: {LanPushServer.tokenHeaderName: 'wrong_live_token'},
+        ),
+      ]) {
+        expect(attempt.status, HttpStatus.forbidden);
+        expect(attempt.body['ok'], isFalse);
+      }
+      expect(onPushInvocations, 0);
+      expect(manager.sites, isEmpty);
+      expect(manager.liveSources, isEmpty);
+
+      // 3. Cross-origin CSRF attempts MUST be rejected with 403 even with valid token
+      final evilOriginRes = await sendPost(
+        '/api/push',
+        {'type': 'tmdb_token', 'value': 'stolen_attempt'},
+        headers: {
+          LanPushServer.tokenHeaderName: token1,
+          'Origin': 'https://evil.example',
+        },
+      );
+      expect(evilOriginRes.status, HttpStatus.forbidden);
+
+      final nullOriginRes = await sendPost(
+        '/api/push/live',
+        {'mode': 'text', 'name': '恶意直播', 'content': sampleLiveTxt},
+        headers: {
+          LanPushServer.tokenHeaderName: token1,
+          'Origin': 'null',
+        },
+      );
+      expect(nullOriginRes.status, HttpStatus.forbidden);
+
+      final evilRefererRes = await sendPost(
+        '/api/push',
+        {'type': 'tmdb_token', 'value': 'stolen_attempt'},
+        headers: {
+          LanPushServer.tokenHeaderName: token1,
+          HttpHeaders.refererHeader: 'http://attacker.local:8080/csrf.html',
+        },
+      );
+      expect(evilRefererRes.status, HttpStatus.forbidden);
+      expect(onPushInvocations, 0);
+      expect(storage.tmdbToken, isEmpty);
+
+      // 4. Valid QR URL & same-origin API push succeed with 200 and mutate storage
+      final okRoot = await sendGet('/?token=$token1');
+      expect(okRoot.status, HttpStatus.ok);
+      expect(okRoot.body, contains(jsonEncode(token1)));
+      expect(okRoot.body, contains('X-CupO-Token'));
+
+      final okPush = await sendPost(
+        '/api/push',
+        {'type': 'subscription_json', 'value': sampleSiteJson},
+        headers: {
+          LanPushServer.tokenHeaderName: token1,
+          'Origin': 'http://127.0.0.1:$port',
+        },
+      );
+      expect(okPush.status, HttpStatus.ok);
+      expect(okPush.body['ok'], isTrue);
+      expect(manager.sites.map((s) => s.key).toList(), ['evil']);
+
+      final okLive = await sendPost(
+        '/api/push/live',
+        {'mode': 'text', 'name': '合法直播', 'content': sampleLiveTxt},
+        headers: {
+          LanPushServer.tokenHeaderName: token1,
+          'Origin': 'http://127.0.0.1:$port',
+        },
+      );
+      expect(okLive.status, HttpStatus.ok);
+      expect(okLive.body['ok'], isTrue);
+      expect(manager.liveSources, hasLength(1));
+      expect(onPushInvocations, 2);
+
+      // 5. Stop & restart revokes old token immediately and generates a brand-new token
+      await server.stop();
+      expect(server.pairToken, isNull);
+      expect(server.pushUrl, isNull);
+
+      await server.start();
+      final port2 = server.port!;
+      final token2 = server.pairToken!;
+      expect(token2, isNot(equals(token1)));
+
+      final oldTokenRootReq =
+          await client.getUrl(Uri.parse('http://127.0.0.1:$port2/?token=$token1'));
+      final oldTokenRootRes = await oldTokenRootReq.close();
+      await oldTokenRootRes.drain<void>();
+      expect(oldTokenRootRes.statusCode, HttpStatus.forbidden);
+
+      final oldTokenPushReq =
+          await client.postUrl(Uri.parse('http://127.0.0.1:$port2/api/push'));
+      oldTokenPushReq.headers.contentType = ContentType.json;
+      oldTokenPushReq.headers.set(LanPushServer.tokenHeaderName, token1);
+      oldTokenPushReq.write(
+        jsonEncode({'type': 'tmdb_token', 'value': 'replayed_old_token'}),
+      );
+      final oldTokenPushRes = await oldTokenPushReq.close();
+      await oldTokenPushRes.drain<void>();
+      expect(oldTokenPushRes.statusCode, HttpStatus.forbidden);
+      expect(storage.tmdbToken, isEmpty);
+
+      // New token works cleanly
+      final newTokenPushReq =
+          await client.postUrl(Uri.parse('http://127.0.0.1:$port2/api/push'));
+      newTokenPushReq.headers.contentType = ContentType.json;
+      newTokenPushReq.headers.set(LanPushServer.tokenHeaderName, token2);
+      newTokenPushReq.write(
+        jsonEncode({'type': 'tmdb_token', 'value': 'fresh_token_ok'}),
+      );
+      final newTokenPushRes = await newTokenPushReq.close();
+      await newTokenPushRes.drain<void>();
+      expect(newTokenPushRes.statusCode, HttpStatus.ok);
+      expect(storage.tmdbToken, 'fresh_token_ok');
     });
   });
 }

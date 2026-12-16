@@ -161,6 +161,7 @@ class CupoFocusPill extends StatefulWidget {
     this.leading,
     this.trailing,
     this.focusNode,
+    this.autofocus = false,
     this.onFocusChange,
     this.onKeyEvent,
     this.padding = const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
@@ -179,6 +180,7 @@ class CupoFocusPill extends StatefulWidget {
   final Widget? leading;
   final Widget? trailing;
   final FocusNode? focusNode;
+  final bool autofocus;
   final ValueChanged<bool>? onFocusChange;
   final KeyEventResult Function(FocusNode node, KeyEvent event)? onKeyEvent;
   final EdgeInsetsGeometry padding;
@@ -260,6 +262,7 @@ class _CupoFocusPillState extends State<CupoFocusPill> {
 
     return Focus(
       focusNode: widget.focusNode,
+      autofocus: widget.autofocus,
       canRequestFocus: true,
       skipTraversal: false,
       onFocusChange: _handleFocusChange,
@@ -448,6 +451,139 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
           child: widget.builder(context, _focused, _hovered),
         ),
       ),
+    );
+  }
+}
+
+/// Visual variants for [CupoTvActionButton].
+enum CupoTvActionButtonVariant {
+  primary,
+  secondary,
+  ghost,
+}
+
+/// High-contrast TV D-Pad / Desktop / Mobile action button backed by a single
+/// [CupoFocusableBox] focus stop. Renders a crisp white focus rim, outer glow,
+/// and subtle scale-up on TV focus while activating cleanly on tap, click, or
+/// TV Select/Enter/Space/GameButtonA.
+class CupoTvActionButton extends StatelessWidget {
+  const CupoTvActionButton({
+    super.key,
+    required this.label,
+    required this.onPressed,
+    this.icon,
+    this.variant = CupoTvActionButtonVariant.secondary,
+    this.focusNode,
+    this.autofocus = false,
+    this.ensureVisibleOnFocus = false,
+    this.onFocusChange,
+    this.padding = const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+  });
+
+  final String label;
+  final VoidCallback? onPressed;
+  final IconData? icon;
+  final CupoTvActionButtonVariant variant;
+  final FocusNode? focusNode;
+  final bool autofocus;
+  final bool ensureVisibleOnFocus;
+  final ValueChanged<bool>? onFocusChange;
+  final EdgeInsetsGeometry padding;
+
+  @override
+  Widget build(BuildContext context) {
+    return CupoFocusableBox(
+      focusNode: focusNode,
+      autofocus: autofocus,
+      canRequestFocus: onPressed != null,
+      skipTraversal: onPressed == null,
+      ensureVisibleOnFocus: ensureVisibleOnFocus,
+      onFocusChange: onFocusChange,
+      onTap: onPressed,
+      builder: (_, focused, hovered) {
+        final Color bgColor;
+        final Color borderColor;
+        final Color fgColor;
+
+        switch (variant) {
+          case CupoTvActionButtonVariant.primary:
+            bgColor = focused || hovered ? CupoColors.redHover : CupoColors.red;
+            borderColor = focused ? Colors.white : CupoColors.red;
+            fgColor = Colors.white;
+          case CupoTvActionButtonVariant.secondary:
+            bgColor = focused
+                ? Colors.white.withValues(alpha: 0.18)
+                : (hovered
+                    ? Colors.white.withValues(alpha: 0.10)
+                    : CupoColors.surfaceElevated);
+            borderColor = focused
+                ? Colors.white
+                : (hovered
+                    ? Colors.white.withValues(alpha: 0.45)
+                    : CupoColors.hairlineStrong);
+            fgColor = focused ? Colors.white : CupoColors.textPrimary;
+          case CupoTvActionButtonVariant.ghost:
+            bgColor = focused
+                ? Colors.white.withValues(alpha: 0.16)
+                : (hovered
+                    ? Colors.white.withValues(alpha: 0.08)
+                    : Colors.transparent);
+            borderColor = focused
+                ? Colors.white
+                : (hovered ? CupoColors.hairlineStrong : CupoColors.hairline);
+            fgColor = focused ? Colors.white : CupoColors.textSecondary;
+        }
+
+        return AnimatedScale(
+          scale: focused ? 1.04 : 1.0,
+          duration: const Duration(milliseconds: 130),
+          curve: Curves.easeOutCubic,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            curve: Curves.easeOutCubic,
+            padding: padding,
+            decoration: BoxDecoration(
+              color: bgColor,
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(
+                color: borderColor,
+                width: focused ? 2.4 : 1.1,
+              ),
+              boxShadow: focused
+                  ? [
+                      BoxShadow(
+                        color: Colors.white.withValues(alpha: 0.34),
+                        blurRadius: 12,
+                        spreadRadius: 0.5,
+                      ),
+                    ]
+                  : const [],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (icon != null) ...[
+                  Icon(icon, size: 18, color: fgColor),
+                  const SizedBox(width: 7),
+                ],
+                Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: fgColor,
+                    fontSize: 13.5,
+                    fontWeight: focused ||
+                            variant == CupoTvActionButtonVariant.primary
+                        ? FontWeight.w700
+                        : FontWeight.w600,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }

@@ -1099,12 +1099,28 @@ class SearchPageState extends State<SearchPage> {
                     ),
                   )
                 else if (results.isEmpty && !_isSearching)
-                  const SliverFillRemaining(
+                  SliverFillRemaining(
                     hasScrollBody: false,
                     child: Center(
-                      child: Text(
-                        '暂无直出片源，可按右键点选上方中文联想片名精准搜索',
-                        style: TextStyle(color: CupoColors.textSecondary),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Text(
+                            '暂无直出片源，可按右键点选上方中文联想片名精准搜索',
+                            style: TextStyle(color: CupoColors.textSecondary),
+                          ),
+                          const SizedBox(height: 14),
+                          CupoTvActionButton(
+                            key: const ValueKey('search_tv_retry_btn'),
+                            variant: CupoTvActionButtonVariant.secondary,
+                            icon: Icons.refresh_rounded,
+                            label: '重新搜索',
+                            onPressed: () => _startSearch(
+                              _activeKeyword,
+                              focusFirstResultOnArrive: true,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                   )
@@ -1483,10 +1499,24 @@ class SearchPageState extends State<SearchPage> {
                   hPad + viewPadding.right,
                   viewPadding.bottom,
                 ),
-                child: const Center(
-                  child: Text(
-                    '未找到匹配影片，请尝试更简短的关键词或检查已启用的站源',
-                    style: TextStyle(color: CupoColors.textSecondary),
+                child: Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        '未找到匹配影片，请尝试更简短的关键词或检查已启用的站源',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: CupoColors.textSecondary),
+                      ),
+                      const SizedBox(height: 14),
+                      CupoTvActionButton(
+                        key: const ValueKey('search_empty_retry_btn'),
+                        variant: CupoTvActionButtonVariant.secondary,
+                        icon: Icons.refresh_rounded,
+                        label: '重新搜索',
+                        onPressed: () => _startSearch(_activeKeyword),
+                      ),
+                    ],
                   ),
                 ),
               ),

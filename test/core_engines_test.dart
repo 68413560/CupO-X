@@ -1652,19 +1652,23 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final url = await server.start();
       expect(server.isRunning, isTrue);
       final port = server.port!;
-      expect(url, contains(':$port/'));
+      final token = server.pairToken!;
+      expect(token.length, greaterThanOrEqualTo(24));
+      expect(url, contains(':$port/?token=$token'));
 
       final client = HttpClient();
       addTearDown(() => client.close(force: true));
 
-      // 1. GET / returns responsive Chinese push webpage
-      final getReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
+      // 1. GET /?token=... returns responsive Chinese push webpage
+      final getReq =
+          await client.getUrl(Uri.parse('http://127.0.0.1:$port/?token=$token'));
       final getRes = await getReq.close();
       final html = await utf8.decodeStream(getRes);
       expect(getRes.statusCode, HttpStatus.ok);
       expect(html, contains('CupO-'));
       expect(html, contains('推送在线订阅 URL'));
       expect(html, contains('/api/push'));
+      expect(html, contains('X-CupO-Token'));
 
       // 2. POST /api/push with full subscription JSON applies sites + lives
       const sampleConfig = '''
@@ -1688,6 +1692,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final postReq =
           await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
       postReq.headers.contentType = ContentType.json;
+      postReq.headers.set(LanPushServer.tokenHeaderName, token);
       postReq.write(
         jsonEncode({
           'type': 'subscription_json',
@@ -1710,6 +1715,7 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       final cookieReq =
           await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
       cookieReq.headers.contentType = ContentType.json;
+      cookieReq.headers.set(LanPushServer.tokenHeaderName, token);
       cookieReq.write(
         jsonEncode({'type': 'tmdb_token', 'value': 'demo_tmdb_key_123'}),
       );
@@ -1718,10 +1724,11 @@ CCTV-1,https://live.example.net/c1_a.m3u8
       expect(cookieRes.statusCode, HttpStatus.ok);
       expect(storage.tmdbToken, 'demo_tmdb_key_123');
 
-      // 4. Malformed JSON returns 400
+      // 4. Malformed JSON with valid token returns 400
       final badReq =
           await client.postUrl(Uri.parse('http://127.0.0.1:$port/api/push'));
       badReq.headers.contentType = ContentType.json;
+      badReq.headers.set(LanPushServer.tokenHeaderName, token);
       badReq.write('{not valid json');
       final badRes = await badReq.close();
       final badJson =
@@ -4781,12 +4788,14 @@ https://live.example.invalid/zjtv.m3u8
         addTearDown(server.stop);
         await server.start();
         final port = server.port!;
+        final token = server.pairToken!;
 
         final client = HttpClient();
         addTearDown(() => client.close(force: true));
 
-        // 2. Verify GET / webpage contains live source import UI & /api/push/live
-        final pageReq = await client.getUrl(Uri.parse('http://127.0.0.1:$port/'));
+        // 2. Verify GET /?token=... webpage contains live source import UI & /api/push/live
+        final pageReq = await client
+            .getUrl(Uri.parse('http://127.0.0.1:$port/?token=$token'));
         final pageRes = await pageReq.close();
         final pageHtml = await utf8.decodeStream(pageRes);
         expect(pageRes.statusCode, HttpStatus.ok);
@@ -4802,6 +4811,7 @@ https://live.example.invalid/zjtv.m3u8
             Uri.parse('http://127.0.0.1:$port/api/push/live'),
           );
           req.headers.contentType = ContentType.json;
+          req.headers.set(LanPushServer.tokenHeaderName, token);
           req.write(jsonEncode(data));
           final res = await req.close();
           final body =
@@ -5723,7 +5733,7 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
         final client = HttpClient();
         addTearDown(client.close);
         final req = await client.getUrl(
-          Uri.parse('http://127.0.0.1:${server.port}/'),
+          Uri.parse('http://127.0.0.1:${server.port}/?token=${server.pairToken}'),
         );
         final res = await req.close();
         final html = await utf8.decodeStream(res);
@@ -5820,6 +5830,15 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
           errorVisible: true,
         ),
         LiveRemoteAction.back,
+      );
+      expect(
+        LiveChannelNavigator.routeLiveKey(
+          LogicalKeyboardKey.contextMenu,
+          drawerOpen: false,
+          focusedOnOsdChild: false,
+          errorVisible: true,
+        ),
+        LiveRemoteAction.openDrawer,
       );
 
       // Anti-loop backup line failover sequence: 0 -> 1 -> 2 -> null

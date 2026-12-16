@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:io' show File, Platform;
 
-import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
+import 'package:flutter/foundation.dart'
+    show debugPrint, kIsWeb, visibleForTesting;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:media_kit/media_kit.dart';
@@ -37,11 +38,13 @@ class PlayerPage extends StatefulWidget {
     this.initialEpisodeIndex = 0,
     this.initialPositionMs = 0,
     this.onOpenCloudSettings,
+    @visibleForTesting this.testDisableNativePlayer = false,
   })  : liveGroups = const [],
         initialLiveGroupIndex = 0,
         initialLiveChannelIndex = 0,
         initialLiveLineIndex = 0,
-        liveSourceUrl = '';
+        liveSourceUrl = '',
+        testOnLiveOpen = null;
 
   const PlayerPage.live({
     super.key,
@@ -51,6 +54,8 @@ class PlayerPage extends StatefulWidget {
     this.initialLiveChannelIndex = 0,
     this.initialLiveLineIndex = 0,
     this.liveSourceUrl = '',
+    @visibleForTesting this.testDisableNativePlayer = false,
+    @visibleForTesting this.testOnLiveOpen,
   })  : vod = null,
         initialRouteIndex = 0,
         initialEpisodeIndex = 0,
@@ -63,6 +68,8 @@ class PlayerPage extends StatefulWidget {
   final int initialEpisodeIndex;
   final int initialPositionMs;
   final VoidCallback? onOpenCloudSettings;
+  final bool testDisableNativePlayer;
+  final Future<void> Function(String url)? testOnLiveOpen;
 
   final List<LiveGroup> liveGroups;
   final int initialLiveGroupIndex;
@@ -79,11 +86,15 @@ class PlayerPage extends StatefulWidget {
 class _PlayerPageState extends State<PlayerPage> {
   static const List<double> _speedOptions = [0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
 
-  late final Player _player;
-  late final VideoController _videoController;
+  Player? _player;
+  VideoController? _videoController;
   final GlobalKey<VideoState> _videoKey = GlobalKey<VideoState>();
   final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'PlayerRoot');
   final FocusNode _osdAspectFocusNode = FocusNode(debugLabel: 'PlayerOsdAspect');
+  final FocusScopeNode _errorScopeNode =
+      FocusScopeNode(debugLabel: 'PlayerErrorScope');
+  final FocusNode _errorPrimaryFocusNode =
+      FocusNode(debugLabel: 'PlayerErrorPrimary');
 
   final List<StreamSubscription<dynamic>> _subs = [];
   Future<void>? _mpvTuningFuture;
@@ -111,6 +122,8 @@ class _PlayerPageState extends State<PlayerPage> {
   late int _liveChannelIndex;
   late int _liveLineIndex;
   bool _isLiveDrawerOpen = false;
+  bool _isModalSheetOpen = false;
+  bool _wasErrorVisible = false;
   final Set<int> _liveTriedLines = {};
 
   // Playback telemetry
@@ -192,24 +205,27 @@ class _PlayerPageState extends State<PlayerPage> {
     _liveChannelIndex = widget.initialLiveChannelIndex;
     _liveLineIndex = widget.initialLiveLineIndex;
 
-    _player = Player(
-      configuration: const PlayerConfiguration(
-        bufferSize: 64 * 1024 * 1024,
-      ),
-    );
-    _videoController = VideoController(
-      _player,
-      configuration: VideoControllerConfiguration(
-        enableHardwareAcceleration: storage.hardwareDecode,
-      ),
-    );
-    _mpvTuningFuture = _configureNativeMpv(
-      hardwareDecode: storage.hardwareDecode,
-    );
+    if (!widget.testDisableNativePlayer) {
+      final player = Player(
+        configuration: const PlayerConfiguration(
+          bufferSize: 64 * 1024 * 1024,
+        ),
+      );
+      _player = player;
+      _videoController = VideoController(
+        player,
+        configuration: VideoControllerConfiguration(
+          enableHardwareAcceleration: storage.hardwareDecode,
+        ),
+      );
+      _mpvTuningFuture = _configureNativeMpv(
+        hardwareDecode: storage.hardwareDecode,
+      );
 
-    _bindPlayerStreams();
-    if (_isApple) {
-      _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
+      _bindPlayerStreams();
+      if (_isApple) {
+        _nativeEdrChannel.setMethodCallHandler(_handleNativeEdrMethodCall);
+      }
     }
     _enterImmersiveIfMobile();
     _syncDesktopFullscreenState();
@@ -232,7 +248,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
   Future<void> _configureNativeMpv({required bool hardwareDecode}) async {
     try {
-      final platform = _player.platform;
+      final platform = _player?.platform;
       if (platform is! NativePlayer) return;
 
       final hwdec = hardwareDecode ? 'auto-safe' : 'no';
@@ -415,20 +431,22 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   void _bindPlayerStreams() {
+    final player = _player;
+    if (player == null) return;
     _subs.add(
-      _player.stream.playing.listen((playing) {
+      player.stream.playing.listen((playing) {
         if (!mounted || _isNativeEdrActive) return;
         setState(() => _isPlaying = playing);
       }),
     );
     _subs.add(
-      _player.stream.buffering.listen((buffering) {
+      player.stream.buffering.listen((buffering) {
         if (!mounted || _isNativeEdrActive) return;
         setState(() => _isBuffering = buffering);
       }),
     );
     _subs.add(
-      _player.stream.buffer.listen((buf) {
+      player.stream.buffer.listen((buf) {
         if (!mounted || _isNativeEdrActive) return;
         if ((buf.inSeconds - _bufferedPosition.inSeconds).abs() >= 1 ||
             buf == Duration.zero) {
@@ -437,7 +455,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
-      _player.stream.bufferingPercentage.listen((pct) {
+      player.stream.bufferingPercentage.listen((pct) {
         if (!mounted || _isNativeEdrActive) return;
         if ((pct - _bufferingPercent).abs() >= 2 || pct >= 99) {
           setState(() => _bufferingPercent = pct);
@@ -445,7 +463,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
-      _player.stream.position.listen((pos) {
+      player.stream.position.listen((pos) {
         if (!mounted || _isNativeEdrActive) return;
         if (pos.inMilliseconds > 500) {
           _hasReceivedValidPlayback = true;
@@ -476,7 +494,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
-      _player.stream.duration.listen((dur) {
+      player.stream.duration.listen((dur) {
         if (!mounted || _isNativeEdrActive) return;
         if (dur.inMilliseconds > 0) {
           _hasReceivedValidPlayback = true;
@@ -488,20 +506,20 @@ class _PlayerPageState extends State<PlayerPage> {
           if (seekMs > 2000 && seekMs < dur.inMilliseconds - 3000) {
             final target = Duration(milliseconds: seekMs);
             _streamErrorSelfHeal.reanchor(target);
-            _player.seek(target);
+            player.seek(target);
             _showHudHint('已续播至 ${formatPlaybackTime(target.inMilliseconds)}');
           }
         }
       }),
     );
     _subs.add(
-      _player.stream.volume.listen((vol) {
+      player.stream.volume.listen((vol) {
         if (!mounted || _isNativeEdrActive) return;
         setState(() => _volume = vol);
       }),
     );
     _subs.add(
-      _player.stream.completed.listen((completed) {
+      player.stream.completed.listen((completed) {
         if (!mounted || _isNativeEdrActive || !completed || widget.isLiveMode) {
           return;
         }
@@ -511,7 +529,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
-      _player.stream.videoParams.listen((vp) {
+      player.stream.videoParams.listen((vp) {
         if (!mounted) return;
         if (widget.isLiveMode && (vp.w ?? 0) > 0 && (vp.h ?? 0) > 0) {
           _hasReceivedValidPlayback = true;
@@ -527,7 +545,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }),
     );
     _subs.add(
-      _player.stream.error.listen((err) {
+      player.stream.error.listen((err) {
         if (!mounted || err.trim().isEmpty) return;
         if (MpvErrorClassifier.isNonFatalHardwareDecodeNoise(err)) {
           debugPrint('[PlayerPage] Ignored non-fatal mpv hwdec log: $err');
@@ -644,7 +662,7 @@ class _PlayerPageState extends State<PlayerPage> {
     if (streamUrl.isEmpty) return;
 
     try {
-      await _player.pause();
+      await _player?.pause();
     } catch (_) {}
 
     _hasReceivedValidPlayback = false;
@@ -699,7 +717,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _streamErrorSelfHeal.clear();
       await _mpvTuningFuture;
       if (!mounted) return;
-      await _player.open(
+      await _player?.open(
         Media(
           url,
           httpHeaders:
@@ -707,8 +725,8 @@ class _PlayerPageState extends State<PlayerPage> {
         ),
       );
       if (!mounted) return;
-      await _player.setRate(_speed);
-      await _player.setVolume(_volume);
+      await _player?.setRate(_speed);
+      await _player?.setVolume(_volume);
       await _applyAspectToUnderlyingEngines(_aspectSpec);
       _syncVideoViewAspectParameters(_aspectSpec);
     }
@@ -750,7 +768,7 @@ class _PlayerPageState extends State<PlayerPage> {
         _streamErrorSelfHeal.clear();
         await _mpvTuningFuture;
         if (!mounted) return;
-        await _player.open(
+        await _player?.open(
           Media(
             url,
             httpHeaders:
@@ -758,14 +776,14 @@ class _PlayerPageState extends State<PlayerPage> {
           ),
         );
         if (!mounted) return;
-        await _player.setRate(_speed);
-        await _player.setVolume(_volume);
+        await _player?.setRate(_speed);
+        await _player?.setVolume(_volume);
         await _applyAspectToUnderlyingEngines(_aspectSpec);
         _syncVideoViewAspectParameters(_aspectSpec);
       }
     }
 
-    final platform = _player.platform;
+    final platform = _player?.platform;
     if (platform is! NativePlayer) return;
 
     final shouldEnableShader = targetEngine == ActiveDoviEngine.mpvGpuShader;
@@ -892,7 +910,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    await _player.playOrPause();
+    await _player?.playOrPause();
   }
 
   Future<void> _seekToPosition(Duration target) async {
@@ -906,7 +924,7 @@ class _PlayerPageState extends State<PlayerPage> {
       return;
     }
     _streamErrorSelfHeal.reanchor(target);
-    await _player.seek(target);
+    await _player?.seek(target);
   }
 
   Future<void> _setPlaybackRate(double rate) async {
@@ -917,7 +935,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    await _player.setRate(rate);
+    await _player?.setRate(rate);
   }
 
   Future<void> _setPlaybackVolume(double v) async {
@@ -929,7 +947,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    await _player.setVolume(clamped);
+    await _player?.setVolume(clamped);
   }
 
   /// Automatic resilience on startup / format errors:
@@ -1088,6 +1106,8 @@ class _PlayerPageState extends State<PlayerPage> {
       sub.cancel();
     }
     _subs.clear();
+    _errorPrimaryFocusNode.dispose();
+    _errorScopeNode.dispose();
     _osdAspectFocusNode.dispose();
     _keyboardFocusNode.dispose();
     _restoreMobileOrientation();
@@ -1108,7 +1128,7 @@ class _PlayerPageState extends State<PlayerPage> {
         // Ignore on exit.
       }
     }
-    _player.dispose();
+    _player?.dispose();
     super.dispose();
   }
 
@@ -1381,16 +1401,19 @@ class _PlayerPageState extends State<PlayerPage> {
     await _mpvTuningFuture;
     if (!mounted || activeSeq != _loadSeq) return;
 
-    await _player.open(
-      Media(
-        prepared.url,
-        httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
-      ),
-    );
-    if (!mounted || activeSeq != _loadSeq) return;
-    _scheduleDoviSync();
-    await _player.setRate(_speed);
-    if (!mounted || activeSeq != _loadSeq) return;
+    final player = _player;
+    if (player != null) {
+      await player.open(
+        Media(
+          prepared.url,
+          httpHeaders: prepared.headers.isNotEmpty ? prepared.headers : null,
+        ),
+      );
+      if (!mounted || activeSeq != _loadSeq) return;
+      _scheduleDoviSync();
+      await player.setRate(_speed);
+      if (!mounted || activeSeq != _loadSeq) return;
+    }
     if (preservePosition) {
       _showHudHint('已切换至 ${variant.label}');
     }
@@ -1469,12 +1492,17 @@ class _PlayerPageState extends State<PlayerPage> {
     try {
       await _mpvTuningFuture;
       if (!mounted || seq != _loadSeq) return;
-      await _player.open(
-        Media(
-          url,
-          httpHeaders: lineHeaders.isNotEmpty ? lineHeaders : null,
-        ),
-      );
+      final testOpen = widget.testOnLiveOpen;
+      if (widget.testDisableNativePlayer && testOpen != null) {
+        await testOpen(url);
+      } else {
+        await _player?.open(
+          Media(
+            url,
+            httpHeaders: lineHeaders.isNotEmpty ? lineHeaders : null,
+          ),
+        );
+      }
       if (!mounted || seq != _loadSeq) return;
       setState(() => _isResolving = false);
       _scheduleOsdAutoHide();
@@ -1704,9 +1732,122 @@ class _PlayerPageState extends State<PlayerPage> {
     });
   }
 
+  void _focusErrorPrimaryButton() {
+    if (!mounted || _errorMessage.isEmpty) return;
+    if (_isModalSheetOpen || _isLiveDrawerOpen) return;
+    if (_errorPrimaryFocusNode.canRequestFocus) {
+      _errorPrimaryFocusNode.requestFocus();
+    } else if (_errorScopeNode.canRequestFocus) {
+      _errorScopeNode.requestFocus();
+    }
+  }
+
+  void _restorePlayerRootFocus() {
+    if (!mounted || _errorMessage.isNotEmpty) return;
+    if (_isModalSheetOpen || _isLiveDrawerOpen) return;
+    if (_keyboardFocusNode.canRequestFocus) {
+      _keyboardFocusNode.requestFocus();
+    }
+  }
+
+  void _restoreFocusAfterModalClosed() {
+    if (!mounted) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _isModalSheetOpen || _isLiveDrawerOpen) return;
+      if (_errorMessage.isNotEmpty) {
+        _focusErrorPrimaryButton();
+      } else {
+        _restorePlayerRootFocus();
+      }
+    });
+  }
+
+  void _syncErrorFocusTransition() {
+    final errorVisible = _errorMessage.isNotEmpty;
+    if (errorVisible && !_wasErrorVisible) {
+      _wasErrorVisible = true;
+      _osdTimer?.cancel();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _focusErrorPrimaryButton();
+      });
+    } else if (!errorVisible && _wasErrorVisible) {
+      _wasErrorVisible = false;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _restorePlayerRootFocus();
+      });
+    }
+  }
+
+  void _openSourceOrEpisodeMenu() {
+    if (widget.isLiveMode) {
+      unawaited(_showLiveChannelDrawer());
+      return;
+    }
+    if (_canSwitchQualityOrRoute) {
+      unawaited(_showQualityAndRouteSheet());
+      return;
+    }
+    if ((_currentSource?.episodes.length ?? 0) > 1) {
+      unawaited(_showEpisodeOrChannelDrawer());
+    }
+  }
+
   KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
+    final errorVisible = _errorMessage.isNotEmpty;
+    final isBackKey = key == LogicalKeyboardKey.escape ||
+        key == LogicalKeyboardKey.browserBack ||
+        key == LogicalKeyboardKey.goBack;
+    final isMenuKey = LiveChannelNavigator.isMenuKey(key);
+    final isDirectionKey = key == LogicalKeyboardKey.arrowLeft ||
+        key == LogicalKeyboardKey.arrowRight ||
+        key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.tab;
+
+    // When a modal sheet / drawer is open, never swallow its keys.
+    if (_isModalSheetOpen || _isLiveDrawerOpen) {
+      return KeyEventResult.ignored;
+    }
+
+    // Error overlay active (both VOD & Live): NEVER swallow D-Pad navigation,
+    // select/enter activation, or menu key. Back still exits cleanly, Menu
+    // opens route/channel switcher directly, and directional/select keys
+    // operate the error overlay buttons (recovering focus into the card if
+    // focus ever lingered on the player root).
+    if (errorVisible) {
+      if (isBackKey) {
+        if (_isDesktop && _isDesktopFullscreen) {
+          _toggleDesktopFullscreen();
+        } else {
+          Navigator.of(context).maybePop();
+        }
+        return KeyEventResult.handled;
+      }
+      if (isMenuKey) {
+        _openSourceOrEpisodeMenu();
+        return KeyEventResult.handled;
+      }
+      if (widget.isLiveMode) {
+        if (key == LogicalKeyboardKey.channelUp) {
+          _zapLiveChannel(-1);
+          return KeyEventResult.handled;
+        }
+        if (key == LogicalKeyboardKey.channelDown) {
+          _zapLiveChannel(1);
+          return KeyEventResult.handled;
+        }
+      }
+      if (isDirectionKey || isTvActivateKey(key)) {
+        if (!_errorScopeNode.hasFocus) {
+          _focusErrorPrimaryButton();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      }
+      return KeyEventResult.ignored;
+    }
 
     // When OSD is visible and focus is on an OSD control (e.g. TV remote D-pad),
     // allow directional and select/enter keys to operate the focused widget.
@@ -1720,7 +1861,7 @@ class _PlayerPageState extends State<PlayerPage> {
         drawerOpen: _isLiveDrawerOpen,
         focusedOnOsdChild: focusedOnOsdChild,
         osdVisible: _showOsd,
-        errorVisible: _errorMessage.isNotEmpty,
+        errorVisible: false,
       );
       switch (action) {
         case LiveRemoteAction.zapPrev:
@@ -1730,7 +1871,7 @@ class _PlayerPageState extends State<PlayerPage> {
           _zapLiveChannel(1);
           return KeyEventResult.handled;
         case LiveRemoteAction.openDrawer:
-          _showLiveChannelDrawer();
+          unawaited(_showLiveChannelDrawer());
           return KeyEventResult.handled;
         case LiveRemoteAction.toggleOsd:
           if (_showOsd && !focusedOnOsdChild) {
@@ -1767,13 +1908,20 @@ class _PlayerPageState extends State<PlayerPage> {
       }
     }
 
+    if (isMenuKey) {
+      _openSourceOrEpisodeMenu();
+      return KeyEventResult.handled;
+    }
+
     if (focusedOnOsdChild &&
         (key == LogicalKeyboardKey.arrowLeft ||
             key == LogicalKeyboardKey.arrowRight ||
             key == LogicalKeyboardKey.arrowUp ||
             key == LogicalKeyboardKey.arrowDown ||
             key == LogicalKeyboardKey.select ||
-            key == LogicalKeyboardKey.enter)) {
+            key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.gameButtonA)) {
       _scheduleOsdAutoHide();
       return KeyEventResult.ignored;
     }
@@ -1810,8 +1958,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _toggleMute();
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.escape ||
-        key == LogicalKeyboardKey.browserBack) {
+    if (isBackKey) {
       if (_isDesktop && _isDesktopFullscreen) {
         _toggleDesktopFullscreen();
       } else {
@@ -1826,182 +1973,192 @@ class _PlayerPageState extends State<PlayerPage> {
   // Track, Speed, Aspect & Drawer Modals
   // ---------------------------------------------------------------------------
 
-  void _showTracksDialog() {
-    final audioTracks = _player.state.tracks.audio
-        .where((t) => t.id != 'auto' && t.id != 'no')
-        .toList();
-    final subTracks = _player.state.tracks.subtitle
-        .where((t) => t.id != 'auto' && t.id != 'no')
-        .toList();
-    final activeAudio = _player.state.track.audio;
-    final activeSub = _player.state.track.subtitle;
+  Future<void> _showTracksDialog() async {
+    if (_isModalSheetOpen) return;
+    final player = _player;
+    final audioTracks = player == null
+        ? const <AudioTrack>[]
+        : player.state.tracks.audio
+            .where((t) => t.id != 'auto' && t.id != 'no')
+            .toList();
+    final subTracks = player == null
+        ? const <SubtitleTrack>[]
+        : player.state.tracks.subtitle
+            .where((t) => t.id != 'auto' && t.id != 'no')
+            .toList();
+    final activeAudio = player?.state.track.audio;
+    final activeSub = player?.state.track.subtitle;
 
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text(
-                    '音轨与字幕',
-                    style: TextStyle(
-                      color: CupoColors.textPrimary,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  const Text(
-                    '音轨',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                  if (audioTracks.isEmpty)
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        builder: (ctx) {
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
                     const Text(
-                      '当前片源仅包含默认音轨',
-                      style: TextStyle(color: CupoColors.textMuted, fontSize: 13),
-                    )
-                  else
+                      '音轨与字幕',
+                      style: TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    const Text(
+                      '音轨',
+                      style: TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    if (audioTracks.isEmpty)
+                      const Text(
+                        '当前片源仅包含默认音轨',
+                        style: TextStyle(
+                          color: CupoColors.textMuted,
+                          fontSize: 13,
+                        ),
+                      )
+                    else
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (var i = 0; i < audioTracks.length; i++)
+                            CupoFocusPill(
+                              label: _formatAudioTrackLabel(audioTracks[i]),
+                              selected: activeAudio?.id == audioTracks[i].id,
+                              autofocus: activeAudio?.id == audioTracks[i].id ||
+                                  (i == 0 && activeAudio == null),
+                              fontSize: 12.5,
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              onSelect: () {
+                                _player?.setAudioTrack(audioTracks[i]);
+                                Navigator.of(ctx).pop();
+                              },
+                            ),
+                        ],
+                      ),
+                    const SizedBox(height: 18),
+                    const Text(
+                      '内封 / 外挂字幕',
+                      style: TextStyle(
+                        color: CupoColors.textSecondary,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
                     Wrap(
                       spacing: 8,
                       runSpacing: 8,
                       children: [
-                        for (final track in audioTracks)
-                          ChoiceChip(
-                            label: Text(_formatAudioTrackLabel(track)),
-                            selected: activeAudio.id == track.id,
-                            selectedColor: CupoColors.red,
+                        CupoFocusPill(
+                          label: '关闭字幕',
+                          selected: activeSub == null || activeSub.id == 'no',
+                          autofocus: audioTracks.isEmpty &&
+                              (activeSub == null || activeSub.id == 'no'),
+                          fontSize: 12.5,
+                          borderRadius: 10,
+                          backgroundColor: CupoColors.surfaceElevated,
+                          onSelect: () {
+                            _player?.setSubtitleTrack(SubtitleTrack.no());
+                            Navigator.of(ctx).pop();
+                          },
+                        ),
+                        for (final track in subTracks)
+                          CupoFocusPill(
+                            label: _formatSubtitleTrackLabel(track),
+                            selected: activeSub?.id == track.id,
+                            autofocus: audioTracks.isEmpty &&
+                                activeSub?.id == track.id,
+                            fontSize: 12.5,
+                            borderRadius: 10,
                             backgroundColor: CupoColors.surfaceElevated,
-                            labelStyle: TextStyle(
-                              color: activeAudio.id == track.id
-                                  ? Colors.white
-                                  : CupoColors.textPrimary,
-                              fontSize: 12.5,
-                            ),
-                            onSelected: (_) {
-                              _player.setAudioTrack(track);
+                            onSelect: () {
+                              _player?.setSubtitleTrack(track);
                               Navigator.of(ctx).pop();
                             },
                           ),
                       ],
                     ),
-                  const SizedBox(height: 18),
-                  const Text(
-                    '内封 / 外挂字幕',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
+  }
+
+  Future<void> _showSpeedSheet() async {
+    if (_isModalSheetOpen) return;
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '播放倍速',
+                  style: TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
                   ),
-                  const SizedBox(height: 8),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      ChoiceChip(
-                        label: const Text('关闭字幕'),
-                        selected: activeSub.id == 'no',
-                        selectedColor: CupoColors.red,
+                ),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    for (final rate in _speedOptions)
+                      CupoFocusPill(
+                        label: '${rate}x',
+                        selected: (_speed - rate).abs() < 0.01,
+                        autofocus: (_speed - rate).abs() < 0.01,
+                        fontSize: 13,
+                        borderRadius: 10,
                         backgroundColor: CupoColors.surfaceElevated,
-                        labelStyle: TextStyle(
-                          color: activeSub.id == 'no'
-                              ? Colors.white
-                              : CupoColors.textPrimary,
-                          fontSize: 12.5,
-                        ),
-                        onSelected: (_) {
-                          _player.setSubtitleTrack(SubtitleTrack.no());
+                        onSelect: () {
+                          if (!mounted) return;
+                          unawaited(_setPlaybackRate(rate));
+                          _showHudHint('倍速 ${rate}x');
                           Navigator.of(ctx).pop();
                         },
                       ),
-                      for (final track in subTracks)
-                        ChoiceChip(
-                          label: Text(_formatSubtitleTrackLabel(track)),
-                          selected: activeSub.id == track.id,
-                          selectedColor: CupoColors.red,
-                          backgroundColor: CupoColors.surfaceElevated,
-                          labelStyle: TextStyle(
-                            color: activeSub.id == track.id
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                          ),
-                          onSelected: (_) {
-                            _player.setSubtitleTrack(track);
-                            Navigator.of(ctx).pop();
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-              ),
+                  ],
+                ),
+              ],
             ),
           ),
-        );
-      },
-    );
-  }
-
-  void _showSpeedSheet() {
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Text(
-                '播放倍速',
-                style: TextStyle(
-                  color: CupoColors.textPrimary,
-                  fontSize: 16,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 12),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                children: [
-                  for (final rate in _speedOptions)
-                    ChoiceChip(
-                      label: Text('${rate}x'),
-                      selected: (_speed - rate).abs() < 0.01,
-                      selectedColor: CupoColors.red,
-                      backgroundColor: CupoColors.surfaceElevated,
-                      labelStyle: TextStyle(
-                        color: (_speed - rate).abs() < 0.01
-                            ? Colors.white
-                            : CupoColors.textPrimary,
-                      ),
-                      onSelected: (_) {
-                        if (!mounted) return;
-                        unawaited(_setPlaybackRate(rate));
-                        _showHudHint('倍速 ${rate}x');
-                        Navigator.of(ctx).pop();
-                      },
-                    ),
-                ],
-              ),
-            ],
-          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
   }
 
   bool get _canSwitchQualityOrRoute {
@@ -2010,114 +2167,120 @@ class _PlayerPageState extends State<PlayerPage> {
     return _variants.length > 1 || routeCount > 1;
   }
 
-  void _showQualityAndRouteSheet() {
-    if (!_canSwitchQualityOrRoute) return;
+  Future<void> _showQualityAndRouteSheet() async {
+    if (!_canSwitchQualityOrRoute || _isModalSheetOpen) return;
     final routes = widget.vod?.playSources ?? const <PlaySource>[];
+    final hasVariants = _variants.length > 1;
+    final safeRouteIndex = routes.isEmpty
+        ? 0
+        : _routeIndex.clamp(0, routes.length - 1);
 
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      builder: (ctx) => SafeArea(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text(
-                  '清晰度与线路切换',
-                  style: TextStyle(
-                    color: CupoColors.textPrimary,
-                    fontSize: 17,
-                    fontWeight: FontWeight.w700,
-                  ),
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        builder: (ctx) => SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 20),
+            child: SingleChildScrollView(
+              child: FocusTraversalGroup(
+                policy: OrderedTraversalPolicy(),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      '清晰度与线路切换',
+                      style: TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 17,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (hasVariants) ...[
+                      const SizedBox(height: 14),
+                      const Text(
+                        '清晰度（支持 8 路原画 / CDN 流畅秒切）',
+                        style: TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (var i = 0; i < _variants.length; i++)
+                            CupoFocusPill(
+                              key: ValueKey('player_variant_pill_$i'),
+                              label: _variants[i].useLocalProxy
+                                  ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : (_variants[i].mirrorUrls.length > 1 ? '16路加速' : '8路加速')}'
+                                  : _variants[i].label,
+                              selected: i == _selectedVariantIndex,
+                              autofocus: i == _selectedVariantIndex,
+                              fontSize: 12.5,
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              onSelect: () {
+                                Navigator.of(ctx).pop();
+                                if (!mounted || i == _selectedVariantIndex) {
+                                  return;
+                                }
+                                unawaited(
+                                  _openVariantAt(i, preservePosition: true),
+                                );
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                    if (routes.length > 1) ...[
+                      const SizedBox(height: 18),
+                      const Text(
+                        '播放线路',
+                        style: TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (var i = 0; i < routes.length; i++)
+                            CupoFocusPill(
+                              key: ValueKey('player_route_pill_$i'),
+                              label: routes[i].name,
+                              selected: i == safeRouteIndex,
+                              autofocus: !hasVariants && i == safeRouteIndex,
+                              fontSize: 12.5,
+                              borderRadius: 10,
+                              backgroundColor: CupoColors.surfaceElevated,
+                              onSelect: () {
+                                Navigator.of(ctx).pop();
+                                if (!mounted) return;
+                                _switchVodRoute(i);
+                              },
+                            ),
+                        ],
+                      ),
+                    ],
+                  ],
                 ),
-                if (_variants.length > 1) ...[
-                  const SizedBox(height: 14),
-                  const Text(
-                    '清晰度（支持 8 路原画 / CDN 流畅秒切）',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (var i = 0; i < _variants.length; i++)
-                        ChoiceChip(
-                          label: Text(
-                            _variants[i].useLocalProxy
-                                ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : (_variants[i].mirrorUrls.length > 1 ? '16路加速' : '8路加速')}'
-                                : _variants[i].label,
-                          ),
-                          selected: i == _selectedVariantIndex,
-                          selectedColor: CupoColors.red,
-                          backgroundColor: CupoColors.surfaceElevated,
-                          labelStyle: TextStyle(
-                            color: i == _selectedVariantIndex
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                            fontWeight: i == _selectedVariantIndex
-                                ? FontWeight.w700
-                                : FontWeight.w500,
-                          ),
-                          onSelected: (_) {
-                            Navigator.of(ctx).pop();
-                            if (!mounted || i == _selectedVariantIndex) return;
-                            unawaited(_openVariantAt(i, preservePosition: true));
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-                if (routes.length > 1) ...[
-                  const SizedBox(height: 18),
-                  const Text(
-                    '播放线路',
-                    style: TextStyle(
-                      color: CupoColors.textSecondary,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (var i = 0; i < routes.length; i++)
-                        ChoiceChip(
-                          label: Text(routes[i].name),
-                          selected: i == _routeIndex,
-                          selectedColor: CupoColors.red,
-                          backgroundColor: CupoColors.surfaceElevated,
-                          labelStyle: TextStyle(
-                            color: i == _routeIndex
-                                ? Colors.white
-                                : CupoColors.textPrimary,
-                            fontSize: 12.5,
-                          ),
-                          onSelected: (_) {
-                            Navigator.of(ctx).pop();
-                            if (!mounted) return;
-                            _switchVodRoute(i);
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-              ],
+              ),
             ),
           ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
   }
 
   static String _formatSpeed(double bytesPerSecond) {
@@ -2200,7 +2363,7 @@ class _PlayerPageState extends State<PlayerPage> {
       } catch (_) {}
       return;
     }
-    final platform = _player.platform;
+    final platform = _player?.platform;
     if (platform is NativePlayer) {
       await PlayerAspectSpec.applyToMpv(platform.setProperty, spec);
     }
@@ -2223,37 +2386,43 @@ class _PlayerPageState extends State<PlayerPage> {
     _wakeOsd();
   }
 
-  void _showEpisodeOrChannelDrawer() {
+  Future<void> _showEpisodeOrChannelDrawer() async {
     if (widget.isLiveMode) {
-      _showLiveChannelDrawer();
+      await _showLiveChannelDrawer();
       return;
     }
     final src = _currentSource;
-    if (src == null) return;
+    if (src == null || _isModalSheetOpen) return;
 
     final isCompactHeight = MediaQuery.sizeOf(context).height < 450;
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: CupoColors.surface,
-      isScrollControlled: true,
-      useSafeArea: true,
-      constraints: const BoxConstraints(maxWidth: 900),
-      builder: (ctx) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: isCompactHeight ? 0.82 : 0.62,
-        maxChildSize: 0.9,
-        builder: (_, scrollCtrl) => PlayerEpisodeSheet(
-          source: src,
-          currentEpisodeIndex: _episodeIndex,
-          scrollController: scrollCtrl,
-          onSelectEpisode: (idx) {
-            Navigator.of(ctx).pop();
-            if (!mounted) return;
-            _playEpisode(idx, seekMs: 0);
-          },
+    _isModalSheetOpen = true;
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: CupoColors.surface,
+        isScrollControlled: true,
+        useSafeArea: true,
+        constraints: const BoxConstraints(maxWidth: 900),
+        builder: (ctx) => DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: isCompactHeight ? 0.82 : 0.62,
+          maxChildSize: 0.9,
+          builder: (_, scrollCtrl) => PlayerEpisodeSheet(
+            source: src,
+            currentEpisodeIndex: _episodeIndex,
+            scrollController: scrollCtrl,
+            onSelectEpisode: (idx) {
+              Navigator.of(ctx).pop();
+              if (!mounted) return;
+              _playEpisode(idx, seekMs: 0);
+            },
+          ),
         ),
-      ),
-    );
+      );
+    } finally {
+      _isModalSheetOpen = false;
+      _restoreFocusAfterModalClosed();
+    }
   }
 
   Future<void> _showLiveChannelDrawer() async {
@@ -2456,9 +2625,7 @@ class _PlayerPageState extends State<PlayerPage> {
       );
     } finally {
       _isLiveDrawerOpen = false;
-      if (mounted) {
-        _keyboardFocusNode.requestFocus();
-      }
+      _restoreFocusAfterModalClosed();
     }
   }
 
@@ -2476,9 +2643,11 @@ class _PlayerPageState extends State<PlayerPage> {
 
   @override
   Widget build(BuildContext context) {
+    _syncErrorFocusTransition();
     final screenW = MediaQuery.sizeOf(context).width;
+    final errorVisible = _errorMessage.isNotEmpty;
     final interceptBackToHideLiveOsd =
-        widget.isLiveMode && _showOsd && _osdChildFocused && _errorMessage.isEmpty;
+        widget.isLiveMode && _showOsd && _osdChildFocused && !errorVisible;
 
     return PopScope(
       canPop: !interceptBackToHideLiveOsd,
@@ -2490,265 +2659,412 @@ class _PlayerPageState extends State<PlayerPage> {
       },
       child: Scaffold(
         backgroundColor: Colors.black,
-      body: Focus(
-        focusNode: _keyboardFocusNode,
-        autofocus: true,
-        onKeyEvent: _handleKeyEvent,
-        child: MouseRegion(
-          onHover: (_) => _wakeOsd(),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // Native libmpv 4K Video surface or Apple AVPlayerLayer 1600-nit EDR view
-              Center(
-                child: _isNativeEdrActive
-                    ? _buildNativeAppleEdrSurface()
-                    : Video(
-                        key: _videoKey,
-                        controller: _videoController,
-                        controls: NoVideoControls,
-                        fit: _videoBoxFit,
-                        aspectRatio: _videoAspectRatio,
-                        fill: Colors.black,
-                        subtitleViewConfiguration: const SubtitleViewConfiguration(
-                          style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 24,
-                            fontWeight: FontWeight.w600,
-                            shadows: [
-                              Shadow(color: Colors.black, blurRadius: 8),
-                            ],
-                          ),
-                          padding: EdgeInsets.only(bottom: 36),
-                        ),
-                      ),
-              ),
-
-              // Gesture layer (tap to toggle OSD; double-tap left/center/right;
-              // mobile/tablet left-half brightness & right-half volume swipe)
-              Positioned.fill(
-                child: PlayerTouchGestureLayer(
-                  onTap: _toggleOsd,
-                  onDoubleTapDown: (details) {
-                    final dx = details.localPosition.dx;
-                    if (dx < screenW * 0.32) {
-                      _seekRelative(-10);
-                    } else if (dx > screenW * 0.68) {
-                      _seekRelative(10);
-                    } else {
-                      unawaited(_togglePlayOrPause());
-                      _showHudHint(_isPlaying ? '暂停' : '播放');
-                    }
-                  },
-                  allowHorizontalSeek:
-                      !widget.isLiveMode && _duration.inMilliseconds > 0,
-                  currentPosition: _position,
-                  totalDuration: _duration,
-                  onHorizontalSeekCommit: (target) {
-                    unawaited(_seekToPosition(target));
-                  },
-                ),
-              ),
-
-              // Buffering / Resolving indicator
-              if (_isResolving || (_isBuffering && _errorMessage.isEmpty))
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 20,
-                        vertical: 14,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xCC0A0B0E),
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: CupoColors.hairline),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2.2,
-                              color: CupoColors.red,
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Text(
-                            _isResolving
-                                ? _resolvingHint
-                                : _bufferingStatusLabel,
-                            style: const TextStyle(
-                              color: CupoColors.textPrimary,
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-
-              // Center transient HUD hint (+10s, Volume, Speed, Pause)
-              if (_centerHudHint.isNotEmpty)
-                IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 18,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: const Color(0xD90A0B0E),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(color: CupoColors.hairlineStrong),
-                      ),
-                      child: Text(
-                        _centerHudHint,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 15,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-
-              // Error / Cloud Auth Required card
-              if (_errorMessage.isNotEmpty)
+        body: Focus(
+          focusNode: _keyboardFocusNode,
+          autofocus: true,
+          onKeyEvent: _handleKeyEvent,
+          child: MouseRegion(
+            onHover: (_) => _wakeOsd(),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // Native libmpv 4K Video surface or Apple AVPlayerLayer 1600-nit EDR view
                 Center(
-                  child: Container(
-                    constraints: const BoxConstraints(maxWidth: 440),
-                    margin: const EdgeInsets.all(24),
-                    padding: const EdgeInsets.all(22),
-                    decoration: BoxDecoration(
-                      color: CupoColors.surface.withValues(alpha: 0.95),
-                      borderRadius: BorderRadius.circular(18),
-                      border: Border.all(color: CupoColors.hairlineStrong),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(
-                          _needsCloudAuth
-                              ? Icons.cloud_off_rounded
-                              : Icons.error_outline_rounded,
-                          color: _needsCloudAuth
-                              ? CupoColors.gold
-                              : CupoColors.red,
-                          size: 38,
+                  child: _isNativeEdrActive
+                      ? _buildNativeAppleEdrSurface()
+                      : (_videoController != null
+                          ? Video(
+                              key: _videoKey,
+                              controller: _videoController!,
+                              controls: NoVideoControls,
+                              fit: _videoBoxFit,
+                              aspectRatio: _videoAspectRatio,
+                              fill: Colors.black,
+                              subtitleViewConfiguration:
+                                  const SubtitleViewConfiguration(
+                                style: TextStyle(
+                                  color: Colors.white,
+                                  fontSize: 24,
+                                  fontWeight: FontWeight.w600,
+                                  shadows: [
+                                    Shadow(color: Colors.black, blurRadius: 8),
+                                  ],
+                                ),
+                                padding: EdgeInsets.only(bottom: 36),
+                              ),
+                            )
+                          : const ColoredBox(color: Colors.black)),
+                ),
+
+                // Gesture layer (tap to toggle OSD; double-tap left/center/right;
+                // mobile/tablet left-half brightness & right-half volume swipe)
+                Positioned.fill(
+                  child: PlayerTouchGestureLayer(
+                    onTap: _toggleOsd,
+                    onDoubleTapDown: (details) {
+                      final dx = details.localPosition.dx;
+                      if (dx < screenW * 0.32) {
+                        _seekRelative(-10);
+                      } else if (dx > screenW * 0.68) {
+                        _seekRelative(10);
+                      } else {
+                        unawaited(_togglePlayOrPause());
+                        _showHudHint(_isPlaying ? '暂停' : '播放');
+                      }
+                    },
+                    allowHorizontalSeek:
+                        !widget.isLiveMode && _duration.inMilliseconds > 0,
+                    currentPosition: _position,
+                    totalDuration: _duration,
+                    onHorizontalSeekCommit: (target) {
+                      unawaited(_seekToPosition(target));
+                    },
+                  ),
+                ),
+
+                // Buffering / Resolving indicator
+                if (_isResolving || (_isBuffering && !errorVisible))
+                  IgnorePointer(
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 20,
+                          vertical: 14,
                         ),
-                        const SizedBox(height: 12),
-                        Text(
-                          _errorMessage,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: CupoColors.textPrimary,
-                            fontSize: 14,
-                            height: 1.5,
-                          ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xCC0A0B0E),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(color: CupoColors.hairline),
                         ),
-                        const SizedBox(height: 18),
-                        Wrap(
-                          spacing: 12,
-                          runSpacing: 8,
-                          alignment: WrapAlignment.center,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (widget.isLiveMode) ...[
-                              if ((_currentLiveChannel?.urls.length ?? 0) > 1)
-                                FilledButton.icon(
-                                  key: const ValueKey('live_error_next_line_btn'),
-                                  autofocus: true,
-                                  onPressed: _switchNextLiveLineFromError,
-                                  icon: const Icon(Icons.alt_route_rounded),
-                                  label: const Text('切换下一线路'),
-                                ),
-                              OutlinedButton.icon(
-                                key: const ValueKey('live_error_retry_btn'),
-                                autofocus:
-                                    (_currentLiveChannel?.urls.length ?? 0) <= 1,
-                                onPressed: _loadCurrentMedia,
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('重试'),
+                            const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.2,
+                                color: CupoColors.red,
                               ),
-                              OutlinedButton.icon(
-                                key: const ValueKey(
-                                  'live_error_next_channel_btn',
-                                ),
-                                onPressed: _switchNextLiveChannelNow,
-                                icon: const Icon(Icons.skip_next_rounded),
-                                label: const Text('切下一频道'),
+                            ),
+                            const SizedBox(width: 12),
+                            Text(
+                              _isResolving
+                                  ? _resolvingHint
+                                  : _bufferingStatusLabel,
+                              style: const TextStyle(
+                                color: CupoColors.textPrimary,
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w500,
                               ),
-                              TextButton(
-                                onPressed: () => Navigator.of(context).pop(),
-                                child: const Text('返回'),
-                              ),
-                            ] else ...[
-                              if (_needsCloudAuth &&
-                                  widget.onOpenCloudSettings != null)
-                                FilledButton.icon(
-                                  autofocus: true,
-                                  onPressed: () {
-                                    Navigator.of(context).pop();
-                                    widget.onOpenCloudSettings?.call();
-                                  },
-                                  icon: const Icon(Icons.qr_code_scanner_rounded),
-                                  label: const Text('前往设置扫码绑定'),
-                                ),
-                              OutlinedButton.icon(
-                                autofocus: !(_needsCloudAuth &&
-                                    widget.onOpenCloudSettings != null),
-                                onPressed: _loadCurrentMedia,
-                                icon: const Icon(Icons.refresh_rounded),
-                                label: const Text('重试'),
-                              ),
-                              TextButton(
-                                onPressed: () => Navigator.of(context).pop(),
-                                child: const Text('返回'),
-                              ),
-                            ],
+                            ),
                           ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
-                ),
 
-              // Cinema OSD Overlay
-              Focus(
-                canRequestFocus: false,
-                skipTraversal: true,
-                onFocusChange: (hasFocus) {
-                  if (_osdChildFocused != hasFocus && mounted) {
-                    setState(() => _osdChildFocused = hasFocus);
-                  }
-                },
-                child: ExcludeFocus(
-                  excluding: !_showOsd,
-                  child: IgnorePointer(
-                    ignoring: !_showOsd,
-                    child: AnimatedOpacity(
-                      opacity: _showOsd ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 220),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          _buildTopBar(),
-                          _buildBottomBar(),
-                        ],
+                // Center transient HUD hint (+10s, Volume, Speed, Pause)
+                if (_centerHudHint.isNotEmpty)
+                  IgnorePointer(
+                    child: Center(
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 18,
+                          vertical: 10,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xD90A0B0E),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: CupoColors.hairlineStrong),
+                        ),
+                        child: Text(
+                          _centerHudHint,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+
+                // Cinema OSD Overlay (excluded from focus & pointer when error
+                // overlay is active so TV D-Pad stays cleanly on error actions)
+                Focus(
+                  canRequestFocus: false,
+                  skipTraversal: true,
+                  onFocusChange: (hasFocus) {
+                    if (_osdChildFocused != hasFocus && mounted) {
+                      setState(() => _osdChildFocused = hasFocus);
+                    }
+                  },
+                  child: ExcludeFocus(
+                    excluding: !_showOsd || errorVisible,
+                    child: IgnorePointer(
+                      ignoring: !_showOsd || errorVisible,
+                      child: AnimatedOpacity(
+                        opacity: _showOsd && !errorVisible ? 1.0 : 0.0,
+                        duration: const Duration(milliseconds: 220),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            _buildTopBar(),
+                            _buildBottomBar(),
+                          ],
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-            ],
+
+                // Error / Cloud Auth Required overlay (topmost Z-layer with
+                // isolated FocusScope and high-contrast TV action buttons)
+                if (errorVisible) _buildErrorOverlay(),
+              ],
+            ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildErrorOverlay() {
+    final hasBackupLiveLines = (_currentLiveChannel?.urls.length ?? 0) > 1;
+    final hasLiveDrawer = widget.liveGroups.isNotEmpty;
+    final showCloudBind = _needsCloudAuth && widget.onOpenCloudSettings != null;
+    final hasVodSwitchRoute = _canSwitchQualityOrRoute;
+    final hasVodEpisodes = (_currentSource?.episodes.length ?? 0) > 1;
+    final hasMenuDrawer =
+        widget.isLiveMode ? hasLiveDrawer : (hasVodSwitchRoute || hasVodEpisodes);
+
+    final buttons = <Widget>[];
+    var assignedPrimary = false;
+    FocusNode? takePrimaryFocusNode() {
+      if (assignedPrimary) return null;
+      assignedPrimary = true;
+      return _errorPrimaryFocusNode;
+    }
+
+    if (widget.isLiveMode) {
+      if (hasBackupLiveLines) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('live_error_next_line_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: CupoTvActionButtonVariant.primary,
+            icon: Icons.alt_route_rounded,
+            label: '切换下一线路',
+            onPressed: _switchNextLiveLineFromError,
+          ),
+        );
+      }
+      if (hasLiveDrawer) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('live_error_drawer_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: fn != null
+                ? CupoTvActionButtonVariant.primary
+                : CupoTvActionButtonVariant.secondary,
+            icon: Icons.live_tv_rounded,
+            label: '切换线路/选台',
+            onPressed: () => unawaited(_showLiveChannelDrawer()),
+          ),
+        );
+      }
+      final retryFn = takePrimaryFocusNode();
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('live_error_retry_btn'),
+          focusNode: retryFn,
+          autofocus: retryFn != null,
+          variant: retryFn != null
+              ? CupoTvActionButtonVariant.primary
+              : CupoTvActionButtonVariant.secondary,
+          icon: Icons.refresh_rounded,
+          label: '重试',
+          onPressed: _loadCurrentMedia,
+        ),
+      );
+      if (hasLiveDrawer) {
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('live_error_next_channel_btn'),
+            variant: CupoTvActionButtonVariant.secondary,
+            icon: Icons.skip_next_rounded,
+            label: '切下一频道',
+            onPressed: _switchNextLiveChannelNow,
+          ),
+        );
+      }
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('live_error_back_btn'),
+          variant: CupoTvActionButtonVariant.ghost,
+          icon: Icons.arrow_back_rounded,
+          label: '返回',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      );
+    } else {
+      if (showCloudBind) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('vod_error_cloud_bind_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: CupoTvActionButtonVariant.primary,
+            icon: Icons.qr_code_scanner_rounded,
+            label: '前往设置扫码绑定',
+            onPressed: () {
+              Navigator.of(context).pop();
+              widget.onOpenCloudSettings?.call();
+            },
+          ),
+        );
+      }
+      if (hasVodSwitchRoute) {
+        final fn = takePrimaryFocusNode();
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('vod_error_switch_route_btn'),
+            focusNode: fn,
+            autofocus: fn != null,
+            variant: fn != null
+                ? CupoTvActionButtonVariant.primary
+                : CupoTvActionButtonVariant.secondary,
+            icon: Icons.alt_route_rounded,
+            label: '切换线路',
+            onPressed: () => unawaited(_showQualityAndRouteSheet()),
+          ),
+        );
+      }
+      final retryFn = takePrimaryFocusNode();
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('vod_error_retry_btn'),
+          focusNode: retryFn,
+          autofocus: retryFn != null,
+          variant: retryFn != null
+              ? CupoTvActionButtonVariant.primary
+              : CupoTvActionButtonVariant.secondary,
+          icon: Icons.refresh_rounded,
+          label: '重试',
+          onPressed: _loadCurrentMedia,
+        ),
+      );
+      if (hasVodEpisodes) {
+        buttons.add(
+          CupoTvActionButton(
+            key: const ValueKey('vod_error_episodes_btn'),
+            variant: CupoTvActionButtonVariant.secondary,
+            icon: Icons.video_library_rounded,
+            label: '选集',
+            onPressed: () => unawaited(_showEpisodeOrChannelDrawer()),
+          ),
+        );
+      }
+      buttons.add(
+        CupoTvActionButton(
+          key: const ValueKey('vod_error_back_btn'),
+          variant: CupoTvActionButtonVariant.ghost,
+          icon: Icons.arrow_back_rounded,
+          label: '返回',
+          onPressed: () => Navigator.of(context).pop(),
+        ),
+      );
+    }
+
+    return Positioned.fill(
+      child: ColoredBox(
+        color: Colors.black.withValues(alpha: 0.56),
+        child: FocusScope(
+          node: _errorScopeNode,
+          autofocus: true,
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(20),
+              child: Container(
+                key: const ValueKey('player_error_card'),
+                constraints: const BoxConstraints(maxWidth: 520),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 22,
+                ),
+                decoration: BoxDecoration(
+                  color: CupoColors.surface.withValues(alpha: 0.97),
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: CupoColors.hairlineStrong),
+                  boxShadow: [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.65),
+                      blurRadius: 28,
+                      offset: const Offset(0, 12),
+                    ),
+                  ],
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _needsCloudAuth
+                          ? Icons.cloud_off_rounded
+                          : Icons.error_outline_rounded,
+                      color: _needsCloudAuth ? CupoColors.gold : CupoColors.red,
+                      size: 38,
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      _errorMessage,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: CupoColors.textPrimary,
+                        fontSize: 14,
+                        height: 1.5,
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    FocusTraversalGroup(
+                      policy: OrderedTraversalPolicy(),
+                      child: Wrap(
+                        spacing: 12,
+                        runSpacing: 10,
+                        alignment: WrapAlignment.center,
+                        children: [
+                          for (var i = 0; i < buttons.length; i++)
+                            FocusTraversalOrder(
+                              order: NumericFocusOrder(i.toDouble()),
+                              child: buttons[i],
+                            ),
+                        ],
+                      ),
+                    ),
+                    if (hasMenuDrawer) ...[
+                      const SizedBox(height: 14),
+                      Text(
+                        widget.isLiveMode
+                            ? '遥控器方向键切换操作 · 菜单键快速打开切台/换线列表'
+                            : '遥控器方向键切换操作 · 菜单键快速打开换源/选集',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: CupoColors.textMuted,
+                          fontSize: 11.5,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }

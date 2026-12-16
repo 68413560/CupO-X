@@ -2179,9 +2179,7 @@ class _BaiduQrLoginDialogState extends State<_BaiduQrLoginDialog> {
             Navigator.of(context).pop(),
         const SingleActivator(LogicalKeyboardKey.browserBack): () =>
             Navigator.of(context).pop(),
-        const SingleActivator(LogicalKeyboardKey.enter): () =>
-            Navigator.of(context).pop(),
-        const SingleActivator(LogicalKeyboardKey.select): () =>
+        const SingleActivator(LogicalKeyboardKey.goBack): () =>
             Navigator.of(context).pop(),
       },
       child: AlertDialog(

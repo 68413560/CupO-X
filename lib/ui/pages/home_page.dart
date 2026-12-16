@@ -10,6 +10,7 @@ import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
 import '../widgets/lan_push_qr_dialog.dart';
 import '../widgets/poster_card.dart';
+import '../widgets/tv_focusable.dart';
 
 /// Cinema Home Page: top `CinemaBackdrop` hero stage (live-updated on hover/focus),
 /// "继续观看" horizontal history rail with red progress bars, "热门推荐" poster
@@ -243,9 +244,17 @@ class _HomePageState extends State<HomePage> {
                           ),
                         ),
                       ),
-                      TextButton(
+                      CupoTvActionButton(
+                        key: const ValueKey('home_error_retry_btn'),
+                        variant: CupoTvActionButtonVariant.primary,
+                        icon: Icons.refresh_rounded,
+                        label: '重试',
+                        ensureVisibleOnFocus: true,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 14,
+                          vertical: 8,
+                        ),
                         onPressed: () => manager.loadHome(forceRefresh: true),
-                        child: const Text('重试'),
                       ),
                     ],
                   ),
@@ -362,10 +371,13 @@ class _HomePageState extends State<HomePage> {
                         style: TextStyle(color: CupoColors.textSecondary),
                       ),
                       const SizedBox(height: 12),
-                      OutlinedButton.icon(
+                      CupoTvActionButton(
+                        key: const ValueKey('home_empty_refresh_btn'),
+                        variant: CupoTvActionButtonVariant.secondary,
+                        icon: Icons.refresh_rounded,
+                        label: '刷新片单',
+                        ensureVisibleOnFocus: true,
                         onPressed: () => manager.loadHome(forceRefresh: true),
-                        icon: const Icon(Icons.refresh_rounded, size: 18),
-                        label: const Text('刷新片单'),
                       ),
                     ],
                   ),

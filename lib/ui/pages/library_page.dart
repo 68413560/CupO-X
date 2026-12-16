@@ -53,6 +53,7 @@ class _LibraryPageState extends State<LibraryPage> {
         content: const Text('确认清空全部观影记录与断点进度吗？此操作不可撤销。'),
         actions: [
           TextButton(
+            autofocus: true,
             onPressed: () => Navigator.of(ctx).pop(false),
             child: const Text('取消'),
           ),

@@ -562,6 +562,7 @@ class _CupoShellState extends State<CupoShell> {
               child: const Text('稍后再说'),
             ),
             FilledButton.icon(
+              autofocus: true,
               onPressed: () {
                 Navigator.of(ctx).pop();
                 _selectTab(5, closeRail: true, focusContent: true);

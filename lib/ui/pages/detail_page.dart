@@ -262,6 +262,7 @@ class _DetailPageState extends State<DetailPage> {
   WatchHistoryItem? _history;
   bool _isFavorite = false;
   bool _isLoadingDetail = true;
+  String _detailError = '';
   bool _synopsisExpanded = false;
   bool _reversedOrder = false;
   int _selectedRouteIndex = 0;
@@ -286,6 +287,12 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   Future<void> _loadMetadataAndDetail() async {
+    if (mounted) {
+      setState(() {
+        _isLoadingDetail = true;
+        _detailError = '';
+      });
+    }
     final metaFuture = widget.sourceManager.mediaMetaService.fetchMeta(
       _vod.title,
       rawYear: _vod.year,
@@ -307,6 +314,7 @@ class _DetailPageState extends State<DetailPage> {
       setState(() {
         _vod = detailed;
         _isLoadingDetail = false;
+        _detailError = '';
         if (_history != null && _vod.playSources.isNotEmpty) {
           _selectedRouteIndex =
               _history!.routeIndex.clamp(0, _vod.playSources.length - 1);
@@ -314,8 +322,13 @@ class _DetailPageState extends State<DetailPage> {
           _selectedRouteIndex = 0;
         }
       });
-    } catch (_) {
-      if (mounted) setState(() => _isLoadingDetail = false);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _isLoadingDetail = false;
+          _detailError = '详情加载失败：$e';
+        });
+      }
     }
   }
 
@@ -805,16 +818,78 @@ class _DetailPageState extends State<DetailPage> {
     }
 
     if (_vod.playSources.isEmpty || activeSource == null) {
+      final msg = _detailError.isNotEmpty
+          ? _detailError
+          : '当前站点未解析到可播放线路，可重试加载或点击「搜同名」切换其他站源。';
       return Container(
+        key: const ValueKey('detail_empty_error_card'),
         padding: const EdgeInsets.all(20),
         decoration: BoxDecoration(
           color: CupoColors.surface,
           borderRadius: BorderRadius.circular(14),
-          border: Border.all(color: CupoColors.hairline),
+          border: Border.all(
+            color: _detailError.isNotEmpty
+                ? CupoColors.red.withValues(alpha: 0.45)
+                : CupoColors.hairline,
+          ),
         ),
-        child: const Text(
-          '当前站点未解析到可播放线路，可点击上方「搜同名」切换其他站源。',
-          style: TextStyle(color: CupoColors.textSecondary),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  _detailError.isNotEmpty
+                      ? Icons.error_outline_rounded
+                      : Icons.info_outline_rounded,
+                  color: _detailError.isNotEmpty
+                      ? CupoColors.red
+                      : CupoColors.textSecondary,
+                  size: 20,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    msg,
+                    style: const TextStyle(
+                      color: CupoColors.textPrimary,
+                      fontSize: 13.5,
+                      height: 1.45,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 14),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                CupoTvActionButton(
+                  key: const ValueKey('detail_error_retry_btn'),
+                  variant: CupoTvActionButtonVariant.primary,
+                  icon: Icons.refresh_rounded,
+                  label: '重试加载',
+                  ensureVisibleOnFocus: true,
+                  onPressed: _loadMetadataAndDetail,
+                ),
+                if (widget.onSearchSameTitle != null)
+                  CupoTvActionButton(
+                    key: const ValueKey('detail_error_search_same_btn'),
+                    variant: CupoTvActionButtonVariant.secondary,
+                    icon: Icons.search_rounded,
+                    label: '搜同名换源',
+                    ensureVisibleOnFocus: true,
+                    onPressed: () {
+                      final kw = TitleCleaner.cleanTitle(_vod.title);
+                      Navigator.of(context).pop();
+                      widget.onSearchSameTitle?.call(kw);
+                    },
+                  ),
+              ],
+            ),
+          ],
         ),
       );
     }
