@@ -92,7 +92,6 @@ class QuarkDriveEngine {
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
   static const String _referer = 'https://pan.quark.cn/';
-  static const String _origin = 'https://pan.quark.cn';
   static const String _pcUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 '
@@ -291,12 +290,13 @@ class QuarkDriveEngine {
       resolveVipMemberStatus(data, now: now) == true;
 
   /// Pure dual-channel stream builder for Quark & UC Drive:
-  /// - Confirmed non-VIP (`isVip == false`) with available `v2/play` transcoded
-  ///   streams defaults to the highest-resolution transcoded variant at index 0
-  ///   (matching Baidu dual-channel UX), while placing the UID-throttled
-  ///   original download at the tail for optional manual selection.
-  /// - Confirmed VIP (`isVip == true`) or unconfirmed (`isVip == null`) keeps
-  ///   lossless `4K 原画` at index 0 with zero regression to VIP playback.
+  /// - Always places lossless `4K 原画` at index 0 for VIP, unconfirmed, AND
+  ///   confirmed non-VIP accounts so non-VIP users enjoy PG's `32/16 × 64 KB`
+  ///   micro-chunk original-quality playback by default.
+  /// - Keeps all `v2/play` / `v2/play/project` rate-limit-free transcoded
+  ///   variants behind index 0 (`isTranscoded: true`) so
+  ///   [AccountThrottleAutoSwitchGuard] seamlessly falls back if an account hits
+  ///   a hard UID global speed wall (>= 6s cumulative throttling / HTTP 429).
   static PlayableStream buildDualChannelStream({
     required String title,
     required bool? isVip,
@@ -315,42 +315,9 @@ class QuarkDriveEngine {
         )
         .toList();
 
-    if (isVip == false && enrichedTranscoded.isNotEmpty) {
-      final first = enrichedTranscoded.first;
-      final primaryLabel = first.label.contains('免限速')
-          ? (first.label.startsWith('自动') ? first.label : '自动 · ${first.label}')
-          : '自动 · ${first.label}(免限速)';
-      final primary = first.copyWith(label: primaryLabel);
-      final variants = <StreamVariant>[
-        primary,
-        ...enrichedTranscoded.skip(1),
-        if (direct != null)
-          StreamVariant(
-            label: '原画 (非会员限速)',
-            url: direct.url,
-            headers: direct.headers,
-            useLocalProxy: true,
-            mirrorUrls: direct.mirrorUrls,
-            isVip: false,
-            isTranscoded: false,
-            isOriginalDownload: true,
-          ),
-      ];
-      return PlayableStream(
-        url: primary.url,
-        headers: primary.headers,
-        title: title,
-        qualityLabel: primary.label,
-        variants: variants,
-        useLocalProxy: true,
-        isVip: false,
-      );
-    }
-
     if (direct != null) {
-      final origLabel = isVip == false
-          ? '原画 (非会员限速)'
-          : (direct.qualityLabel.isNotEmpty ? direct.qualityLabel : '4K 原画');
+      final origLabel =
+          direct.qualityLabel.isNotEmpty ? direct.qualityLabel : '4K 原画';
       final variants = <StreamVariant>[
         StreamVariant(
           label: origLabel,
@@ -421,7 +388,6 @@ class QuarkDriveEngine {
   static Map<String, String> playbackHeadersFor(String cookie) => {
         'Cookie': cookie,
         'Referer': _referer,
-        'Origin': _origin,
         'User-Agent': _pcUserAgent,
       };
 
@@ -886,27 +852,24 @@ class QuarkDriveEngine {
       }
     }
 
-    // Fetch lossless 4K original URL, CDN transcoded qualities, and cached VIP
-    // tier concurrently so non-VIP accounts automatically enter high-concurrency
-    // small-chunk boost mode with zero extra startup latency.
-    final results = await Future.wait<Object?>([
-      _fetchDownloadUrl(
-        savedFid: savedFid,
-        title: fileName,
-        cookie: activeCookie,
-        onSetCookies: absorbSetCookies,
-      ),
-      _fetchPlayVariants(
-        savedFid: savedFid,
-        cookie: activeCookie,
-        onSetCookies: absorbSetCookies,
-      ),
-      _resolveIsVipCached(activeCookie),
-    ]);
-    final direct = results[0] as PlayableStream?;
-    final transcodedVariants =
-        (results[1] as List<StreamVariant>?) ?? const <StreamVariant>[];
-    final isVip = results[2] as bool?;
+    // Resolve cached VIP tier concurrently, while strictly serializing
+    // `file/download` BEFORE `v2/play` so rolling `Set-Cookie: __puus` from
+    // `file/download` is absorbed into `activeCookie` and locked onto
+    // `direct.headers` before `v2/play` runs (eliminating concurrent __puus
+    // overwrite races).
+    final vipFuture = _resolveIsVipCached(activeCookie);
+    final direct = await _fetchDownloadUrl(
+      savedFid: savedFid,
+      title: fileName,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+    );
+    final transcodedVariants = await _fetchPlayVariants(
+      savedFid: savedFid,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+    );
+    final isVip = await vipFuture;
 
     return buildDualChannelStream(
       title: fileName,

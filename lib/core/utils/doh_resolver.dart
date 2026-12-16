@@ -10,6 +10,13 @@ import 'package:dio/io.dart';
 import 'darwin_bound_http.dart';
 import 'json_comment_stripper.dart';
 
+/// Socket connection callback signature (injectable for deterministic unit tests).
+typedef SocketStartConnectFn = Future<ConnectionTask<Socket>> Function(
+  Object host,
+  int port, {
+  Object? sourceAddress,
+});
+
 /// Host lookup callback signature (injectable for deterministic unit tests).
 typedef HostLookupFn = Future<List<InternetAddress>> Function(String host);
 
@@ -97,6 +104,7 @@ class DohResolver {
     PhysicalInterfacesFn? discoverInterfaces,
     DarwinBoundFetchFn? darwinBoundFetch,
     DarwinBoundTlsFetchFn? darwinBoundTlsFetch,
+    SocketStartConnectFn? socketStartConnect,
     bool? enableDarwinBoundIf,
     DateTime Function()? clock,
   })  : _hasCustomDirectDio = directDio != null,
@@ -118,6 +126,7 @@ class DohResolver {
             ((enableDarwinBoundIf ?? (Platform.isIOS || Platform.isMacOS))
                 ? DarwinBoundHttp.fetchTls
                 : null),
+        _socketStartConnect = socketStartConnect ?? Socket.startConnect,
         _clock = clock ?? DateTime.now;
 
   static const String alidnsResolveUrl = 'https://dns.alidns.com/resolve';
@@ -134,6 +143,7 @@ class DohResolver {
       '(KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36';
 
   static const Duration cacheTtl = Duration(minutes: 10);
+  static const Duration edgeFailCooldown = Duration(seconds: 15);
   static const int maxIpsToTry = 4;
 
   static const List<String> _virtualIfacePrefixes = [
@@ -219,11 +229,14 @@ class DohResolver {
   final PhysicalInterfacesFn _discoverInterfaces;
   final DarwinBoundFetchFn? _darwinBoundFetch;
   final DarwinBoundTlsFetchFn? _darwinBoundTlsFetch;
+  final SocketStartConnectFn _socketStartConnect;
   final DateTime Function() _clock;
 
   final Map<String, _DohCacheEntry> _ipCache = {};
   final Map<String, Future<List<String>>> _inFlightDoh = {};
   final Map<String, _WorkingBypassProfile> _workingProfiles = {};
+  final Map<String, int> _edgeRrCursors = {};
+  final Map<String, int> _unhealthyEdgeUntilMs = {};
   final Map<String, Dio> _boundDios = {};
   final Map<String, Dio> _sniIpDios = {};
   List<PhysicalInterfaceInfo>? _cachedPhysicalIfaces;
@@ -550,12 +563,12 @@ class DohResolver {
 
     // Respect explicit proxy forwarding for non-cloud hosts when requested.
     if (proxyHost != null && proxyHost.isNotEmpty) {
-      return Socket.startConnect(proxyHost, proxyPort ?? 80);
+      return _socketStartConnect(proxyHost, proxyPort ?? 80);
     }
 
     // Fast path for loopback / non-cloud hosts: zero extra DNS/DoH overhead.
     if (!isDomesticCloudDriveHost(host)) {
-      final task = await Socket.startConnect(host, port);
+      final task = await _socketStartConnect(host, port);
       if (!isHttps) return task;
       return ConnectionTask.fromSocket(
         task.socket.then((sock) => SecureSocket.secure(sock, host: host)),
@@ -575,7 +588,7 @@ class DohResolver {
         if (cancelled) {
           throw const SocketException('Connection cancelled');
         }
-        final task = await Socket.startConnect(
+        final task = await _socketStartConnect(
           connectHost,
           port,
           sourceAddress: sourceAddress,
@@ -627,30 +640,66 @@ class DohResolver {
       }
 
       final physIpv4 = await pickPreferredPhysicalIpv4();
-      final primaryIp = dohIps.isNotEmpty ? dohIps.first : null;
+      final hostKey = host.toLowerCase();
+      final orderedIps = nextRoundRobinIps(hostKey, dohIps);
 
-      // 2. Prefer DoH domestic IP bound to physical LAN IPv4 (bypasses Fake-IP & TUN).
-      if (primaryIp != null) {
-        if (physIpv4 != null) {
-          try {
-            return await attemptDial(primaryIp, sourceAddress: physIpv4);
-          } catch (_) {
-            if (cancelled) rethrow;
+      // 2. Distribute concurrent cloud connections across all healthy DoH edge
+      // IPv4/IPv6 nodes via per-host Round-Robin (preserving single-IP behavior),
+      // failing over automatically to the next edge IP on connect/TLS timeout.
+      if (orderedIps.isNotEmpty) {
+        final candidates = orderedIps.length > maxIpsToTry
+            ? orderedIps.sublist(0, maxIpsToTry)
+            : orderedIps;
+
+        if (candidates.length == 1) {
+          final onlyIp = candidates.first;
+          final isIpv4 = !onlyIp.contains(':');
+          if (physIpv4 != null && isIpv4) {
+            try {
+              return await attemptDial(onlyIp, sourceAddress: physIpv4);
+            } catch (_) {
+              if (cancelled) rethrow;
+            }
           }
-        }
-        // Fallback A: DoH domestic IP without explicit sourceAddress binding.
-        try {
-          return await attemptDial(primaryIp);
-        } catch (_) {
-          if (cancelled) rethrow;
-          _advanceCursor(host.toLowerCase());
-        }
-        // Try one alternate DoH IP if available.
-        if (dohIps.length > 1) {
           try {
-            return await attemptDial(dohIps[1]);
+            return await attemptDial(onlyIp);
           } catch (_) {
             if (cancelled) rethrow;
+            _advanceCursor(hostKey);
+          }
+        } else {
+          // Pass 1: physical LAN IPv4 binding across IPv4 edge candidates
+          // (bypasses Fake-IP & TUN while failing over across healthy nodes).
+          if (physIpv4 != null) {
+            final failedPhysIps = <String>[];
+            for (final edgeIp in candidates) {
+              if (edgeIp.contains(':')) continue;
+              try {
+                final sock =
+                    await attemptDial(edgeIp, sourceAddress: physIpv4);
+                for (final badIp in failedPhysIps) {
+                  _markEdgeIpUnhealthy(hostKey, badIp);
+                }
+                _clearEdgeIpUnhealthy(hostKey, edgeIp);
+                return sock;
+              } catch (_) {
+                if (cancelled) rethrow;
+                failedPhysIps.add(edgeIp);
+              }
+            }
+          }
+
+          // Pass 2: unbound direct dial across IPv4/IPv6 edge candidates.
+          for (final edgeIp in candidates) {
+            try {
+              final sock = await attemptDial(edgeIp);
+              _clearEdgeIpUnhealthy(hostKey, edgeIp);
+              return sock;
+            } catch (_) {
+              if (cancelled) rethrow;
+              _markEdgeIpUnhealthy(hostKey, edgeIp);
+              _advanceCursor(hostKey);
+            }
           }
         }
       }
@@ -749,8 +798,30 @@ class DohResolver {
     return true;
   }
 
-  /// Parses AliDoH / DNSPod JSON (`{"Answer":[{"type":1,"data":"..."}]}`)
-  /// into deduplicated public IPv4 strings.
+  /// Returns true for valid, globally routable IPv6 literals (rejecting
+  /// loopback, link-local, multicast, unspecified, ULA `fc00::/7`, and
+  /// documentation `2001:db8::/32`).
+  static bool isPublicIpv6(String ip) {
+    final trimmed = ip.trim();
+    if (!trimmed.contains(':')) return false;
+    final addr = InternetAddress.tryParse(trimmed);
+    if (addr == null || addr.type != InternetAddressType.IPv6) return false;
+    if (addr.isLoopback || addr.isLinkLocal || addr.isMulticast) return false;
+    final raw = addr.rawAddress;
+    if (raw.length != 16) return false;
+    if (raw.every((b) => b == 0)) return false;
+    if ((raw[0] & 0xfe) == 0xfc) return false;
+    if (raw[0] == 0x20 &&
+        raw[1] == 0x01 &&
+        raw[2] == 0x0d &&
+        raw[3] == 0xb8) {
+      return false;
+    }
+    return true;
+  }
+
+  /// Parses AliDoH / DNSPod JSON (`{"Answer":[{"type":1|28,"data":"..."}]}`)
+  /// into deduplicated public IPv4/IPv6 edge strings.
   static List<String> parseDohJson(dynamic decoded) {
     if (decoded is! Map) return const [];
     final answers = decoded['Answer'];
@@ -761,9 +832,12 @@ class DohResolver {
     for (final item in answers) {
       if (item is! Map) continue;
       final type = item['type'];
-      if (type != 1 && type?.toString() != '1') continue;
+      final isA = type == 1 || type?.toString() == '1';
+      final isAaaa = type == 28 || type?.toString() == '28';
+      if (!isA && !isAaaa) continue;
       final data = (item['data'] ?? '').toString().trim();
-      if (isPublicIpv4(data) && seen.add(data)) {
+      final valid = isA ? isPublicIpv4(data) : isPublicIpv6(data);
+      if (valid && seen.add(data)) {
         ips.add(data);
       }
     }
@@ -902,6 +976,46 @@ class DohResolver {
     s = JsonCommentStripper.strip(s).trim();
     if (s.isEmpty) return null;
     return jsonDecode(s);
+  }
+
+  /// Rotates [ips] using a per-host monotonically advancing Round-Robin cursor
+  /// so concurrent connections spread evenly across healthy IPv4/IPv6 edge
+  /// nodes instead of pinning every socket to `ips.first`.
+  ///
+  /// Temporarily failed edge IPs (within [edgeFailCooldown]) are placed at the
+  /// tail as last-resort fallbacks; single-IP lists are returned unchanged.
+  List<String> nextRoundRobinIps(String host, List<String> ips) {
+    if (ips.length <= 1) return ips;
+    final key = host.trim().toLowerCase();
+    final nowMs = _clock().millisecondsSinceEpoch;
+    final healthy = <String>[];
+    final cooledDown = <String>[];
+    for (final ip in ips) {
+      final until = _unhealthyEdgeUntilMs['$key|$ip'] ?? 0;
+      if (until > nowMs) {
+        cooledDown.add(ip);
+      } else {
+        healthy.add(ip);
+      }
+    }
+    final active = healthy.isNotEmpty ? healthy : ips;
+    final current = _edgeRrCursors[key] ?? 0;
+    final start = current % active.length;
+    _edgeRrCursors[key] = (current + 1) & 0x3FFFFFFF;
+    return [
+      for (var i = 0; i < active.length; i++)
+        active[(start + i) % active.length],
+      if (healthy.isNotEmpty) ...cooledDown,
+    ];
+  }
+
+  void _markEdgeIpUnhealthy(String hostKey, String ip) {
+    final until = _clock().millisecondsSinceEpoch + edgeFailCooldown.inMilliseconds;
+    _unhealthyEdgeUntilMs['$hostKey|$ip'] = until;
+  }
+
+  void _clearEdgeIpUnhealthy(String hostKey, String ip) {
+    _unhealthyEdgeUntilMs.remove('$hostKey|$ip');
   }
 
   List<String> _rotatedIps(_DohCacheEntry entry) {

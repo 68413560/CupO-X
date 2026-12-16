@@ -17,6 +17,8 @@ class ProxyStreamStats {
     required this.totalBytes,
     this.effectiveConcurrency = 0,
     this.maxConcurrency = 0,
+    this.chunkSize = 0,
+    this.maxBufferedChunks = 0,
     this.hotCacheBytes = 0,
     this.hotCacheHits = 0,
     this.hlsCacheBytes = 0,
@@ -34,6 +36,8 @@ class ProxyStreamStats {
   final int totalBytes;
   final int effectiveConcurrency;
   final int maxConcurrency;
+  final int chunkSize;
+  final int maxBufferedChunks;
   final int hotCacheBytes;
   final int hotCacheHits;
   final int hlsCacheBytes;
@@ -93,6 +97,7 @@ class LocalStreamProxy {
     this.multiMirrorConcurrency = defaultMultiMirrorConcurrency,
     int? nonVipConcurrency,
     int? quarkNonVipConcurrency,
+    int? quarkNonVipPeakConcurrency,
     int? maxBufferedChunks,
     int? maxMemoryBytes,
     int? hotCacheMaxBytes,
@@ -109,7 +114,11 @@ class LocalStreamProxy {
     this.chunkTimeout = defaultMaxChunkWallTimeout,
     this.probeReadBytes = defaultProbeReadBytes,
     DohResolver? dohResolver,
-  })  : hasCustomFirstChunkSize = firstChunkSize != null,
+    DateTime Function()? clock,
+    bool? isDesktopOverride,
+  })  : _isDesktop = isDesktopOverride ?? _isDesktopPlatform,
+        _clock = clock ?? DateTime.now,
+        hasCustomFirstChunkSize = firstChunkSize != null,
         hasCustomChunkSize = chunkSize != null,
         hasCustomMaxConcurrency = maxConcurrency != null,
         hasCustomMaxBufferedChunks = maxBufferedChunks != null,
@@ -117,27 +126,31 @@ class LocalStreamProxy {
             hedgeDelay != null || hedgeMinBytesPerSecond != null,
         firstChunkSize = firstChunkSize ?? defaultFirstChunkSize,
         chunkSize = chunkSize ??
-            (_isDesktopPlatform ? desktopDefaultChunkSize : defaultChunkSize),
+            ((isDesktopOverride ?? _isDesktopPlatform)
+                ? desktopDefaultChunkSize
+                : defaultChunkSize),
         maxConcurrency = maxConcurrency ?? defaultMaxConcurrency,
         nonVipConcurrency = nonVipConcurrency ??
-            (_isDesktopPlatform
+            ((isDesktopOverride ?? _isDesktopPlatform)
                 ? defaultNonVipDesktopConcurrency
                 : defaultNonVipMobileConcurrency),
         quarkNonVipConcurrency = quarkNonVipConcurrency ??
-            (_isDesktopPlatform
+            ((isDesktopOverride ?? _isDesktopPlatform)
                 ? defaultQuarkNonVipDesktopConcurrency
                 : defaultQuarkNonVipMobileConcurrency),
+        quarkNonVipPeakConcurrency =
+            quarkNonVipPeakConcurrency ?? defaultQuarkNonVipPeakConcurrency,
         maxBufferedChunks = maxBufferedChunks ?? defaultMaxBufferedChunks,
         maxMemoryBytes = maxMemoryBytes ??
-            (_isDesktopPlatform
+            ((isDesktopOverride ?? _isDesktopPlatform)
                 ? desktopDefaultMaxMemoryBytes
                 : defaultMaxMemoryBytes),
         hotCacheMaxBytes = hotCacheMaxBytes ??
-            (_isDesktopPlatform
+            ((isDesktopOverride ?? _isDesktopPlatform)
                 ? desktopHotCacheMaxBytes
                 : defaultHotCacheMaxBytes),
         hlsCacheMaxBytes = hlsCacheMaxBytes ??
-            (_isDesktopPlatform
+            ((isDesktopOverride ?? _isDesktopPlatform)
                 ? desktopHlsCacheMaxBytes
                 : defaultHlsCacheMaxBytes),
         hedgeDelay = hedgeDelay ?? defaultHedgeDelay,
@@ -153,6 +166,7 @@ class LocalStreamProxy {
     assert(this.maxConcurrency > 0);
     assert(this.nonVipConcurrency > 0);
     assert(this.quarkNonVipConcurrency > 0);
+    assert(this.quarkNonVipPeakConcurrency > 0);
     assert(this.maxBufferedChunks > 0);
     assert(this.maxMemoryBytes > 0);
     assert(this.hotCacheMaxBytes >= 0);
@@ -185,15 +199,21 @@ class LocalStreamProxy {
 
   // Non-VIP high-concurrency small-chunk sprint tier (aligned with PG/TVBox):
   // beats per-connection 100-200 KB/s throttling without tripping chunk timeouts.
-  static const int defaultNonVipFirstChunkSize = 256 * 1024; // 256 KB instant first frame
-  static const int defaultNonVipChunkSize = 512 * 1024; // 512 KB (~3.4s @ 150 KB/s)
+  static const int defaultNonVipFirstChunkSize = 256 * 1024; // 256 KB instant first frame (generic)
+  static const int defaultNonVipChunkSize = 512 * 1024; // 512 KB (~3.4s @ 150 KB/s, generic)
   static const int defaultNonVipDesktopConcurrency = 24; // 24 parallel workers on generic per-conn throttled hosts
   static const int defaultNonVipMobileConcurrency = 16; // 16 parallel workers on generic mobile hosts
-  // Quark/UC non-VIP safe concurrency cap: avoids 429/403 risk-control & UID
-  // global-bucket self-contention while keeping responsive 512 KB pipelining.
-  static const int defaultQuarkNonVipDesktopConcurrency = 8; // 8 safe parallel workers (PC)
-  static const int defaultQuarkNonVipMobileConcurrency = 6; // 6 safe parallel workers (mobile)
-  static const int defaultNonVipMaxBufferedChunks = 56; // 56-chunk sliding window
+  // PG R0.java:2199-2207 Quark/UC non-VIP high-concurrency 64 KB micro-chunk
+  // engine: harvests CDN burst buckets (`limit_rate_after`) with ~0.4s chunk
+  // turnaround and 32/24 off-peak (16 evening peak 19:00-23:59) workers.
+  static const int defaultQuarkNonVipFirstChunkSize = 64 * 1024; // 65536 B
+  static const int defaultQuarkNonVipChunkSize = 64 * 1024; // 65536 B
+  static const int defaultQuarkNonVipDesktopConcurrency = 32; // 32 off-peak workers (PC)
+  static const int defaultQuarkNonVipMobileConcurrency = 24; // 24 off-peak workers (mobile)
+  static const int defaultQuarkNonVipPeakConcurrency = 16; // 16 evening-peak workers (19:00-23:59)
+  static const int defaultQuarkNonVipDesktopMaxBufferedChunks = 320; // 320 * 64 KB = 20 MB
+  static const int defaultQuarkNonVipMobileMaxBufferedChunks = 160; // 160 * 64 KB = 10 MB
+  static const int defaultNonVipMaxBufferedChunks = 56; // 56-chunk sliding window (generic)
   static const Duration defaultNonVipHedgeDelay = Duration(milliseconds: 3000);
   static const double defaultNonVipHedgeMinBytesPerSecond = 45 * 1024.0; // 45 KB/s
   // Suppress HoL duplicate hedging when aggregate throughput across >=2 workers
@@ -238,6 +258,8 @@ class LocalStreamProxy {
     'dby1',
   };
 
+  final bool _isDesktop;
+  final DateTime Function() _clock;
   final bool hasCustomFirstChunkSize;
   final bool hasCustomChunkSize;
   final bool hasCustomMaxConcurrency;
@@ -249,6 +271,7 @@ class LocalStreamProxy {
   final int multiMirrorConcurrency;
   final int nonVipConcurrency;
   final int quarkNonVipConcurrency;
+  final int quarkNonVipPeakConcurrency;
   final int maxBufferedChunks;
   final int maxMemoryBytes;
   final int hotCacheMaxBytes;
@@ -295,12 +318,53 @@ class LocalStreamProxy {
         host.endsWith('.ucweb.com');
   }
 
-  /// Returns the safe non-VIP concurrency ceiling for [url]:
-  /// - Quark/UC hosts: `6–8` workers ([quarkNonVipConcurrency]) to avoid 429/403
-  ///   risk-control and UID global-bucket self-contention.
+  /// Returns true when local time [now] falls within PG's evening peak window
+  /// (`19:00–23:59`) where Quark/UC non-VIP concurrency scales down to 16.
+  static bool isEveningPeakHour(DateTime now) =>
+      now.hour >= 19 && now.hour <= 23;
+
+  /// Returns true when [url] or its `Referer` header identifies a Quark or UC
+  /// Cloud Drive original download stream.
+  static bool isQuarkOrUcStream(
+    String url, [
+    Map<String, String> headers = const {},
+  ]) {
+    if (isQuarkOrUcHost(url)) return true;
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == 'referer' &&
+          isQuarkOrUcHost(entry.value)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Returns the PG-aligned Quark/UC non-VIP concurrency ceiling for [now]:
+  /// - Off-peak: `32` (desktop) / `24` (mobile) by default ([quarkNonVipConcurrency]).
+  /// - Evening peak (`19:00–23:59` local time): `16` ([quarkNonVipPeakConcurrency]).
+  int effectiveQuarkNonVipConcurrency({DateTime? now}) {
+    final current = now ?? _clock();
+    if (isEveningPeakHour(current)) {
+      return min(quarkNonVipConcurrency, quarkNonVipPeakConcurrency);
+    }
+    return quarkNonVipConcurrency;
+  }
+
+  /// Returns the non-VIP concurrency ceiling for [url]:
+  /// - Quark/UC streams: PG `32/24` off-peak, `16` during `19:00–23:59`.
   /// - Other hosts: [nonVipConcurrency].
-  int effectiveNonVipConcurrencyFor(String url) =>
-      isQuarkOrUcHost(url) ? quarkNonVipConcurrency : nonVipConcurrency;
+  int effectiveNonVipConcurrencyFor(
+    String url, {
+    Map<String, String> headers = const {},
+    DateTime? now,
+  }) =>
+      isQuarkOrUcStream(url, headers)
+          ? effectiveQuarkNonVipConcurrency(now: now)
+          : nonVipConcurrency;
+
+  int get _defaultQuarkNonVipMaxBufferedChunks => _isDesktop
+      ? defaultQuarkNonVipDesktopMaxBufferedChunks
+      : defaultQuarkNonVipMobileMaxBufferedChunks;
 
   /// Returns true when [url] points to an HLS / DASH playlist (including
   /// Baidu Netdisk `/api/streaming?...&type=M3U8_*`) that should never be
@@ -791,7 +855,7 @@ class LocalStreamProxy {
   Future<HttpServer> _startServer() async {
     final maxNeededConn = max(
       max(maxConcurrency, multiMirrorConcurrency),
-      nonVipConcurrency,
+      max(nonVipConcurrency, quarkNonVipConcurrency),
     );
     final client = HttpClient()
       ..autoUncompress = false
@@ -858,27 +922,44 @@ class LocalStreamProxy {
         lowerPrimary.contains('pcs.baidu.com');
     final isMultiMirror = uniqueMirrors.length > 1;
     final startNonVipBoost = isVip == false && !isPlaylistUrl(upstreamUrl);
-    final isQuarkOrUc = isQuarkOrUcHost(upstreamUrl);
+    final isQuarkOrUc = isQuarkOrUcStream(upstreamUrl, headers);
+
+    // Strip redundant `Origin` header on Quark/UC CDN requests to stay aligned
+    // with PG / OpenList clean headers (`User-Agent` + `Referer` + `Cookie`).
+    final effectiveHeaders = isQuarkOrUc
+        ? <String, String>{
+            for (final e in headers.entries)
+              if (e.key.toLowerCase() != 'origin') e.key: e.value,
+          }
+        : headers;
 
     final baseCap = (isMultiMirror || isBaiduPcs)
         ? max(maxConcurrency, multiMirrorConcurrency)
         : maxConcurrency;
-    final nonVipSafeCap = isQuarkOrUc && !isMultiMirror
-        ? quarkNonVipConcurrency
+    final quarkNonVipCap = effectiveQuarkNonVipConcurrency();
+    final nonVipSafeCap = isQuarkOrUc
+        ? (isMultiMirror ? max(baseCap, quarkNonVipCap) : quarkNonVipCap)
         : max(baseCap, nonVipConcurrency);
-    final targetCap = startNonVipBoost
-        ? (isQuarkOrUc && !isMultiMirror
-            ? min(baseCap, quarkNonVipConcurrency)
-            : nonVipSafeCap)
-        : baseCap;
+    final targetCap = startNonVipBoost ? nonVipSafeCap : baseCap;
+
+    final nonVipFirstChunk = isQuarkOrUc
+        ? defaultQuarkNonVipFirstChunkSize
+        : defaultNonVipFirstChunkSize;
+    final nonVipPieceChunk = isQuarkOrUc
+        ? defaultQuarkNonVipChunkSize
+        : defaultNonVipChunkSize;
+    final nonVipWindowChunks = isQuarkOrUc
+        ? max(maxBufferedChunks, _defaultQuarkNonVipMaxBufferedChunks)
+        : max(maxBufferedChunks, defaultNonVipMaxBufferedChunks);
+
     final streamFirstChunk = (startNonVipBoost && !hasCustomFirstChunkSize)
-        ? defaultNonVipFirstChunkSize
+        ? nonVipFirstChunk
         : firstChunkSize;
     final streamChunkSize = (startNonVipBoost && !hasCustomChunkSize)
-        ? defaultNonVipChunkSize
+        ? nonVipPieceChunk
         : chunkSize;
     final streamWindowChunks = (startNonVipBoost && !hasCustomMaxBufferedChunks)
-        ? max(maxBufferedChunks, defaultNonVipMaxBufferedChunks)
+        ? nonVipWindowChunks
         : maxBufferedChunks;
     final streamHedgeDelay = (startNonVipBoost && !hasCustomHedgeConfig)
         ? defaultNonVipHedgeDelay
@@ -891,9 +972,12 @@ class LocalStreamProxy {
       token: token,
       upstreamUrl: upstreamUrl,
       mirrorUrls: uniqueMirrors,
-      initialHeaders: headers,
+      initialHeaders: effectiveHeaders,
       streamConcurrencyCap: targetCap,
       nonVipTargetConcurrency: nonVipSafeCap,
+      nonVipFirstChunkSize: nonVipFirstChunk,
+      nonVipChunkSize: nonVipPieceChunk,
+      nonVipMaxBufferedChunks: nonVipWindowChunks,
       isVipAccount: isVip,
       isNonVipBoost: startNonVipBoost,
       effectiveFirstChunkSize: streamFirstChunk,
@@ -975,6 +1059,8 @@ class LocalStreamProxy {
       totalBytes: entry.meta?.virtualContentLength ?? 0,
       effectiveConcurrency: entry.effectiveConcurrency,
       maxConcurrency: entry.streamConcurrencyCap,
+      chunkSize: entry.effectiveChunkSize,
+      maxBufferedChunks: entry.effectiveMaxBufferedChunks,
       hotCacheBytes: entry.hotCacheBytes,
       hotCacheHits: entry.hotCacheHits,
       hlsCacheBytes: entry.hlsCacheBytes,
@@ -2083,8 +2169,9 @@ class LocalStreamProxy {
     final firstMissing =
         entry.firstUncoveredOffset(nextUpstreamStart, upstreamTotal - 1);
     if (firstMissing == null || firstMissing >= upstreamTotal) return;
-    final prefetchPieceSize =
-        min(chunkSize, max(256 * 1024, entry.hotCacheMaxBytes ~/ 4));
+    final prefetchPieceSize = entry.isNonVipBoost
+        ? entry.effectiveChunkSize
+        : min(chunkSize, max(256 * 1024, entry.hotCacheMaxBytes ~/ 4));
     const maxLookaheadPieces = 2;
     var cursor = firstMissing;
     for (var i = 0; i < maxLookaheadPieces; i++) {
@@ -2535,6 +2622,9 @@ class _RegisteredStream {
     required Map<String, String> initialHeaders,
     required this.streamConcurrencyCap,
     required this.nonVipTargetConcurrency,
+    required this.nonVipFirstChunkSize,
+    required this.nonVipChunkSize,
+    required this.nonVipMaxBufferedChunks,
     required this.isVipAccount,
     required this.isNonVipBoost,
     required this.effectiveFirstChunkSize,
@@ -2565,6 +2655,9 @@ class _RegisteredStream {
   final List<_MirrorState> mirrors;
   int streamConcurrencyCap;
   final int nonVipTargetConcurrency;
+  final int nonVipFirstChunkSize;
+  final int nonVipChunkSize;
+  final int nonVipMaxBufferedChunks;
   final bool? isVipAccount;
   bool isNonVipBoost;
   int effectiveFirstChunkSize;
@@ -2630,8 +2723,8 @@ class _RegisteredStream {
     isNonVipBoost = true;
     if (allowChunkResize) {
       effectiveFirstChunkSize =
-          min(effectiveFirstChunkSize, LocalStreamProxy.defaultNonVipFirstChunkSize);
-      effectiveChunkSize = LocalStreamProxy.defaultNonVipChunkSize;
+          min(effectiveFirstChunkSize, nonVipFirstChunkSize);
+      effectiveChunkSize = nonVipChunkSize;
     }
     if (allowConcurrencyBoost && nonVipTargetConcurrency != streamConcurrencyCap) {
       streamConcurrencyCap = nonVipTargetConcurrency;
@@ -2644,7 +2737,7 @@ class _RegisteredStream {
     if (allowWindowBoost) {
       effectiveMaxBufferedChunks = max(
         effectiveMaxBufferedChunks,
-        LocalStreamProxy.defaultNonVipMaxBufferedChunks,
+        nonVipMaxBufferedChunks,
       );
     }
     if (allowHedgeRelax) {

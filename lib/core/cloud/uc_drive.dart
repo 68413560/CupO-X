@@ -27,7 +27,6 @@ class UcDriveEngine {
   static const int _maxDirDepth = 6;
   static const int _maxVisitedDirs = 40;
   static const String _referer = 'https://drive.uc.cn/';
-  static const String _origin = 'https://drive.uc.cn';
   static const String _pcUserAgent =
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 '
@@ -61,7 +60,6 @@ class UcDriveEngine {
   static Map<String, String> playbackHeadersFor(String cookie) => {
         'Cookie': cookie,
         'Referer': _referer,
-        'Origin': _origin,
         'User-Agent': _pcUserAgent,
       };
 
@@ -413,24 +411,22 @@ class UcDriveEngine {
       }
     }
 
-    final results = await Future.wait<Object?>([
-      _fetchDownloadUrl(
-        savedFid: savedFid,
-        title: fileName,
-        cookie: activeCookie,
-        onSetCookies: absorbSetCookies,
-      ),
-      _fetchPlayVariants(
-        savedFid: savedFid,
-        cookie: activeCookie,
-        onSetCookies: absorbSetCookies,
-      ),
-      _resolveIsVipCached(activeCookie),
-    ]);
-    final direct = results[0] as PlayableStream?;
-    final transcodedVariants =
-        (results[1] as List<StreamVariant>?) ?? const <StreamVariant>[];
-    final isVip = results[2] as bool?;
+    // Strictly serialize `file/download` before `v2/play` so rolling
+    // `Set-Cookie: __puus` is absorbed and locked onto `direct.headers` before
+    // `v2/play` runs (no concurrent __puus overwrite race).
+    final vipFuture = _resolveIsVipCached(activeCookie);
+    final direct = await _fetchDownloadUrl(
+      savedFid: savedFid,
+      title: fileName,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+    );
+    final transcodedVariants = await _fetchPlayVariants(
+      savedFid: savedFid,
+      cookie: activeCookie,
+      onSetCookies: absorbSetCookies,
+    );
+    final isVip = await vipFuture;
 
     try {
       return QuarkDriveEngine.buildDualChannelStream(
