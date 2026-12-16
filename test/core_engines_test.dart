@@ -5962,7 +5962,9 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
             payload[i] = (i * 17 + (i >> 7) * 29) & 0xFF;
           }
 
+          var fakeNow = DateTime(2026, 12, 16, 14, 0, 0);
           var injected429Burst = 0;
+          var cleanChunkResponses = 0;
           final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
           addTearDown(() => upstream.close(force: true));
 
@@ -5983,6 +5985,15 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
               res.write('{"code":429,"message":"too many requests"}');
               await res.close();
               return;
+            }
+            if (end - start + 1 == chunkSz) {
+              cleanChunkResponses++;
+              // Once all 6 burst 429s have been delivered and clean chunks resume,
+              // advance virtual clock past the 3s cooldown so post-cooldown AIMD
+              // climbs back to 8.
+              if (injected429Burst == 6 && cleanChunkResponses == 4) {
+                fakeNow = fakeNow.add(const Duration(seconds: 4));
+              }
             }
 
             res.statusCode = HttpStatus.partialContent;
@@ -6006,6 +6017,8 @@ http://127.0.0.1/line3.m3u8|User-Agent=Mozilla/5.0 (Linux; Android 9)&Referer=ht
             probeReadBytes: 4096,
             backoffCooldown: const Duration(seconds: 3),
             aimdRecoveryChunks: 4,
+            aimdRecoveryBytes: chunkSz * 4,
+            clock: () => fakeNow,
           );
           addTearDown(proxy.dispose);
 

@@ -864,12 +864,14 @@ class QuarkDriveEngine {
       cookie: activeCookie,
       onSetCookies: absorbSetCookies,
     );
+    final isVip = await vipFuture;
     final transcodedVariants = await _fetchPlayVariants(
       savedFid: savedFid,
       cookie: activeCookie,
       onSetCookies: absorbSetCookies,
+      hasOriginalDirect: direct != null,
+      isVip: isVip,
     );
-    final isVip = await vipFuture;
 
     return buildDualChannelStream(
       title: fileName,
@@ -1210,10 +1212,13 @@ class QuarkDriveEngine {
     required String savedFid,
     required String cookie,
     Future<void> Function(List<String>? setCookies)? onSetCookies,
+    bool hasOriginalDirect = false,
+    bool? isVip,
   }) async {
     var activeCookie = cookie;
 
-    Future<({List<StreamVariant> variants, bool shouldRetry})> requestOnce({
+    Future<({List<StreamVariant> variants, bool shouldRetry, bool isTranscodingInit})>
+        requestOnce({
       required String endpoint,
       required String supports,
     }) async {
@@ -1239,7 +1244,11 @@ class QuarkDriveEngine {
         }
         final json = HttpClient.decodeLenientJson(res.data ?? '');
         if (json is! Map) {
-          return (variants: const <StreamVariant>[], shouldRetry: false);
+          return (
+            variants: const <StreamVariant>[],
+            shouldRetry: false,
+            isTranscodingInit: false,
+          );
         }
         final code = _toInt(json['code']);
         final msg = (json['message'] ?? '').toString().toLowerCase();
@@ -1251,6 +1260,7 @@ class QuarkDriveEngine {
           return (
             variants: const <StreamVariant>[],
             shouldRetry: isTranscodingInit || _isApiOk(json),
+            isTranscodingInit: isTranscodingInit,
           );
         }
 
@@ -1293,14 +1303,54 @@ class QuarkDriveEngine {
         return (
           variants: variants,
           shouldRetry: variants.isEmpty && (isTranscodingInit || _isApiOk(json)),
+          isTranscodingInit: isTranscodingInit,
         );
       } catch (_) {
-        return (variants: const <StreamVariant>[], shouldRetry: false);
+        return (
+          variants: const <StreamVariant>[],
+          shouldRetry: false,
+          isTranscodingInit: false,
+        );
       }
     }
 
     const playUrl =
         'https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc&uc_param_str=';
+    const projectUrl =
+        'https://drive-pc.quark.cn/1/clouddrive/file/v2/play/project?pr=ucpro&fr=pc&uc_param_str=';
+
+    // Fast path when lossless original URL is already resolved:
+    // - True VIP (`isVip == true`): single shot, 0 retry & 0 sleep on 21002/empty
+    //   for instant 4K time-to-first-frame.
+    // - Non-VIP / unconfirmed: at most 1 short retry (<= 500ms) on 21002, then
+    //   immediately fall back to `v2/play/project` instead of blocking 2-4s.
+    if (hasOriginalDirect) {
+      final first = await requestOnce(
+        endpoint: playUrl,
+        supports: 'fmp4,m3u8',
+      );
+      if (first.variants.isNotEmpty || isVip == true) {
+        return first.variants;
+      }
+      if (first.isTranscodingInit) {
+        if (transcodeRetryDelay > Duration.zero) {
+          final shortDelayMs = min(transcodeRetryDelay.inMilliseconds, 500);
+          await Future<void>.delayed(Duration(milliseconds: shortDelayMs));
+        }
+        final retry = await requestOnce(
+          endpoint: playUrl,
+          supports: 'fmp4,m3u8',
+        );
+        if (retry.variants.isNotEmpty) return retry.variants;
+      }
+      final projectRes = await requestOnce(
+        endpoint: projectUrl,
+        supports: 'fmp4_av,m3u8,dolby_vision',
+      );
+      return projectRes.variants;
+    }
+
+    // Full retry path when no original direct URL is available.
     for (var attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0 && transcodeRetryDelay > Duration.zero) {
         final delayMs = transcodeRetryDelay.inMilliseconds + (attempt - 1) * 200;
@@ -1317,8 +1367,7 @@ class QuarkDriveEngine {
     // Fallback to TV/projection transcode endpoint if standard `v2/play`
     // returned no playable URLs.
     final projectRes = await requestOnce(
-      endpoint:
-          'https://drive-pc.quark.cn/1/clouddrive/file/v2/play/project?pr=ucpro&fr=pc&uc_param_str=',
+      endpoint: projectUrl,
       supports: 'fmp4_av,m3u8,dolby_vision',
     );
     return projectRes.variants;

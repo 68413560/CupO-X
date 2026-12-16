@@ -1,3 +1,5 @@
+import 'dart:math';
+
 import 'package:dio/dio.dart';
 
 import '../models/playback_models.dart';
@@ -421,12 +423,14 @@ class UcDriveEngine {
       cookie: activeCookie,
       onSetCookies: absorbSetCookies,
     );
+    final isVip = await vipFuture;
     final transcodedVariants = await _fetchPlayVariants(
       savedFid: savedFid,
       cookie: activeCookie,
       onSetCookies: absorbSetCookies,
+      hasOriginalDirect: direct != null,
+      isVip: isVip,
     );
-    final isVip = await vipFuture;
 
     try {
       return QuarkDriveEngine.buildDualChannelStream(
@@ -771,10 +775,13 @@ class UcDriveEngine {
     required String savedFid,
     required String cookie,
     Future<void> Function(List<String>? setCookies)? onSetCookies,
+    bool hasOriginalDirect = false,
+    bool? isVip,
   }) async {
     var activeCookie = cookie;
 
-    Future<({List<StreamVariant> variants, bool shouldRetry})> requestOnce({
+    Future<({List<StreamVariant> variants, bool shouldRetry, bool isTranscodingInit})>
+        requestOnce({
       required String endpoint,
       required String supports,
     }) async {
@@ -800,7 +807,11 @@ class UcDriveEngine {
         }
         final json = HttpClient.decodeLenientJson(res.data ?? '');
         if (json is! Map) {
-          return (variants: const <StreamVariant>[], shouldRetry: false);
+          return (
+            variants: const <StreamVariant>[],
+            shouldRetry: false,
+            isTranscodingInit: false,
+          );
         }
         final code = _toInt(json['code']);
         final msg = (json['message'] ?? '').toString().toLowerCase();
@@ -812,6 +823,7 @@ class UcDriveEngine {
           return (
             variants: const <StreamVariant>[],
             shouldRetry: isTranscodingInit || _isApiOk(json),
+            isTranscodingInit: isTranscodingInit,
           );
         }
 
@@ -854,14 +866,48 @@ class UcDriveEngine {
         return (
           variants: variants,
           shouldRetry: variants.isEmpty && (isTranscodingInit || _isApiOk(json)),
+          isTranscodingInit: isTranscodingInit,
         );
       } catch (_) {
-        return (variants: const <StreamVariant>[], shouldRetry: false);
+        return (
+          variants: const <StreamVariant>[],
+          shouldRetry: false,
+          isTranscodingInit: false,
+        );
       }
     }
 
     const playUrl =
         'https://pc-api.uc.cn/1/clouddrive/file/v2/play?pr=UCBrowser&fr=pc&uc_param_str=';
+    const projectUrl =
+        'https://pc-api.uc.cn/1/clouddrive/file/v2/play/project?pr=UCBrowser&fr=pc&uc_param_str=';
+
+    if (hasOriginalDirect) {
+      final first = await requestOnce(
+        endpoint: playUrl,
+        supports: 'fmp4,m3u8',
+      );
+      if (first.variants.isNotEmpty || isVip == true) {
+        return first.variants;
+      }
+      if (first.isTranscodingInit) {
+        if (transcodeRetryDelay > Duration.zero) {
+          final shortDelayMs = min(transcodeRetryDelay.inMilliseconds, 500);
+          await Future<void>.delayed(Duration(milliseconds: shortDelayMs));
+        }
+        final retry = await requestOnce(
+          endpoint: playUrl,
+          supports: 'fmp4,m3u8',
+        );
+        if (retry.variants.isNotEmpty) return retry.variants;
+      }
+      final projectRes = await requestOnce(
+        endpoint: projectUrl,
+        supports: 'fmp4_av,m3u8,dolby_vision',
+      );
+      return projectRes.variants;
+    }
+
     for (var attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0 && transcodeRetryDelay > Duration.zero) {
         final delayMs = transcodeRetryDelay.inMilliseconds + (attempt - 1) * 200;
@@ -876,8 +922,7 @@ class UcDriveEngine {
     }
 
     final projectRes = await requestOnce(
-      endpoint:
-          'https://pc-api.uc.cn/1/clouddrive/file/v2/play/project?pr=UCBrowser&fr=pc&uc_param_str=',
+      endpoint: projectUrl,
       supports: 'fmp4_av,m3u8,dolby_vision',
     );
     return projectRes.variants;

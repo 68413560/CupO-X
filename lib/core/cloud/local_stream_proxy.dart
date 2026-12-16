@@ -105,6 +105,7 @@ class LocalStreamProxy {
     this.hlsPrefetchCount = defaultHlsPrefetchCount,
     this.backoffCooldown = defaultBackoffCooldown,
     this.aimdRecoveryChunks = defaultAimdRecoveryChunks,
+    this.aimdRecoveryBytes = defaultAimdRecoveryBytes,
     Duration? hedgeDelay,
     double? hedgeMinBytesPerSecond,
     this.maxRedirects = 6,
@@ -160,6 +161,7 @@ class LocalStreamProxy {
         assert(multiMirrorConcurrency > 0),
         assert(probeReadBytes > 0),
         assert(aimdRecoveryChunks > 0),
+        assert(aimdRecoveryBytes > 0),
         assert(hlsPrefetchCount >= 0) {
     assert(this.firstChunkSize > 0);
     assert(this.chunkSize > 0);
@@ -192,6 +194,7 @@ class LocalStreamProxy {
   static const int defaultProbeReadBytes = 64 * 1024; // 64 KB initial probe + camouflage scan
   static const Duration defaultBackoffCooldown = Duration(seconds: 3);
   static const int defaultAimdRecoveryChunks = 4;
+  static const int defaultAimdRecoveryBytes = 2 * 1024 * 1024; // 2 MB min clean bytes per AIMD step
   static const Duration defaultHedgeDelay = Duration(milliseconds: 2800);
   static const double defaultHedgeMinBytesPerSecond = 180 * 1024.0; // 180 KB/s (VIP)
   static const Duration defaultIdleChunkTimeout = Duration(seconds: 8);
@@ -279,6 +282,7 @@ class LocalStreamProxy {
   final int hlsPrefetchCount;
   final Duration backoffCooldown;
   final int aimdRecoveryChunks;
+  final int aimdRecoveryBytes;
   final Duration hedgeDelay;
   final double hedgeMinBytesPerSecond;
   final int maxRedirects;
@@ -989,6 +993,8 @@ class LocalStreamProxy {
       hlsCacheMaxBytes: hlsCacheMaxBytes,
       backoffCooldown: backoffCooldown,
       aimdRecoveryChunks: aimdRecoveryChunks,
+      aimdRecoveryBytes: aimdRecoveryBytes,
+      clock: _clock,
     );
     if (isPlaylistUrl(upstreamUrl) &&
         _requiresHlsRewrite(upstreamUrl, headers)) {
@@ -2065,9 +2071,13 @@ class LocalStreamProxy {
       return;
     }
 
+    // Keep bounded-Range classification (and hot lookahead prefetching for
+    // AVPlayer 512 KB–2 MB slices) anchored to the proxy's base `chunkSize * 2`
+    // so non-VIP 64 KB micro-chunks never shrink the threshold to 128 KB.
+    final boundedRangeCeiling = max(entry.effectiveChunkSize * 2, chunkSize * 2);
     final isOpenEndedStream = rawRange == null ||
         rawRange.trim().endsWith('-') ||
-        requestedBytes > entry.effectiveChunkSize * 2;
+        requestedBytes > boundedRangeCeiling;
 
     // Allow up to 2 simultaneous open-ended sessions so concurrent header (0-)
     // + EOF moov/Cues probes never cancel each other; only evict stale excess
@@ -2172,7 +2182,9 @@ class LocalStreamProxy {
     final prefetchPieceSize = entry.isNonVipBoost
         ? entry.effectiveChunkSize
         : min(chunkSize, max(256 * 1024, entry.hotCacheMaxBytes ~/ 4));
-    const maxLookaheadPieces = 2;
+    final maxLookaheadPieces = entry.isNonVipBoost
+        ? max(2, min(8, (512 * 1024) ~/ max(1, prefetchPieceSize)))
+        : 2;
     var cursor = firstMissing;
     for (var i = 0; i < maxLookaheadPieces; i++) {
       final uncovered = entry.firstUncoveredOffset(cursor, upstreamTotal - 1);
@@ -2265,7 +2277,7 @@ class LocalStreamProxy {
       }
       if (!cancelToken.isCancelled && !entry.disposed && offset == expectedLen) {
         entry.putHotBlock(upstreamStart, buffer);
-        entry.recordChunkSuccess();
+        entry.recordChunkSuccess(buffer.length);
       }
     } catch (_) {
       if (sub != null) {
@@ -2636,7 +2648,10 @@ class _RegisteredStream {
     required this.hlsCacheMaxBytes,
     required this.backoffCooldown,
     required this.aimdRecoveryChunks,
-  })  : mirrors = [
+    required this.aimdRecoveryBytes,
+    DateTime Function()? clock,
+  })  : _clock = clock ?? DateTime.now,
+        mirrors = [
           for (final u in (mirrorUrls.isEmpty ? [upstreamUrl] : mirrorUrls))
             _MirrorState(u),
         ],
@@ -2669,6 +2684,8 @@ class _RegisteredStream {
   final int hlsCacheMaxBytes;
   final Duration backoffCooldown;
   final int aimdRecoveryChunks;
+  final int aimdRecoveryBytes;
+  final DateTime Function() _clock;
   final Map<String, String> _baseHeaders;
   final _RollingSpeedMeter speedMeter = _RollingSpeedMeter();
   final List<_RangeSession> sessions = [];
@@ -2689,6 +2706,7 @@ class _RegisteredStream {
   int _lastBackoffMs = 0;
   int _consecutiveCooldownBackoffs = 0;
   int _consecutiveCleanChunks = 0;
+  int _consecutiveCleanBytes = 0;
   int hotCacheBytes = 0;
   int hotCacheHits = 0;
   int hlsCacheBytes = 0;
@@ -2851,17 +2869,20 @@ class _RegisteredStream {
   Set<HttpClientRequest>? probeRequests;
   bool disposed = false;
 
-  /// Rate-limited multiplicative decrease: collapses simultaneous 429/503 burst
-  /// errors within [backoffCooldown] (default 3s) into a single step and keeps
-  /// a 2-worker floor unless multiple independent cooldown windows still fail.
+  /// Rate-limited multiplicative decrease: always clears clean recovery
+  /// progress on every 429/403/503/502 signal (even inside an active cooldown
+  /// window), collapses simultaneous burst errors within [backoffCooldown]
+  /// (default 3s) into a single halving step, and keeps a 2-worker floor unless
+  /// multiple independent cooldown windows still fail.
   void backOffConcurrency({int? nowMs}) {
-    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final now = nowMs ?? _clock().millisecondsSinceEpoch;
+    _consecutiveCleanChunks = 0;
+    _consecutiveCleanBytes = 0;
     if (_lastBackoffMs > 0 &&
         (now - _lastBackoffMs) < backoffCooldown.inMilliseconds) {
       return;
     }
     _lastBackoffMs = now;
-    _consecutiveCleanChunks = 0;
     _consecutiveCooldownBackoffs++;
 
     final floor = (streamConcurrencyCap >= 2 && _consecutiveCooldownBackoffs < 3)
@@ -2872,18 +2893,34 @@ class _RegisteredStream {
     }
   }
 
-  /// Additive increase recovery (AIMD): after [aimdRecoveryChunks] consecutive
-  /// clean chunk completions, gradually climbs [effectiveConcurrency] back to
-  /// [streamConcurrencyCap] so a transient burst never locks playback at 1 worker.
-  void recordChunkSuccess() {
+  /// Additive increase recovery (AIMD): refuses to climb or decay backoff debt
+  /// during an active [backoffCooldown] window, and after cooldown expires
+  /// requires both [aimdRecoveryChunks] AND [aimdRecoveryBytes] (default 2 MB,
+  /// i.e. 32 × 64 KB micro-chunks) of clean delivery before stepping up +1.
+  void recordChunkSuccess(int bytes, {int? nowMs}) {
+    final now = nowMs ?? _clock().millisecondsSinceEpoch;
+    if (_lastBackoffMs > 0 &&
+        (now - _lastBackoffMs) < backoffCooldown.inMilliseconds) {
+      return;
+    }
     if (effectiveConcurrency >= streamConcurrencyCap) {
       _consecutiveCooldownBackoffs = 0;
       _consecutiveCleanChunks = 0;
+      _consecutiveCleanBytes = 0;
       return;
     }
     _consecutiveCleanChunks++;
-    if (_consecutiveCleanChunks >= aimdRecoveryChunks) {
+    _consecutiveCleanBytes += bytes;
+    final requiredChunks = max(
+      aimdRecoveryChunks,
+      effectiveChunkSize > 0
+          ? (aimdRecoveryBytes + effectiveChunkSize - 1) ~/ effectiveChunkSize
+          : aimdRecoveryChunks,
+    );
+    if (_consecutiveCleanChunks >= requiredChunks &&
+        _consecutiveCleanBytes >= aimdRecoveryBytes) {
       _consecutiveCleanChunks = 0;
+      _consecutiveCleanBytes = 0;
       effectiveConcurrency = min(streamConcurrencyCap, effectiveConcurrency + 1);
       if (effectiveConcurrency >= 2 && _consecutiveCooldownBackoffs > 0) {
         _consecutiveCooldownBackoffs--;
@@ -3379,7 +3416,7 @@ class _RangeSession {
       }
 
       entry.putHotBlock(upstreamStart, data);
-      entry.recordChunkSuccess();
+      entry.recordChunkSuccess(data.length);
 
       if (entry.doviProfile == null) {
         final found = LocalStreamProxy.detectDoviProfileFromBytes(data);

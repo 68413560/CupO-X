@@ -1686,4 +1686,574 @@ void main() {
       },
     );
   });
+
+  group('v1.0.28 Review P1/P2 fixes (64KB AIMD 429 cooldown/2MB, DoH Pass1 budget, VIP 21002 0-retry, 512KB hot lookahead)', () {
+    test(
+      'P1-1: 64KB micro-chunk AIMD forbids climbing during 429 cooldown, resets on repeat 429 & requires >= 2 MB (32x64KB) post-cooldown to climb',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          // 5 MB payload = 80 exact 64 KB chunks.
+          // Chunks 0..3 hit 429 at t=0 (32 -> 16, starts 3s cooldown).
+          // While inside cooldown (first 24 clean 64KB chunks = 1.5 MB),
+          // effectiveConcurrency MUST stay locked at 16 (zero climb!).
+          // Then advance clock past cooldown: next 32 clean 64KB chunks (2 MB)
+          // unlock a single +1 climb (16 -> 17), never oscillating back to 32!
+          const chunkSz = 64 * 1024;
+          const totalSize = chunkSz * 80; // 5 MB
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i += 251) {
+            payload[i] = (i * 17 + 5) & 0xFF;
+          }
+
+          var fakeNow = DateTime(2026, 12, 16, 14, 0, 0);
+          var injectedInitial429s = 0;
+          var injectedRepeat429 = false;
+          var cleanServed = 0;
+          int? effAfterCooldownCleanChunks;
+          int? effAfterPostCooldown30Chunks;
+
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+
+          late LocalStreamProxy proxy;
+          String? streamToken;
+
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = m != null ? int.parse(m.group(1)!) : 0;
+            final end = (m != null && (m.group(2) ?? '').isNotEmpty)
+                ? int.parse(m.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            final len = end - start + 1;
+
+            // Initial 4 KB probe succeeds immediately.
+            if (len <= 4096) {
+              res.statusCode = HttpStatus.partialContent;
+              res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+              res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+              res.headers.set(
+                HttpHeaders.contentRangeHeader,
+                'bytes $start-$end/$totalSize',
+              );
+              res.headers.set(HttpHeaders.contentLengthHeader, '$len');
+              res.add(Uint8List.sublistView(payload, start, end + 1));
+              await res.close();
+              return;
+            }
+
+            // First 4 requests get 429 -> drops 32 -> 16 (cooldown 3s).
+            if (injectedInitial429s < 4) {
+              injectedInitial429s++;
+              res.statusCode = HttpStatus.tooManyRequests;
+              res.headers.contentType = ContentType.json;
+              res.write('{"code":429}');
+              await res.close();
+              return;
+            }
+
+            // Inject another 429 inside cooldown after 10 clean chunks to verify
+            // repeat 429 resets progress without double-halving inside cooldown.
+            if (!injectedRepeat429 && cleanServed == 10) {
+              injectedRepeat429 = true;
+              res.statusCode = HttpStatus.tooManyRequests;
+              res.headers.contentType = ContentType.json;
+              res.write('{"code":429}');
+              await res.close();
+              return;
+            }
+
+            cleanServed++;
+            if (cleanServed == 24 && streamToken != null) {
+              effAfterCooldownCleanChunks =
+                  proxy.getStats(streamToken).effectiveConcurrency;
+              // Now advance clock past the 3s cooldown!
+              fakeNow = fakeNow.add(const Duration(seconds: 4));
+            } else if (cleanServed == 52 && streamToken != null) {
+              // 28 chunks post-cooldown (< 32 chunks / 2 MB) -> still 16!
+              effAfterPostCooldown30Chunks =
+                  proxy.getStats(streamToken).effectiveConcurrency;
+            }
+
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/x-matroska');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '$len');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          proxy = LocalStreamProxy(
+            clock: () => fakeNow,
+            isDesktopOverride: true,
+            probeReadBytes: 4096,
+            backoffCooldown: const Duration(seconds: 3),
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/aimd_64k.mkv',
+            headers: const {
+              'Cookie': '__puus=aimd64k',
+              'Referer': 'https://pan.quark.cn/',
+            },
+            isVip: false,
+          );
+          streamToken = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          final req = await client.getUrl(proxyUri);
+          req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+          final res = await req.close();
+          final builder = BytesBuilder(copy: false);
+          await for (final c in res) {
+            builder.add(c);
+          }
+          expect(builder.takeBytes(), orderedEquals(payload));
+
+          // During cooldown (even after 24 clean 64KB chunks), MUST NOT climb!
+          expect(effAfterCooldownCleanChunks, 16);
+          // Before 32 post-cooldown 64KB chunks (2 MB), MUST NOT climb!
+          expect(effAfterPostCooldown30Chunks, 16);
+          // After 56 post-cooldown 64KB chunks (3.5 MB -> 1 full 2 MB step),
+          // climbs gradually by +1 (16 -> 17), never jumping back to 32!
+          final finalStats = proxy.getStats(streamToken);
+          expect(finalStats.effectiveConcurrency, 17);
+          expect(finalStats.maxConcurrency, 32);
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'P1-2: DoH Pass 1 physical-NIC bind tries at most 2 IPs within <= 5s budget and immediately falls through to Pass 2 unbound',
+      () async {
+        expect(DohResolver.maxPass1PhysicalBindIps, 2);
+        expect(DohResolver.pass1PhysicalBindBudget, const Duration(seconds: 5));
+
+        await HttpOverrides.runWithHttpOverrides(() async {
+          final dohDio = Dio()
+            ..httpClientAdapter = _MockAdapter((options) async {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'Status': 0,
+                  'Answer': [
+                    {'type': 1, 'data': '114.80.30.1'},
+                    {'type': 1, 'data': '114.80.30.2'},
+                    {'type': 1, 'data': '114.80.30.3'},
+                    {'type': 1, 'data': '114.80.30.4'},
+                  ],
+                }),
+                200,
+              );
+            });
+
+          final edgeServer =
+              await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => edgeServer.close(force: true));
+          edgeServer.listen((req) async {
+            req.response.persistentConnection = false;
+            req.response.statusCode = HttpStatus.ok;
+            req.response.write('pass2_ok');
+            await req.response.close();
+          });
+
+          final pass1Dialed = <String>[];
+          final pass2Dialed = <String>[];
+
+          final resolver = DohResolver(
+            dohDio: dohDio,
+            pass1Budget: const Duration(milliseconds: 350),
+            edgeDialTimeout: const Duration(milliseconds: 220),
+            discoverInterfaces: () async => [
+              (name: 'en0', address: InternetAddress('192.168.1.50')),
+            ],
+            socketStartConnect: (host, port, {sourceAddress}) async {
+              final target = host.toString();
+              if (sourceAddress != null) {
+                pass1Dialed.add(target);
+                // Simulate blackholed physical NIC bind that hangs indefinitely
+                // until cancelled by the Pass 1 timeout/budget!
+                final hung = Completer<Socket>();
+                return ConnectionTask.fromSocket(hung.future, () {});
+              }
+              pass2Dialed.add(target);
+              return Socket.startConnect(
+                InternetAddress.loopbackIPv4,
+                edgeServer.port,
+              );
+            },
+          );
+
+          final client = HttpClient();
+          addTearDown(() => client.close(force: true));
+          resolver.configureDirectHttpClient(client, directAll: true);
+
+          final sw = Stopwatch()..start();
+          final req = await client.getUrl(
+            Uri.parse('http://dl-budget.pds.quark.cn/file.mkv'),
+          );
+          req.persistentConnection = false;
+          final res = await req.close();
+          final body = await utf8.decodeStream(res);
+          sw.stop();
+
+          expect(res.statusCode, HttpStatus.ok);
+          expect(body, 'pass2_ok');
+          // Pass 1 tried at most 2 IPs and NEVER touched IP 3 or IP 4!
+          expect(pass1Dialed.length, lessThanOrEqualTo(2));
+          expect(pass1Dialed, ['114.80.30.1', '114.80.30.2']);
+          // Pass 2 unbound succeeded immediately on the first candidate!
+          expect(pass2Dialed, ['114.80.30.1']);
+          // Total wall time stayed tightly bounded near 350ms Pass 1 budget!
+          expect(sw.elapsedMilliseconds, lessThan(1200));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+
+    test(
+      'P2-1: True VIP with original direct URL skips v2/play 21002 retry with 0 sleep for instant 4K first frame; non-VIP caps at 1 short retry -> play/project',
+      () async {
+        final futureMs = DateTime.now()
+            .add(const Duration(days: 60))
+            .millisecondsSinceEpoch;
+        var vipPlayCalls = 0;
+        var vipProjectCalls = 0;
+
+        final vipDio = Dio()
+          ..httpClientAdapter = _MockAdapter((options) async {
+            final u = options.uri.toString();
+            if (u.contains('pan.quark.cn/account/info')) {
+              return ResponseBody.fromString(
+                jsonEncode({'success': true, 'data': {'nickname': 'FastVip'}}),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/member')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 0,
+                  'data': {
+                    'member_type': 'SUPER_VIP',
+                    'super_vip_exp_at': futureMs,
+                    'member_status': {'SUPER_VIP': 'PAID'},
+                  },
+                }),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/sort')) {
+              if (u.contains('pdir_fid=0')) {
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'status': 200,
+                    'code': 0,
+                    'data': {
+                      'list': [
+                        {
+                          'fid': 'dir_temp',
+                          'file_name': QuarkDriveEngine.tempFolderName,
+                          'dir': true,
+                        },
+                      ],
+                    },
+                  }),
+                  200,
+                );
+              }
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 0,
+                  'data': {
+                    'list': [
+                      {
+                        'fid': 'vip_fid_01',
+                        'pdir_fid': 'dir_temp',
+                        'file_name': 'VipFast.4K.mkv',
+                        'dir': false,
+                      },
+                    ],
+                  },
+                }),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/download')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 0,
+                  'data': [
+                    {'download_url': 'https://dl-pc.pds.quark.cn/vip_4k.mkv'},
+                  ],
+                }),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/v2/play/project')) {
+              vipProjectCalls++;
+              return ResponseBody.fromString(
+                '{"status":200,"code":0,"data":{"video_list":[]}}',
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/v2/play')) {
+              vipPlayCalls++;
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 21002,
+                  'message': 'video is transcoding',
+                }),
+                200,
+              );
+            }
+            return ResponseBody.fromString('{"status":200,"code":0}', 200);
+          });
+
+        // Use real 600ms retry delay to prove True VIP waits 0ms!
+        final vipEngine = QuarkDriveEngine(
+          httpClient: cupo_http.HttpClient(dio: vipDio),
+          transcodeRetryDelay: const Duration(milliseconds: 600),
+        );
+        final sw = Stopwatch()..start();
+        final vipStream = await vipEngine.resolveDirectStream(
+          pwdId: 'pwd_vip_fast',
+          passcode: '',
+          fid: 'f_vip_fast',
+          shareFidToken: 'tok_vip_fast',
+          fileName: 'VipFast.4K.mkv',
+          cookie: '__pus=vip_fast_01',
+          stoken: 'st_vip_fast',
+        );
+        sw.stop();
+
+        expect(vipStream.isVip, isTrue);
+        expect(vipStream.url, 'https://dl-pc.pds.quark.cn/vip_4k.mkv');
+        expect(vipPlayCalls, 1);
+        expect(vipProjectCalls, 0);
+        expect(
+          sw.elapsedMilliseconds,
+          lessThan(300),
+          reason: 'True VIP with original URL must not sleep on 21002 retry',
+        );
+
+        // Non-VIP with original URL + persistent 21002: at most 1 short retry
+        // (capped <= 500ms) then immediate fallback to `v2/play/project`.
+        var freePlayCalls = 0;
+        var freeProjectCalls = 0;
+        final freeDio = Dio()
+          ..httpClientAdapter = _MockAdapter((options) async {
+            final u = options.uri.toString();
+            if (u.contains('pan.quark.cn/account/info')) {
+              return ResponseBody.fromString(
+                jsonEncode({'success': true, 'data': {'nickname': 'FreeFast'}}),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/member')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 0,
+                  'data': {'member_type': 'NORMAL'},
+                }),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/sort')) {
+              if (u.contains('pdir_fid=0')) {
+                return ResponseBody.fromString(
+                  jsonEncode({
+                    'status': 200,
+                    'code': 0,
+                    'data': {
+                      'list': [
+                        {
+                          'fid': 'dir_temp',
+                          'file_name': QuarkDriveEngine.tempFolderName,
+                          'dir': true,
+                        },
+                      ],
+                    },
+                  }),
+                  200,
+                );
+              }
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 0,
+                  'data': {
+                    'list': [
+                      {
+                        'fid': 'free_fid_01',
+                        'pdir_fid': 'dir_temp',
+                        'file_name': 'FreeFast.4K.mkv',
+                        'dir': false,
+                      },
+                    ],
+                  },
+                }),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/download')) {
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 0,
+                  'data': [
+                    {'download_url': 'https://dl-pc.pds.quark.cn/free_orig.mkv'},
+                  ],
+                }),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/v2/play/project')) {
+              freeProjectCalls++;
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 0,
+                  'data': {
+                    'video_list': [
+                      {
+                        'resolution': 'high',
+                        'video_info': {
+                          'url': 'https://cdn.quark.cn/v2/project_fast.m3u8',
+                        },
+                      },
+                    ],
+                  },
+                }),
+                200,
+              );
+            }
+            if (u.contains('/1/clouddrive/file/v2/play')) {
+              freePlayCalls++;
+              return ResponseBody.fromString(
+                jsonEncode({
+                  'status': 200,
+                  'code': 21002,
+                  'message': 'video is transcoding',
+                }),
+                200,
+              );
+            }
+            return ResponseBody.fromString('{"status":200,"code":0}', 200);
+          });
+
+        final freeEngine = QuarkDriveEngine(
+          httpClient: cupo_http.HttpClient(dio: freeDio),
+          transcodeRetryDelay: const Duration(milliseconds: 50),
+        );
+        final freeStream = await freeEngine.resolveDirectStream(
+          pwdId: 'pwd_free_fast',
+          passcode: '',
+          fid: 'f_free_fast',
+          shareFidToken: 'tok_free_fast',
+          fileName: 'FreeFast.4K.mkv',
+          cookie: '__pus=free_fast_01',
+          stoken: 'st_free_fast',
+        );
+        expect(freeStream.url, 'https://dl-pc.pds.quark.cn/free_orig.mkv');
+        expect(freePlayCalls, 2); // 1 initial + at most 1 short retry
+        expect(freeProjectCalls, 1);
+        expect(freeStream.variants[1].url, 'https://cdn.quark.cn/v2/project_fast.m3u8');
+      },
+    );
+
+    test(
+      'P2-2: bounded 512 KB Range requests (AVPlayer style) preserve hot lookahead prefetch under 64 KB micro-chunks',
+      () async {
+        await HttpOverrides.runWithHttpOverrides(() async {
+          const totalSize = 2 * 1024 * 1024; // 2 MB
+          final payload = Uint8List(totalSize);
+          for (var i = 0; i < totalSize; i += 137) {
+            payload[i] = (i * 31 + 9) & 0xFF;
+          }
+
+          final upstream = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+          addTearDown(() => upstream.close(force: true));
+          upstream.listen((req) async {
+            final res = req.response;
+            final rangeHeader = req.headers.value(HttpHeaders.rangeHeader) ?? '';
+            final m = RegExp(r'bytes=(\d+)-(\d*)').firstMatch(rangeHeader);
+            final start = m != null ? int.parse(m.group(1)!) : 0;
+            final end = (m != null && (m.group(2) ?? '').isNotEmpty)
+                ? int.parse(m.group(2)!).clamp(start, totalSize - 1)
+                : totalSize - 1;
+            res.statusCode = HttpStatus.partialContent;
+            res.headers.set(HttpHeaders.contentTypeHeader, 'video/mp4');
+            res.headers.set(HttpHeaders.acceptRangesHeader, 'bytes');
+            res.headers.set(
+              HttpHeaders.contentRangeHeader,
+              'bytes $start-$end/$totalSize',
+            );
+            res.headers.set(HttpHeaders.contentLengthHeader, '${end - start + 1}');
+            res.add(Uint8List.sublistView(payload, start, end + 1));
+            await res.close();
+          });
+
+          final proxy = LocalStreamProxy(
+            clock: () => DateTime(2026, 12, 16, 14, 0),
+            isDesktopOverride: true,
+            probeReadBytes: 4096,
+          );
+          addTearDown(proxy.dispose);
+
+          final proxyUri = await proxy.registerStream(
+            upstreamUrl: 'http://127.0.0.1:${upstream.port}/avplayer_64k.mp4',
+            headers: const {
+              'Cookie': '__puus=avplayer_tok',
+              'Referer': 'https://pan.quark.cn/',
+            },
+            isVip: false,
+          );
+          final token = LocalStreamProxy.tokenFromUrl(proxyUri.toString());
+
+          final client = HttpClient()..autoUncompress = false;
+          addTearDown(() => client.close(force: true));
+
+          Future<Uint8List> fetchSlice(int start, int end) async {
+            final req = await client.getUrl(proxyUri);
+            req.headers.set(HttpHeaders.rangeHeader, 'bytes=$start-$end');
+            final res = await req.close();
+            expect(res.statusCode, HttpStatus.partialContent);
+            final b = BytesBuilder(copy: false);
+            await for (final c in res) {
+              b.add(c);
+            }
+            return b.takeBytes();
+          }
+
+          // Fetch first bounded 512 KB slice -> triggers hot lookahead for next 512 KB!
+          final slice1 = await fetchSlice(0, 512 * 1024 - 1);
+          expect(slice1, orderedEquals(Uint8List.sublistView(payload, 0, 512 * 1024)));
+
+          // Wait briefly for 8 x 64 KB lookahead pieces to populate hot cache.
+          await Future<void>.delayed(const Duration(milliseconds: 120));
+
+          // Fetch second bounded 512 KB slice -> MUST hit shared hot cache in <1ms!
+          final slice2 = await fetchSlice(512 * 1024, 1024 * 1024 - 1);
+          expect(
+            slice2,
+            orderedEquals(Uint8List.sublistView(payload, 512 * 1024, 1024 * 1024)),
+          );
+          final stats = proxy.getStats(token);
+          expect(stats.chunkSize, 65536);
+          expect(stats.hotCacheHits, greaterThanOrEqualTo(1));
+        }, _DirectLoopbackHttpOverrides());
+      },
+    );
+  });
 }

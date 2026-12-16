@@ -105,6 +105,8 @@ class DohResolver {
     DarwinBoundFetchFn? darwinBoundFetch,
     DarwinBoundTlsFetchFn? darwinBoundTlsFetch,
     SocketStartConnectFn? socketStartConnect,
+    Duration? pass1Budget,
+    Duration? edgeDialTimeout,
     bool? enableDarwinBoundIf,
     DateTime Function()? clock,
   })  : _hasCustomDirectDio = directDio != null,
@@ -127,6 +129,8 @@ class DohResolver {
                 ? DarwinBoundHttp.fetchTls
                 : null),
         _socketStartConnect = socketStartConnect ?? Socket.startConnect,
+        _pass1Budget = pass1Budget ?? pass1PhysicalBindBudget,
+        _edgeDialTimeout = edgeDialTimeout ?? defaultEdgeDialTimeout,
         _clock = clock ?? DateTime.now;
 
   static const String alidnsResolveUrl = 'https://dns.alidns.com/resolve';
@@ -145,6 +149,9 @@ class DohResolver {
   static const Duration cacheTtl = Duration(minutes: 10);
   static const Duration edgeFailCooldown = Duration(seconds: 15);
   static const int maxIpsToTry = 4;
+  static const int maxPass1PhysicalBindIps = 2;
+  static const Duration pass1PhysicalBindBudget = Duration(seconds: 5);
+  static const Duration defaultEdgeDialTimeout = Duration(milliseconds: 3500);
 
   static const List<String> _virtualIfacePrefixes = [
     'utun',
@@ -230,6 +237,8 @@ class DohResolver {
   final DarwinBoundFetchFn? _darwinBoundFetch;
   final DarwinBoundTlsFetchFn? _darwinBoundTlsFetch;
   final SocketStartConnectFn _socketStartConnect;
+  final Duration _pass1Budget;
+  final Duration _edgeDialTimeout;
   final DateTime Function() _clock;
 
   final Map<String, _DohCacheEntry> _ipCache = {};
@@ -583,8 +592,9 @@ class DohResolver {
       Future<Socket> attemptDial(
         Object connectHost, {
         InternetAddress? sourceAddress,
-        Duration timeout = const Duration(milliseconds: 3500),
+        Duration? timeout,
       }) async {
+        final effectiveTimeout = timeout ?? _edgeDialTimeout;
         if (cancelled) {
           throw const SocketException('Connection cancelled');
         }
@@ -595,7 +605,7 @@ class DohResolver {
         );
         activeTask = task;
         try {
-          final sock = await task.socket.timeout(timeout);
+          final sock = await task.socket.timeout(effectiveTimeout);
           if (cancelled) {
             sock.destroy();
             throw const SocketException('Connection cancelled');
@@ -604,7 +614,7 @@ class DohResolver {
           final Socket tls;
           try {
             tls = await SecureSocket.secure(sock, host: host)
-                .timeout(timeout);
+                .timeout(effectiveTimeout);
           } catch (_) {
             try {
               sock.destroy();
@@ -668,15 +678,32 @@ class DohResolver {
             _advanceCursor(hostKey);
           }
         } else {
-          // Pass 1: physical LAN IPv4 binding across IPv4 edge candidates
-          // (bypasses Fake-IP & TUN while failing over across healthy nodes).
+          // Pass 1: physical LAN IPv4 binding across at most `min(2, ipv4s)`
+          // edge candidates within a strict total budget (`<= 5s`) so a broken
+          // NIC route never exhausts the outer 12s connectTimeout before Pass 2.
           if (physIpv4 != null) {
+            final ipv4Candidates = [
+              for (final ip in candidates)
+                if (!ip.contains(':')) ip,
+            ];
+            final pass1Ips = ipv4Candidates.length > maxPass1PhysicalBindIps
+                ? ipv4Candidates.sublist(0, maxPass1PhysicalBindIps)
+                : ipv4Candidates;
+            final pass1DeadlineMs =
+                _clock().millisecondsSinceEpoch + _pass1Budget.inMilliseconds;
             final failedPhysIps = <String>[];
-            for (final edgeIp in candidates) {
-              if (edgeIp.contains(':')) continue;
+            for (final edgeIp in pass1Ips) {
+              final remainingMs =
+                  pass1DeadlineMs - _clock().millisecondsSinceEpoch;
+              if (remainingMs <= 0) break;
+              final dialTimeoutMs =
+                  min(_edgeDialTimeout.inMilliseconds, remainingMs);
               try {
-                final sock =
-                    await attemptDial(edgeIp, sourceAddress: physIpv4);
+                final sock = await attemptDial(
+                  edgeIp,
+                  sourceAddress: physIpv4,
+                  timeout: Duration(milliseconds: dialTimeoutMs),
+                );
                 for (final badIp in failedPhysIps) {
                   _markEdgeIpUnhealthy(hostKey, badIp);
                 }
