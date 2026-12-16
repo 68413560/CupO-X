@@ -63,7 +63,9 @@ void main() {
           final start = _rangeOf(req, payload.length).start;
           // Old session: everything after its first chunk never finishes.
           if (start > 0 && start < seekOffset) {
-            if (++stalled == concurrency) saturated.complete();
+            if (++stalled == concurrency && !saturated.isCompleted) {
+              saturated.complete();
+            }
             await release.future;
           }
           await _reply(req, payload);

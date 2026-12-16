@@ -1384,9 +1384,10 @@ export function __jsEvalReturn() { return { init, home }; }
       );
       if (nodeCheck.exitCode != 0) return;
       final nodePath = nodeCheck.stdout.toString().split(RegExp(r'\r?\n')).first.trim();
-      final res = await Process.run(nodePath, [
-        '-e',
-        '''
+      final proc = await Process.start(nodePath, const ['-']);
+      final stdoutFuture = proc.stdout.transform(utf8.decoder).join();
+      final stderrFuture = proc.stderr.transform(utf8.decoder).join();
+      proc.stdin.write('''
 const vm = require('vm');
 const prelude = ${jsonEncode(kCatVodJsPrelude)};
 const win = {};
@@ -1400,10 +1401,13 @@ const ok = vm.runInContext('typeof globalThis === "object" && globalThis === win
 const bufOk = vm.runInContext('Buffer.from("6869", "hex").toString("utf8") === "hi" && Buffer.isBuffer(Buffer.concat([Buffer.from("a"), Buffer.alloc(1, 98)]))', ctx);
 const urlOk = vm.runInContext('new URL("/v?k=1", "https://ex.com/a/").searchParams.get("k") === "1"', ctx);
 console.log(JSON.stringify({ ok, bufOk, urlOk }));
-''',
-      ]);
-      expect(res.exitCode, 0, reason: res.stderr.toString());
-      final decoded = jsonDecode(res.stdout.toString().trim()) as Map<String, dynamic>;
+''');
+      await proc.stdin.close();
+      final exitCode = await proc.exitCode;
+      final stdoutText = await stdoutFuture;
+      final stderrText = await stderrFuture;
+      expect(exitCode, 0, reason: stderrText);
+      final decoded = jsonDecode(stdoutText.trim()) as Map<String, dynamic>;
       expect(decoded['ok'], isTrue);
       expect(decoded['bufOk'], isTrue);
       expect(decoded['urlOk'], isTrue);
