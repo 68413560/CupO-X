@@ -34,6 +34,8 @@ class StreamVariant {
     this.useLocalProxy = false,
     this.mirrorUrls = const [],
     this.isVip,
+    this.isTranscoded = false,
+    this.isOriginalDownload = false,
   });
 
   final String label;
@@ -42,6 +44,8 @@ class StreamVariant {
   final bool useLocalProxy;
   final List<String> mirrorUrls;
   final bool? isVip;
+  final bool isTranscoded;
+  final bool isOriginalDownload;
 
   StreamVariant copyWith({
     String? label,
@@ -50,6 +54,8 @@ class StreamVariant {
     bool? useLocalProxy,
     List<String>? mirrorUrls,
     bool? isVip,
+    bool? isTranscoded,
+    bool? isOriginalDownload,
   }) {
     return StreamVariant(
       label: label ?? this.label,
@@ -58,6 +64,8 @@ class StreamVariant {
       useLocalProxy: useLocalProxy ?? this.useLocalProxy,
       mirrorUrls: mirrorUrls ?? this.mirrorUrls,
       isVip: isVip ?? this.isVip,
+      isTranscoded: isTranscoded ?? this.isTranscoded,
+      isOriginalDownload: isOriginalDownload ?? this.isOriginalDownload,
     );
   }
 
@@ -68,6 +76,8 @@ class StreamVariant {
         'useLocalProxy': useLocalProxy,
         if (mirrorUrls.isNotEmpty) 'mirrorUrls': mirrorUrls,
         if (isVip != null) 'isVip': isVip,
+        if (isTranscoded) 'isTranscoded': true,
+        if (isOriginalDownload) 'isOriginalDownload': true,
       };
 
   factory StreamVariant.fromJson(Map<String, dynamic> json) {
@@ -88,6 +98,11 @@ class StreamVariant {
           json['useLocalProxy'] is bool ? json['useLocalProxy'] as bool : false,
       mirrorUrls: mirrors,
       isVip: json['isVip'] is bool ? json['isVip'] as bool : null,
+      isTranscoded:
+          json['isTranscoded'] is bool ? json['isTranscoded'] as bool : false,
+      isOriginalDownload: json['isOriginalDownload'] is bool
+          ? json['isOriginalDownload'] as bool
+          : false,
     );
   }
 }

@@ -18,6 +18,7 @@ import '../../core/player/dovi_p5_shader.dart';
 import '../../core/player/live_channel_navigator.dart';
 import '../../core/player/mpv_error_classifier.dart';
 import '../../core/player/player_aspect_mode.dart';
+import '../../core/player/stream_throttle_guard.dart';
 import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
@@ -137,7 +138,8 @@ class _PlayerPageState extends State<PlayerPage> {
   int _proxyActiveWorkers = 0;
   int _proxyEffectiveWorkers = 0;
   int _proxyMaxWorkers = 0;
-  int _throttledBufferTicks = 0;
+  final AccountThrottleAutoSwitchGuard _throttleGuard =
+      AccountThrottleAutoSwitchGuard();
   bool _hasAutoSwitchedThrottledStream = false;
   double _volume = 100.0;
   double _lastNonZeroVolume = 100.0;
@@ -338,27 +340,26 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     // Account-level UID global bucket hard-throttle guard:
-    // If multi-connection original download stays < 650 KB/s for 6 consecutive
-    // seconds while the player is actively buffering, smoothly switch to the
-    // highest available cloud-transcoded rate-limit-free variant (e.g. 4K流畅/超清).
+    // Uses a 12s sliding cumulative window (triggering at >= 6s cumulative
+    // throttling, including `speed == 0` full stalls) so intermittent
+    // buffer -> play 1s -> buffer loops still smoothly auto-switch to the
+    // highest available cloud-transcoded rate-limit-free variant.
     _checkAccountThrottleAutoSwitch(
       speedBps: nextSpeed,
       activeWorkers: nextActive,
-      maxWorkers: nextMax,
     );
   }
 
   void _checkAccountThrottleAutoSwitch({
     required double speedBps,
     required int activeWorkers,
-    required int maxWorkers,
   }) {
     if (widget.isLiveMode ||
         _isResolving ||
         !_isProxyAccelerated ||
         _hasAutoSwitchedThrottledStream ||
         _variants.length <= 1) {
-      _throttledBufferTicks = 0;
+      _throttleGuard.reset();
       return;
     }
     final currentVariant =
@@ -366,29 +367,28 @@ class _PlayerPageState extends State<PlayerPage> {
             ? _variants[_selectedVariantIndex]
             : null;
     if (currentVariant == null ||
-        LocalStreamProxy.isPlaylistUrl(currentVariant.url)) {
-      _throttledBufferTicks = 0;
+        AccountThrottleAutoSwitchGuard.isTranscodedVariant(currentVariant)) {
+      _throttleGuard.reset();
       return;
     }
-    final isStuckThrottled = _isBuffering &&
-        activeWorkers > 0 &&
-        maxWorkers >= 8 &&
-        speedBps > 0 &&
-        speedBps < 650 * 1024;
-    if (!isStuckThrottled) {
-      _throttledBufferTicks = 0;
-      return;
-    }
-    _throttledBufferTicks++;
-    if (_throttledBufferTicks < 12) return; // 12 * 500ms = 6s sustained throttle
+    final triggered = _throttleGuard.recordSample(
+      isBuffering: _isBuffering,
+      speedBps: speedBps,
+      activeWorkers: activeWorkers,
+    );
+    if (!triggered) return;
 
-    final fallbackIdx = _findRateLimitFreeFallbackVariantIndex();
+    final fallbackIdx =
+        AccountThrottleAutoSwitchGuard.findTranscodedFallbackIndex(
+      _variants,
+      currentIndex: _selectedVariantIndex,
+    );
     if (fallbackIdx == null) {
-      _throttledBufferTicks = 0;
+      _throttleGuard.reset();
       return;
     }
     _hasAutoSwitchedThrottledStream = true;
-    _throttledBufferTicks = 0;
+    _throttleGuard.reset();
     final target = _variants[fallbackIdx];
     _showHudHint('检测到账号原画限速，已自动切换至免限速 ${target.label}');
     unawaited(
@@ -400,20 +400,6 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  int? _findRateLimitFreeFallbackVariantIndex() {
-    for (var i = _selectedVariantIndex + 1; i < _variants.length; i++) {
-      final v = _variants[i];
-      if (LocalStreamProxy.isPlaylistUrl(v.url) ||
-          v.label.contains('流畅') ||
-          v.label.contains('2K') ||
-          v.label.contains('超清') ||
-          v.label.contains('1080')) {
-        return i;
-      }
-    }
-    return null;
-  }
-
   Future<void> _releaseActiveProxy() async {
     final token = _activeProxyToken;
     _activeProxyToken = null;
@@ -422,7 +408,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _proxyActiveWorkers = 0;
     _proxyEffectiveWorkers = 0;
     _proxyMaxWorkers = 0;
-    _throttledBufferTicks = 0;
+    _throttleGuard.reset();
     _doviContainer = null;
     _doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
@@ -1003,6 +989,41 @@ class _PlayerPageState extends State<PlayerPage> {
             lower.contains('http error 5');
     if (!isFatalOpenOrFormatError) return false;
 
+    // Priority rate-limit guard: if an original download stream hits HTTP
+    // 429/403 risk-control/throttling and a rate-limit-free transcoded variant
+    // is available, switch directly to the transcoded stream instead of
+    // downgrading to single-connection direct original playback!
+    final currentVariant =
+        (_selectedVariantIndex >= 0 && _selectedVariantIndex < _variants.length)
+            ? _variants[_selectedVariantIndex]
+            : null;
+    if (AccountThrottleAutoSwitchGuard.isRateLimitError(err) &&
+        currentVariant != null &&
+        !AccountThrottleAutoSwitchGuard.isTranscodedVariant(currentVariant) &&
+        _autoFallbackStep < 2) {
+      final transcodedIdx =
+          AccountThrottleAutoSwitchGuard.findTranscodedFallbackIndex(
+        _variants,
+        currentIndex: _selectedVariantIndex,
+      );
+      if (transcodedIdx != null) {
+        _autoFallbackStep = 2;
+        _hasAutoSwitchedThrottledStream = true;
+        _throttleGuard.reset();
+        final target = _variants[transcodedIdx];
+        _showHudHint('原画通道触发网盘限流，已自动切换至免限速 ${target.label}');
+        unawaited(
+          _openVariantAt(
+            transcodedIdx,
+            preservePosition: _position.inMilliseconds > 2000,
+            forceBypassProxy: false,
+            isAutoFallback: true,
+          ),
+        );
+        return true;
+      }
+    }
+
     // Stage 1: bypass LocalStreamProxy only on confirmed fatal open/format errors
     // (never silently) so cloud streams stay multi-connection accelerated.
     if (_isProxyAccelerated &&
@@ -1024,18 +1045,26 @@ class _PlayerPageState extends State<PlayerPage> {
 
     // Stage 2: switch to next available transcoded/alternate quality variant.
     if (_autoFallbackStep < 2) {
-      final nextIdx = _selectedVariantIndex + 1;
-      if (nextIdx < _variants.length) {
+      final nextIdx =
+          AccountThrottleAutoSwitchGuard.findTranscodedFallbackIndex(
+                _variants,
+                currentIndex: _selectedVariantIndex,
+              ) ??
+              (_selectedVariantIndex + 1 < _variants.length
+                  ? _selectedVariantIndex + 1
+                  : null);
+      if (nextIdx != null && nextIdx < _variants.length) {
         _autoFallbackStep = 2;
         final nextVariant = _variants[nextIdx];
-        final keepProxyForHls =
-            nextVariant.useLocalProxy && LocalStreamProxy.isPlaylistUrl(nextVariant.url);
+        final keepProxyForTranscoded = nextVariant.useLocalProxy &&
+            (LocalStreamProxy.isPlaylistUrl(nextVariant.url) ||
+                nextVariant.isTranscoded);
         _showHudHint('原画格式兼容异常，已自动切换流畅线路');
         unawaited(
           _openVariantAt(
             nextIdx,
             preservePosition: false,
-            forceBypassProxy: !keepProxyForHls,
+            forceBypassProxy: !keepProxyForTranscoded,
             isAutoFallback: true,
           ),
         );
@@ -1237,7 +1266,7 @@ class _PlayerPageState extends State<PlayerPage> {
               ),
             ];
       _hasAutoSwitchedThrottledStream = false;
-      _throttledBufferTicks = 0;
+      _throttleGuard.reset();
 
       setState(() {
         _variants = variants;
@@ -1325,7 +1354,7 @@ class _PlayerPageState extends State<PlayerPage> {
           ? (LocalStreamProxy.isPlaylistUrl(variant.url)
               ? '正在启动 ${proxy.hlsPrefetchCount} 路并发 HLS 预取缓冲 (${variant.label})...'
               : (variant.isVip == false
-                  ? '正在启动 ${proxy.nonVipConcurrency} 路非会员并发加速 (${variant.label})...'
+                  ? '正在启动 ${proxy.effectiveNonVipConcurrencyFor(variant.url)} 路非会员并发加速 (${variant.label})...'
                   : (variant.mirrorUrls.length > 1
                       ? '正在启动 ${proxy.multiMirrorConcurrency} 路多节点极速缓冲 (${variant.label})...'
                       : '正在启动 ${proxy.maxConcurrency} 路并发缓冲 (${variant.label})...')))
@@ -2217,7 +2246,7 @@ class _PlayerPageState extends State<PlayerPage> {
                             CupoFocusPill(
                               key: ValueKey('player_variant_pill_$i'),
                               label: _variants[i].useLocalProxy
-                                  ? '${_variants[i].label} · ${LocalStreamProxy.isPlaylistUrl(_variants[i].url) ? '免限速代理' : (_variants[i].mirrorUrls.length > 1 ? '16路加速' : '8路加速')}'
+                                  ? '${_variants[i].label} · ${(LocalStreamProxy.isPlaylistUrl(_variants[i].url) || _variants[i].isTranscoded) ? '免限速代理' : (_variants[i].mirrorUrls.length > 1 ? '16路加速' : '${_variants[i].isVip == false ? widget.sourceManager.panResolver.streamProxy.effectiveNonVipConcurrencyFor(_variants[i].url) : widget.sourceManager.panResolver.streamProxy.maxConcurrency}路加速')}'
                                   : _variants[i].label,
                               selected: i == _selectedVariantIndex,
                               autofocus: i == _selectedVariantIndex,

@@ -701,6 +701,36 @@ class SourceManager extends ChangeNotifier {
     return detailed.copyWith(playSources: expandedSources);
   }
 
+  static const List<String> _cloudDriveDirectHostSuffixes = [
+    'quark.cn',
+    'uc.cn',
+    'ucweb.com',
+    'baidupcs.com',
+    'pcs.baidu.com',
+    'pan.baidu.com',
+    'aliyundrive.com',
+    'alipan.com',
+  ];
+
+  /// Returns `true` when [url] points directly to a known domestic cloud-drive
+  /// download/CDN host (e.g. `*.pds.quark.cn`, `drive.uc.cn`, `*.pcs.baidu.com`)
+  /// returned directly by a CatVod spider so it is automatically accelerated
+  /// through [LocalStreamProxy] instead of single-connection `libmpv` direct.
+  static bool isCloudDriveDirectStreamUrl(String url) {
+    final uri = Uri.tryParse(url.trim());
+    if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https')) {
+      return false;
+    }
+    final host = uri.host.trim().toLowerCase();
+    if (host.isEmpty) return false;
+    for (final suffix in _cloudDriveDirectHostSuffixes) {
+      if (host == suffix || host.endsWith('.$suffix')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<PlayableStream> resolveEpisodeStream(
     PlayEpisode episode, {
     String? siteKey,
@@ -749,12 +779,21 @@ class SourceManager extends ChangeNotifier {
         );
       }
       if (playRes.url.isNotEmpty) {
+        final directCloudStream = isCloudDriveDirectStreamUrl(playRes.url);
+        final enrichedVariants = playRes.variants
+            .map(
+              (v) => (v.useLocalProxy || isCloudDriveDirectStreamUrl(v.url))
+                  ? (v.useLocalProxy ? v : v.copyWith(useLocalProxy: true))
+                  : v,
+            )
+            .toList();
         return PlayableStream(
           url: playRes.url,
           headers: playRes.headers,
           title: episode.name,
-          variants: playRes.variants,
+          variants: enrichedVariants,
           subtitles: playRes.subtitles,
+          useLocalProxy: directCloudStream,
         );
       }
     }

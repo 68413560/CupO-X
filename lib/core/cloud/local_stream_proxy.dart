@@ -22,6 +22,7 @@ class ProxyStreamStats {
     this.hlsCacheBytes = 0,
     this.hlsCacheHits = 0,
     this.isNonVipBoost = false,
+    this.hedgeCount = 0,
     this.strippedPrefixBytes = 0,
     this.doviProfile,
     this.container,
@@ -38,6 +39,7 @@ class ProxyStreamStats {
   final int hlsCacheBytes;
   final int hlsCacheHits;
   final bool isNonVipBoost;
+  final int hedgeCount;
   final int strippedPrefixBytes;
   final int? doviProfile;
   final String? container;
@@ -90,6 +92,7 @@ class LocalStreamProxy {
     int? maxConcurrency,
     this.multiMirrorConcurrency = defaultMultiMirrorConcurrency,
     int? nonVipConcurrency,
+    int? quarkNonVipConcurrency,
     int? maxBufferedChunks,
     int? maxMemoryBytes,
     int? hotCacheMaxBytes,
@@ -120,6 +123,10 @@ class LocalStreamProxy {
             (_isDesktopPlatform
                 ? defaultNonVipDesktopConcurrency
                 : defaultNonVipMobileConcurrency),
+        quarkNonVipConcurrency = quarkNonVipConcurrency ??
+            (_isDesktopPlatform
+                ? defaultQuarkNonVipDesktopConcurrency
+                : defaultQuarkNonVipMobileConcurrency),
         maxBufferedChunks = maxBufferedChunks ?? defaultMaxBufferedChunks,
         maxMemoryBytes = maxMemoryBytes ??
             (_isDesktopPlatform
@@ -145,6 +152,7 @@ class LocalStreamProxy {
     assert(this.chunkSize > 0);
     assert(this.maxConcurrency > 0);
     assert(this.nonVipConcurrency > 0);
+    assert(this.quarkNonVipConcurrency > 0);
     assert(this.maxBufferedChunks > 0);
     assert(this.maxMemoryBytes > 0);
     assert(this.hotCacheMaxBytes >= 0);
@@ -179,11 +187,20 @@ class LocalStreamProxy {
   // beats per-connection 100-200 KB/s throttling without tripping chunk timeouts.
   static const int defaultNonVipFirstChunkSize = 256 * 1024; // 256 KB instant first frame
   static const int defaultNonVipChunkSize = 512 * 1024; // 512 KB (~3.4s @ 150 KB/s)
-  static const int defaultNonVipDesktopConcurrency = 24; // 24 parallel workers on PC
-  static const int defaultNonVipMobileConcurrency = 16; // 16 parallel workers on mobile
+  static const int defaultNonVipDesktopConcurrency = 24; // 24 parallel workers on generic per-conn throttled hosts
+  static const int defaultNonVipMobileConcurrency = 16; // 16 parallel workers on generic mobile hosts
+  // Quark/UC non-VIP safe concurrency cap: avoids 429/403 risk-control & UID
+  // global-bucket self-contention while keeping responsive 512 KB pipelining.
+  static const int defaultQuarkNonVipDesktopConcurrency = 8; // 8 safe parallel workers (PC)
+  static const int defaultQuarkNonVipMobileConcurrency = 6; // 6 safe parallel workers (mobile)
   static const int defaultNonVipMaxBufferedChunks = 56; // 56-chunk sliding window
   static const Duration defaultNonVipHedgeDelay = Duration(milliseconds: 3000);
   static const double defaultNonVipHedgeMinBytesPerSecond = 45 * 1024.0; // 45 KB/s
+  // Suppress HoL duplicate hedging when aggregate throughput across >=2 workers
+  // sits inside an account-level UID global bucket (< 750 KB/s) and head chunk
+  // is actively making progress, preventing duplicate requests from stealing
+  // bandwidth from the same throttled bucket.
+  static const double accountBucketHedgeSuppressBps = 750 * 1024.0;
   static const double adaptiveSlowSingleConnThresholdBps = 500 * 1024.0; // <500 KB/s -> auto boost
 
   static const Set<String> _knownVideoExtensions = {
@@ -231,6 +248,7 @@ class LocalStreamProxy {
   final int maxConcurrency;
   final int multiMirrorConcurrency;
   final int nonVipConcurrency;
+  final int quarkNonVipConcurrency;
   final int maxBufferedChunks;
   final int maxMemoryBytes;
   final int hotCacheMaxBytes;
@@ -263,6 +281,26 @@ class LocalStreamProxy {
   int? get port => _server?.port;
   int get currentBufferedBytes => _currentBufferedBytes;
   int get peakBufferedBytes => _peakBufferedBytes;
+
+  /// Returns true when [url] belongs to Quark or UC Cloud Drive CDN/API hosts
+  /// where non-VIP original downloads enforce strict concurrency & UID caps.
+  static bool isQuarkOrUcHost(String url) {
+    final host = (Uri.tryParse(url.trim())?.host ?? '').toLowerCase();
+    if (host.isEmpty) return false;
+    return host == 'quark.cn' ||
+        host.endsWith('.quark.cn') ||
+        host == 'uc.cn' ||
+        host.endsWith('.uc.cn') ||
+        host == 'ucweb.com' ||
+        host.endsWith('.ucweb.com');
+  }
+
+  /// Returns the safe non-VIP concurrency ceiling for [url]:
+  /// - Quark/UC hosts: `6–8` workers ([quarkNonVipConcurrency]) to avoid 429/403
+  ///   risk-control and UID global-bucket self-contention.
+  /// - Other hosts: [nonVipConcurrency].
+  int effectiveNonVipConcurrencyFor(String url) =>
+      isQuarkOrUcHost(url) ? quarkNonVipConcurrency : nonVipConcurrency;
 
   /// Returns true when [url] points to an HLS / DASH playlist (including
   /// Baidu Netdisk `/api/streaming?...&type=M3U8_*`) that should never be
@@ -820,12 +858,18 @@ class LocalStreamProxy {
         lowerPrimary.contains('pcs.baidu.com');
     final isMultiMirror = uniqueMirrors.length > 1;
     final startNonVipBoost = isVip == false && !isPlaylistUrl(upstreamUrl);
+    final isQuarkOrUc = isQuarkOrUcHost(upstreamUrl);
 
     final baseCap = (isMultiMirror || isBaiduPcs)
         ? max(maxConcurrency, multiMirrorConcurrency)
         : maxConcurrency;
+    final nonVipSafeCap = isQuarkOrUc && !isMultiMirror
+        ? quarkNonVipConcurrency
+        : max(baseCap, nonVipConcurrency);
     final targetCap = startNonVipBoost
-        ? max(baseCap, nonVipConcurrency)
+        ? (isQuarkOrUc && !isMultiMirror
+            ? min(baseCap, quarkNonVipConcurrency)
+            : nonVipSafeCap)
         : baseCap;
     final streamFirstChunk = (startNonVipBoost && !hasCustomFirstChunkSize)
         ? defaultNonVipFirstChunkSize
@@ -849,7 +893,7 @@ class LocalStreamProxy {
       mirrorUrls: uniqueMirrors,
       initialHeaders: headers,
       streamConcurrencyCap: targetCap,
-      nonVipTargetConcurrency: max(baseCap, nonVipConcurrency),
+      nonVipTargetConcurrency: nonVipSafeCap,
       isVipAccount: isVip,
       isNonVipBoost: startNonVipBoost,
       effectiveFirstChunkSize: streamFirstChunk,
@@ -936,6 +980,7 @@ class LocalStreamProxy {
       hlsCacheBytes: entry.hlsCacheBytes,
       hlsCacheHits: entry.hlsCacheHits,
       isNonVipBoost: entry.isNonVipBoost,
+      hedgeCount: entry.hedgeCount,
       strippedPrefixBytes: entry.meta?.headerOffset ?? 0,
       doviProfile: entry.doviProfile ?? entry.meta?.doviProfile,
       container: entry.container ?? entry.meta?.container,
@@ -1936,7 +1981,7 @@ class LocalStreamProxy {
 
     final isOpenEndedStream = rawRange == null ||
         rawRange.trim().endsWith('-') ||
-        requestedBytes > chunkSize * 2;
+        requestedBytes > entry.effectiveChunkSize * 2;
 
     // Allow up to 2 simultaneous open-ended sessions so concurrent header (0-)
     // + EOF moov/Cues probes never cancel each other; only evict stale excess
@@ -2555,6 +2600,7 @@ class _RegisteredStream {
   int hotCacheHits = 0;
   int hlsCacheBytes = 0;
   int hlsCacheHits = 0;
+  int hedgeCount = 0;
   int _hotAccessSeq = 0;
   int? doviProfile;
   String? container;
@@ -2587,9 +2633,11 @@ class _RegisteredStream {
           min(effectiveFirstChunkSize, LocalStreamProxy.defaultNonVipFirstChunkSize);
       effectiveChunkSize = LocalStreamProxy.defaultNonVipChunkSize;
     }
-    if (allowConcurrencyBoost && nonVipTargetConcurrency > streamConcurrencyCap) {
+    if (allowConcurrencyBoost && nonVipTargetConcurrency != streamConcurrencyCap) {
       streamConcurrencyCap = nonVipTargetConcurrency;
-      if (effectiveConcurrency < streamConcurrencyCap) {
+      effectiveConcurrency = min(effectiveConcurrency, streamConcurrencyCap);
+      if (effectiveConcurrency < streamConcurrencyCap &&
+          _consecutiveCooldownBackoffs == 0) {
         effectiveConcurrency = streamConcurrencyCap;
       }
     }
@@ -3077,8 +3125,20 @@ class _RangeSession {
       final checkNow = DateTime.now().millisecondsSinceEpoch;
       final totalElapsedMs = max(1, checkNow - current.startedMs);
       final avgBps = current.receivedBytes * 1000.0 / totalElapsedMs;
-      if (!current.hasFirstByte || avgBps < entry.effectiveHedgeMinBps) {
+      final aggBps = entry.speedMeter.bytesPerSecond();
+      // Suppress duplicate HoL hedging when the entire stream is clearly inside
+      // an account-level UID global-bandwidth bucket (< 750 KB/s across >= 2
+      // active workers) and the head chunk is actively making progress. Only
+      // hedge on a truly dead/hung socket (0 bytes) or isolated single-socket
+      // tail stall while aggregate stream throughput is healthy.
+      final inGlobalBucketThrottle = current.hasFirstByte &&
+          (entry.totalInFlight >= 2 || entry.isNonVipBoost) &&
+          aggBps > 0 &&
+          aggBps < LocalStreamProxy.accountBucketHedgeSuppressBps;
+      if (!current.hasFirstByte ||
+          (!inGlobalBucketThrottle && avgBps < entry.effectiveHedgeMinBps)) {
         current.hedged = true;
+        entry.hedgeCount++;
         current.triggerHedge();
       }
     });

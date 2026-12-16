@@ -29,6 +29,7 @@ class CloudAccountInfo {
     this.usedBytes = 0,
     this.isVip = false,
     this.vipType = 0,
+    this.vipResolved = false,
   });
 
   final String nickname;
@@ -36,6 +37,7 @@ class CloudAccountInfo {
   final int usedBytes;
   final bool isVip;
   final int vipType;
+  final bool vipResolved;
 }
 
 class QuarkQrSession {
@@ -80,8 +82,10 @@ class QuarkDriveException implements Exception {
 /// video enumeration, `/CupO-X_Temp` auto-managed save, and 4K lossless direct
 /// stream engine.
 class QuarkDriveEngine {
-  QuarkDriveEngine({HttpClient? httpClient})
-      : _http = httpClient ?? HttpClient();
+  QuarkDriveEngine({
+    HttpClient? httpClient,
+    this.transcodeRetryDelay = const Duration(milliseconds: 600),
+  }) : _http = httpClient ?? HttpClient();
 
   static const String tempFolderName = 'CupO-X_Temp';
   static const int _maxTempFiles = 8;
@@ -110,8 +114,226 @@ class QuarkDriveEngine {
   static const Duration _vipCacheTtl = Duration(minutes: 30);
 
   final HttpClient _http;
+  final Duration transcodeRetryDelay;
   final Random _random = Random();
   final Map<String, ({bool isVip, DateTime expiresAt})> _vipCache = {};
+
+  /// Normalizes a cookie string into a stable cache key so refreshing
+  /// ephemeral session tokens like `__puus` does not bust the VIP cache.
+  static String vipCacheKeyFor(String cookie) {
+    final trimmed = cookie.trim();
+    if (trimmed.isEmpty) return '';
+    final parts = trimmed
+        .split(';')
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty)
+        .toList();
+    for (final p in parts) {
+      final lower = p.toLowerCase();
+      if (lower.startsWith('__pus=') || lower.startsWith('b-user-id=')) {
+        return p;
+      }
+    }
+    final stable = parts
+        .where((p) => !p.toLowerCase().startsWith('__puus='))
+        .join('; ');
+    return stable.isNotEmpty ? stable : trimmed;
+  }
+
+  /// Strictly validates Quark / UC `/1/clouddrive/member` `data` payload to
+  /// prevent expired VIP/88VIP/trial accounts from being misclassified as VIP.
+  ///
+  /// Checks `member_type`, `member_status` (`PAID` vs `UNPAID`/`EXPIRED`), and
+  /// all known expiry timestamps (supporting both Unix seconds and ms).
+  static bool isVipMemberData(Map<dynamic, dynamic> data, {DateTime? now}) {
+    final memberType =
+        (data['member_type'] ?? '').toString().trim().toUpperCase();
+    if (memberType.isEmpty ||
+        memberType == 'NORMAL' ||
+        memberType == 'FREE' ||
+        memberType == 'NONE' ||
+        memberType.startsWith('EXPIRED') ||
+        memberType.contains('UNPAID')) {
+      return false;
+    }
+
+    final isRecognizedVipType =
+        memberType.contains('VIP') || memberType.contains('SVIP');
+    if (!isRecognizedVipType) return false;
+
+    final topStatus =
+        (data['vip_status'] ?? data['status'] ?? '').toString().trim().toUpperCase();
+    if (topStatus == 'EXPIRED' ||
+        topStatus == 'UNPAID' ||
+        topStatus == 'INVALID') {
+      return false;
+    }
+
+    if (data['member_status'] is Map) {
+      final statusMap = data['member_status'] as Map;
+      final normalizedMap = <String, String>{};
+      statusMap.forEach((k, v) {
+        normalizedMap[k.toString().trim().toUpperCase()] =
+            (v ?? '').toString().trim().toUpperCase();
+      });
+      final directStatus = normalizedMap[memberType];
+      if (directStatus != null &&
+          (directStatus == 'UNPAID' ||
+              directStatus == 'EXPIRED' ||
+              directStatus == 'INVALID')) {
+        return false;
+      }
+      final vipEntries = normalizedMap.entries
+          .where((e) => e.key.contains('VIP') || e.key.contains('SVIP'))
+          .toList();
+      if (vipEntries.isNotEmpty) {
+        final anyPaid = vipEntries.any(
+          (e) =>
+              e.value == 'PAID' ||
+              e.value == 'ACTIVE' ||
+              e.value == 'VALID' ||
+              e.value == '1' ||
+              e.value == 'TRUE',
+        );
+        if (!anyPaid) return false;
+      }
+    }
+
+    const expiryKeys = <String>[
+      'vip_expired_at',
+      'member_expired_at',
+      'member_exp_at',
+      'svip_exp_at',
+      'super_vip_exp_at',
+      'svip_expired_at',
+      'vip_exp_at',
+      'exp_at',
+      'expired_at',
+    ];
+    final nowMs = (now ?? DateTime.now()).millisecondsSinceEpoch;
+    var hasExpiryField = false;
+    var maxExpiryMs = 0;
+    for (final key in expiryKeys) {
+      if (!data.containsKey(key)) continue;
+      final rawVal = _toInt(data[key]);
+      if (rawVal <= 0) continue;
+      hasExpiryField = true;
+      // Normalize 10-digit Unix seconds (< 1e11) to milliseconds.
+      final expMs = rawVal < 100000000000 ? rawVal * 1000 : rawVal;
+      if (expMs > maxExpiryMs) {
+        maxExpiryMs = expMs;
+      }
+    }
+    if (hasExpiryField) {
+      return maxExpiryMs > nowMs;
+    }
+
+    // `EXP_SVIP` without any future expiry timestamp is treated conservatively
+    // as expired/non-VIP to avoid false VIP classification.
+    if (memberType == 'EXP_SVIP') {
+      return false;
+    }
+
+    return true;
+  }
+
+  /// Pure dual-channel stream builder for Quark & UC Drive:
+  /// - Confirmed non-VIP (`isVip == false`) with available `v2/play` transcoded
+  ///   streams defaults to the highest-resolution transcoded variant at index 0
+  ///   (matching Baidu dual-channel UX), while placing the UID-throttled
+  ///   original download at the tail for optional manual selection.
+  /// - Confirmed VIP (`isVip == true`) or unconfirmed (`isVip == null`) keeps
+  ///   lossless `4K 原画` at index 0 with zero regression to VIP playback.
+  static PlayableStream buildDualChannelStream({
+    required String title,
+    required bool? isVip,
+    required PlayableStream? direct,
+    required List<StreamVariant> transcodedVariants,
+    required String emptyErrorMessage,
+  }) {
+    final enrichedTranscoded = transcodedVariants
+        .map(
+          (v) => v.copyWith(
+            isVip: isVip,
+            isTranscoded: true,
+            isOriginalDownload: false,
+            useLocalProxy: true,
+          ),
+        )
+        .toList();
+
+    if (isVip == false && enrichedTranscoded.isNotEmpty) {
+      final first = enrichedTranscoded.first;
+      final primaryLabel = first.label.contains('免限速')
+          ? (first.label.startsWith('自动') ? first.label : '自动 · ${first.label}')
+          : '自动 · ${first.label}(免限速)';
+      final primary = first.copyWith(label: primaryLabel);
+      final variants = <StreamVariant>[
+        primary,
+        ...enrichedTranscoded.skip(1),
+        if (direct != null)
+          StreamVariant(
+            label: '原画 (非会员限速)',
+            url: direct.url,
+            headers: direct.headers,
+            useLocalProxy: true,
+            mirrorUrls: direct.mirrorUrls,
+            isVip: false,
+            isTranscoded: false,
+            isOriginalDownload: true,
+          ),
+      ];
+      return PlayableStream(
+        url: primary.url,
+        headers: primary.headers,
+        title: title,
+        qualityLabel: primary.label,
+        variants: variants,
+        useLocalProxy: true,
+        isVip: false,
+      );
+    }
+
+    if (direct != null) {
+      final origLabel = isVip == false
+          ? '原画 (非会员限速)'
+          : (direct.qualityLabel.isNotEmpty ? direct.qualityLabel : '4K 原画');
+      final variants = <StreamVariant>[
+        StreamVariant(
+          label: origLabel,
+          url: direct.url,
+          headers: direct.headers,
+          useLocalProxy: true,
+          mirrorUrls: direct.mirrorUrls,
+          isVip: isVip,
+          isTranscoded: false,
+          isOriginalDownload: true,
+        ),
+        ...enrichedTranscoded,
+      ];
+      return direct.copyWith(
+        qualityLabel: origLabel,
+        useLocalProxy: true,
+        variants: variants,
+        isVip: isVip,
+      );
+    }
+
+    if (enrichedTranscoded.isNotEmpty) {
+      final primary = enrichedTranscoded.first;
+      return PlayableStream(
+        url: primary.url,
+        headers: primary.headers,
+        title: title,
+        qualityLabel: primary.label,
+        variants: enrichedTranscoded,
+        useLocalProxy: primary.useLocalProxy,
+        isVip: isVip,
+      );
+    }
+
+    throw QuarkDriveException(emptyErrorMessage);
+  }
 
   static ({String pwdId, String passcode})? parseShareUrl(String url) {
     final match = _shareUrlRegex.firstMatch(url);
@@ -303,6 +525,7 @@ class QuarkDriveEngine {
       var totalBytes = 0;
       var usedBytes = 0;
       var isVip = false;
+      var vipResolved = false;
       try {
         final memberJson = await _http.getJson(
           'https://drive-pc.quark.cn/1/clouddrive/member'
@@ -313,23 +536,26 @@ class QuarkDriveEngine {
           final data = memberJson['data'] as Map;
           totalBytes = _toInt(data['total_capacity']);
           usedBytes = _toInt(data['use_capacity']);
-          final memberType = (data['member_type'] ?? '').toString().toUpperCase();
-          isVip = memberType.contains('VIP') || memberType.contains('SVIP');
+          isVip = isVipMemberData(data);
+          vipResolved = true;
         }
       } catch (_) {
         // Quota fetch is best-effort.
       }
 
-      _vipCache[trimmed] = (
-        isVip: isVip,
-        expiresAt: DateTime.now().add(_vipCacheTtl),
-      );
+      if (vipResolved) {
+        _vipCache[vipCacheKeyFor(trimmed)] = (
+          isVip: isVip,
+          expiresAt: DateTime.now().add(_vipCacheTtl),
+        );
+      }
 
       return CloudAccountInfo(
         nickname: nickname,
         totalBytes: totalBytes,
         usedBytes: usedBytes,
         isVip: isVip,
+        vipResolved: vipResolved,
       );
     } catch (_) {
       return null;
@@ -337,26 +563,27 @@ class QuarkDriveEngine {
   }
 
   /// Resolves and caches (30 min) whether the Quark account for [cookie] is
-  /// VIP/SVIP. Defaults safely to `false` (non-VIP high-concurrency boost) on
-  /// network error or timeout so free accounts never stall on oversized chunks.
-  Future<bool> _resolveIsVipCached(String cookie) async {
-    final key = cookie.trim();
-    if (key.isEmpty) return false;
+  /// VIP/SVIP. Returns `null` when membership status cannot be confirmed
+  /// (network error/timeout) so VIP accounts are never mistakenly demoted.
+  Future<bool?> _resolveIsVipCached(String cookie) async {
+    final trimmed = cookie.trim();
+    if (trimmed.isEmpty) return null;
+    final key = vipCacheKeyFor(trimmed);
     final now = DateTime.now();
     final cached = _vipCache[key];
     if (cached != null && now.isBefore(cached.expiresAt)) {
       return cached.isVip;
     }
     try {
-      final info = await verifyCookie(key).timeout(
+      final info = await verifyCookie(trimmed).timeout(
         const Duration(seconds: 4),
         onTimeout: () => null,
       );
-      if (info != null) {
+      if (info != null && info.vipResolved) {
         return info.isVip;
       }
     } catch (_) {}
-    return false;
+    return null;
   }
 
   // ---------------------------------------------------------------------------
@@ -621,42 +848,15 @@ class QuarkDriveEngine {
     final direct = results[0] as PlayableStream?;
     final transcodedVariants =
         (results[1] as List<StreamVariant>?) ?? const <StreamVariant>[];
-    final isVip = (results[2] as bool?) ?? false;
+    final isVip = results[2] as bool?;
 
-    if (direct != null) {
-      final useProxy = true;
-      final variants = <StreamVariant>[
-        StreamVariant(
-          label: direct.qualityLabel.isNotEmpty ? direct.qualityLabel : '4K 原画',
-          url: direct.url,
-          headers: direct.headers,
-          useLocalProxy: useProxy,
-          isVip: isVip,
-        ),
-        ...transcodedVariants.map((v) => v.copyWith(isVip: isVip)),
-      ];
-      return direct.copyWith(
-        useLocalProxy: useProxy,
-        variants: variants,
-        isVip: isVip,
-      );
-    }
-
-    if (transcodedVariants.isNotEmpty) {
-      final enriched = transcodedVariants.map((v) => v.copyWith(isVip: isVip)).toList();
-      final primary = enriched.first;
-      return PlayableStream(
-        url: primary.url,
-        headers: primary.headers,
-        title: fileName,
-        qualityLabel: primary.label,
-        variants: enriched,
-        useLocalProxy: primary.useLocalProxy,
-        isVip: isVip,
-      );
-    }
-
-    throw const QuarkDriveException('夸克网盘未能获取有效直链，请检查登录状态或文件权限');
+    return buildDualChannelStream(
+      title: fileName,
+      isVip: isVip,
+      direct: direct,
+      transcodedVariants: transcodedVariants,
+      emptyErrorMessage: '夸克网盘未能获取有效直链，请检查登录状态或文件权限',
+    );
   }
 
   static CloudShareFile? _matchShareFile(
@@ -990,67 +1190,117 @@ class QuarkDriveEngine {
     required String cookie,
     Future<void> Function(List<String>? setCookies)? onSetCookies,
   }) async {
-    try {
-      final res = await _http.postResponse(
-        'https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc&uc_param_str=',
-        headers: playbackHeadersFor(cookie),
-        data: {
-          'fid': savedFid,
-          'resolutions': 'normal,low,high,super,2k,4k',
-          'supports': 'fmp4,m3u8',
-        },
-      );
-      if (onSetCookies != null) {
-        await onSetCookies(res.headers['set-cookie']);
-      }
-      final mergedCookie = HttpClient.mergeSetCookieHeaders(
-        res.headers['set-cookie'],
-        existingCookie: cookie,
-      );
-      final json = HttpClient.decodeLenientJson(res.data ?? '');
-      if (json is! Map || json['data'] is! Map) return const [];
-      final videoList = (json['data'] as Map)['video_list'];
-      if (videoList is! List || videoList.isEmpty) return const [];
+    var activeCookie = cookie;
 
-      const order = ['4k', '2k', 'super', 'high', 'normal', 'low'];
-      const labels = {
-        '4k': '4K 流畅',
-        '2k': '2K',
-        'super': '超清',
-        'high': '高清',
-        'normal': '标清',
-        'low': '流畅',
-      };
+    Future<({List<StreamVariant> variants, bool shouldRetry})> requestOnce({
+      required String endpoint,
+      required String supports,
+    }) async {
+      try {
+        final res = await _http.postResponse(
+          endpoint,
+          headers: playbackHeadersFor(activeCookie),
+          data: {
+            'fid': savedFid,
+            'resolutions': 'normal,low,high,super,2k,4k',
+            'supports': supports,
+          },
+        );
+        if (onSetCookies != null) {
+          await onSetCookies(res.headers['set-cookie']);
+        }
+        final mergedCookie = HttpClient.mergeSetCookieHeaders(
+          res.headers['set-cookie'],
+          existingCookie: activeCookie,
+        );
+        if (mergedCookie.isNotEmpty) {
+          activeCookie = mergedCookie;
+        }
+        final json = HttpClient.decodeLenientJson(res.data ?? '');
+        if (json is! Map) {
+          return (variants: const <StreamVariant>[], shouldRetry: false);
+        }
+        final code = _toInt(json['code']);
+        final msg = (json['message'] ?? '').toString().toLowerCase();
+        final isTranscodingInit =
+            code == 21002 || msg.contains('transcod') || msg.contains('转码');
+        final data = json['data'];
+        final videoList = data is Map ? data['video_list'] : null;
+        if (videoList is! List || videoList.isEmpty) {
+          return (
+            variants: const <StreamVariant>[],
+            shouldRetry: isTranscodingInit || _isApiOk(json),
+          );
+        }
 
-      final variants = <StreamVariant>[];
-      final seenUrls = <String>{};
-      final headers = playbackHeadersFor(mergedCookie);
+        const order = ['4k', '2k', 'super', 'high', 'normal', 'low'];
+        const labels = {
+          '4k': '4K 流畅',
+          '2k': '2K',
+          'super': '超清',
+          'high': '高清',
+          'normal': '标清',
+          'low': '流畅',
+        };
 
-      for (final target in order) {
-        for (final entry in videoList) {
-          if (entry is! Map) continue;
-          final resTag = (entry['resolution'] ?? '').toString().toLowerCase();
-          final videoInfo = entry['video_info'];
-          final url = videoInfo is Map
-              ? (videoInfo['url'] ?? '').toString().trim()
-              : '';
-          if (resTag == target && url.isNotEmpty && seenUrls.add(url)) {
-            variants.add(
-              StreamVariant(
-                label: labels[target] ?? target.toUpperCase(),
-                url: url,
-                headers: headers,
-                useLocalProxy: true,
-              ),
-            );
-            break;
+        final variants = <StreamVariant>[];
+        final seenUrls = <String>{};
+        final headers = playbackHeadersFor(activeCookie);
+
+        for (final target in order) {
+          for (final entry in videoList) {
+            if (entry is! Map) continue;
+            final resTag = (entry['resolution'] ?? '').toString().toLowerCase();
+            final videoInfo = entry['video_info'];
+            final url = videoInfo is Map
+                ? (videoInfo['url'] ?? '').toString().trim()
+                : '';
+            if (resTag == target && url.isNotEmpty && seenUrls.add(url)) {
+              variants.add(
+                StreamVariant(
+                  label: labels[target] ?? target.toUpperCase(),
+                  url: url,
+                  headers: headers,
+                  useLocalProxy: true,
+                  isTranscoded: true,
+                ),
+              );
+              break;
+            }
           }
         }
+        return (
+          variants: variants,
+          shouldRetry: variants.isEmpty && (isTranscodingInit || _isApiOk(json)),
+        );
+      } catch (_) {
+        return (variants: const <StreamVariant>[], shouldRetry: false);
       }
-      return variants;
-    } catch (_) {
-      return const [];
     }
+
+    const playUrl =
+        'https://drive-pc.quark.cn/1/clouddrive/file/v2/play?pr=ucpro&fr=pc&uc_param_str=';
+    for (var attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0 && transcodeRetryDelay > Duration.zero) {
+        final delayMs = transcodeRetryDelay.inMilliseconds + (attempt - 1) * 200;
+        await Future<void>.delayed(Duration(milliseconds: delayMs));
+      }
+      final res = await requestOnce(
+        endpoint: playUrl,
+        supports: 'fmp4,m3u8',
+      );
+      if (res.variants.isNotEmpty) return res.variants;
+      if (!res.shouldRetry) break;
+    }
+
+    // Fallback to TV/projection transcode endpoint if standard `v2/play`
+    // returned no playable URLs.
+    final projectRes = await requestOnce(
+      endpoint:
+          'https://drive-pc.quark.cn/1/clouddrive/file/v2/play/project?pr=ucpro&fr=pc&uc_param_str=',
+      supports: 'fmp4_av,m3u8,dolby_vision',
+    );
+    return projectRes.variants;
   }
 
   String _genRequestId() {

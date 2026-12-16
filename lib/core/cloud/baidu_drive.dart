@@ -1417,6 +1417,7 @@ class BaiduDriveEngine {
             url: c.url,
             headers: hlsHeaders,
             useLocalProxy: true,
+            isTranscoded: true,
           ),
         )
         .toList();
@@ -1431,6 +1432,7 @@ class BaiduDriveEngine {
           useLocalProxy: true,
           mirrorUrls: rankedMirrors,
           isVip: true,
+          isOriginalDownload: true,
         ),
         ...hlsVariants,
       ];
@@ -1450,8 +1452,10 @@ class BaiduDriveEngine {
       final firstHls = hlsVariants.first;
       final primaryLabel = '自动 · ${firstHls.label}';
       final variants = <StreamVariant>[
-        firstHls.copyWith(label: primaryLabel, isVip: isSvip),
-        ...hlsVariants.skip(1).map((v) => v.copyWith(isVip: isSvip)),
+        firstHls.copyWith(label: primaryLabel, isVip: isSvip, isTranscoded: true),
+        ...hlsVariants
+            .skip(1)
+            .map((v) => v.copyWith(isVip: isSvip, isTranscoded: true)),
         if (hasOriginal)
           StreamVariant(
             label: '原画',
@@ -1460,6 +1464,7 @@ class BaiduDriveEngine {
             useLocalProxy: true,
             mirrorUrls: rankedMirrors,
             isVip: false,
+            isOriginalDownload: true,
           ),
       ];
       return PlayableStream(
@@ -1487,6 +1492,7 @@ class BaiduDriveEngine {
             useLocalProxy: true,
             mirrorUrls: rankedMirrors,
             isVip: isSvip,
+            isOriginalDownload: true,
           ),
         ],
         useLocalProxy: true,
