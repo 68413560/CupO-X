@@ -60,6 +60,59 @@ class HttpClient {
 
   Dio get dio => _dio;
 
+  /// Uri percent-escapes international hostnames. Only decode the host,
+  /// leaving encoded path separators, query parameters and IPv6 zones alone.
+  static String normalizeUrl(String url) {
+    final raw = url.trim();
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !uri.hasAuthority || uri.host.contains(':')) return raw;
+    if (!uri.host.contains('%')) return uri.toString();
+    final host = Uri.decodeComponent(uri.host).toLowerCase();
+    final labels = host.split(RegExp('[.。．｡]'));
+    return uri.replace(host: labels.map(_punycode).join('.')).toString();
+  }
+
+  // RFC 3492 §6.3, bootstring parameters for DNS labels.
+  static String _punycode(String label) {
+    final points = label.runes.toList();
+    final basic = points.where((c) => c < 128).toList();
+    if (basic.length == points.length) return label;
+    final out = StringBuffer('xn--')..write(String.fromCharCodes(basic));
+    if (basic.isNotEmpty) out.write('-');
+    void digit(int d) => out.writeCharCode(d < 26 ? 97 + d : 22 + d);
+    var handled = basic.length, n = 128, delta = 0, bias = 72;
+    while (handled < points.length) {
+      final next = points.where((c) => c >= n).reduce((a, b) => a < b ? a : b);
+      delta += (next - n) * (handled + 1);
+      n = next;
+      for (final c in points) {
+        if (c < n) delta++;
+        if (c != n) continue;
+        var q = delta;
+        for (var k = 36;; k += 36) {
+          final t = (k - bias).clamp(1, 26);
+          if (q < t) break;
+          digit(t + (q - t) % (36 - t));
+          q = (q - t) ~/ (36 - t);
+        }
+        digit(q);
+        var d = delta ~/ (handled == basic.length ? 700 : 2);
+        d += d ~/ (handled + 1);
+        bias = 0;
+        while (d > 455) {
+          d ~/= 35;
+          bias += 36;
+        }
+        bias += 36 * d ~/ (d + 38);
+        delta = 0;
+        handled++;
+      }
+      delta++;
+      n++;
+    }
+    return out.toString();
+  }
+
   /// Strips embedded `user:pass@` from [rawUrl] so Dart `Dio`/`HttpClient`/DoH
   /// sockets never drop credentials on first request, and returns the
   /// corresponding `Authorization: Basic <base64>` header when absent.
@@ -67,7 +120,7 @@ class HttpClient {
     String rawUrl, {
     Map<String, String>? existingHeaders,
   }) {
-    final trimmed = rawUrl.trim();
+    final trimmed = normalizeUrl(rawUrl);
     final uri = Uri.tryParse(trimmed);
     if (uri == null || uri.userInfo.isEmpty) {
       return (cleanUrl: trimmed, authHeaders: const {});
@@ -148,6 +201,59 @@ class HttpClient {
     return out;
   }
 
+  // Follow redirects here, before dart:io opens a socket to the next host.
+  Future<Response<T>> _request<T>(
+    String url, {
+    required Options options,
+    String method = 'GET',
+    Map<String, dynamic>? queryParameters,
+    Object? data,
+  }) async {
+    final follow = options.followRedirects ?? _dio.options.followRedirects;
+    final validate = options.validateStatus ?? _dio.options.validateStatus;
+    final headers = options.headers!;
+    for (var hops = 0;; hops++) {
+      bool redirect(int? code) =>
+          follow &&
+          (method != 'POST' || code == 303) &&
+          const {301, 302, 303, 307, 308}.contains(code);
+      final response = await _dio.request<T>(
+        url,
+        data: data,
+        queryParameters: queryParameters,
+        options: options.copyWith(
+            method: method,
+            followRedirects: false,
+            validateStatus: (code) => redirect(code) || validate(code)),
+      );
+      final location = response.headers.value('location');
+      if (!redirect(response.statusCode) || location == null) return response;
+      if (hops >= _dio.options.maxRedirects) {
+        throw DioException(
+            requestOptions: response.requestOptions, message: '重定向次数过多');
+      }
+      final from = response.requestOptions.uri;
+      url = normalizeUrl(from.resolve(location).toString());
+      final to = Uri.parse(url);
+      if (to.scheme != 'http' && to.scheme != 'https') {
+        throw const FormatException('不支持的重定向协议');
+      }
+      if (from.origin != to.origin) {
+        headers.removeWhere((k, _) => const {
+              'authorization',
+              'proxy-authorization',
+              'cookie',
+              'host'
+            }.contains(k.toLowerCase()));
+      }
+      queryParameters = null;
+      if (method == 'POST') {
+        method = 'GET';
+        data = null;
+      }
+    }
+  }
+
   /// Sends a lightweight `HEAD` request (with embedded Basic Auth extraction)
   /// to inspect status code & `Content-Length` without downloading large bodies.
   Future<Response<dynamic>> headResponse(
@@ -164,8 +270,9 @@ class HttpClient {
       ...auth.authHeaders,
       ...?headers,
     };
-    return _dio.head<dynamic>(
+    return _request<dynamic>(
       auth.cleanUrl,
+      method: 'HEAD',
       options: Options(
         headers: mergedHeaders,
         receiveTimeout: receiveTimeout,
@@ -190,7 +297,7 @@ class HttpClient {
       ...auth.authHeaders,
       ...?headers,
     };
-    return _dio.get<String>(
+    return _request<String>(
       auth.cleanUrl,
       queryParameters: queryParameters,
       options: Options(
@@ -230,13 +337,32 @@ class HttpClient {
     Duration? receiveTimeout,
     bool followRedirects = true,
   }) async {
+    final response = await getBytesResponse(url,
+        queryParameters: queryParameters,
+        headers: headers,
+        mobileUa: mobileUa,
+        receiveTimeout: receiveTimeout,
+        followRedirects: followRedirects);
+    final data = response.data;
+    if (data == null || data.isEmpty) return Uint8List(0);
+    return data is Uint8List ? data : Uint8List.fromList(data);
+  }
+
+  Future<Response<List<int>>> getBytesResponse(
+    String url, {
+    Map<String, dynamic>? queryParameters,
+    Map<String, String>? headers,
+    bool mobileUa = false,
+    Duration? receiveTimeout,
+    bool followRedirects = true,
+  }) async {
     final auth = extractBasicAuth(url, existingHeaders: headers);
     final mergedHeaders = <String, dynamic>{
       'User-Agent': mobileUa ? mobileUserAgent : desktopUserAgent,
       ...auth.authHeaders,
       ...?headers,
     };
-    final response = await _dio.get<List<int>>(
+    return _request<List<int>>(
       auth.cleanUrl,
       queryParameters: queryParameters,
       options: Options(
@@ -246,9 +372,6 @@ class HttpClient {
         followRedirects: followRedirects,
       ),
     );
-    final data = response.data;
-    if (data == null || data.isEmpty) return Uint8List(0);
-    return data is Uint8List ? data : Uint8List.fromList(data);
   }
 
   /// Fetches raw bytes and decodes via UTF-8 (with BOM strip) first, seamlessly
@@ -386,8 +509,9 @@ class HttpClient {
             data is! String)
         ? jsonEncode(data)
         : data;
-    return _dio.post<String>(
+    return _request<String>(
       auth.cleanUrl,
+      method: 'POST',
       data: body,
       queryParameters: queryParameters,
       options: Options(

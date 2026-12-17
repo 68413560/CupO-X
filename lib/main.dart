@@ -67,13 +67,7 @@ Future<void> main() async {
   unawaited(sourceManager.updateService.checkForUpdate(silent: true));
 
   if (bootstrap.isEnabled) {
-    unawaited(
-      bootstrap.refreshRemoteSilently(sourceManager).then((updated) {
-        if (updated) {
-          unawaited(sourceManager.loadHome(forceRefresh: true));
-        }
-      }).catchError((_) {}),
-    );
+    unawaited(bootstrap.refreshRemoteSilently(sourceManager));
   }
 
   runApp(CupoXApp(sourceManager: sourceManager));

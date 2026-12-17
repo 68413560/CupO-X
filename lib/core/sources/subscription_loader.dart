@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io' show Platform;
+import 'dart:typed_data';
 
 import 'package:dio/dio.dart';
 
@@ -8,6 +9,7 @@ import '../utils/http_client.dart';
 import '../utils/json_comment_stripper.dart';
 import '../utils/title_cleaner.dart';
 import 'catpaw_bundle_host.dart';
+import 'catvod_dart_fallback.dart' show CatVodCrypto;
 
 /// Result of inspecting a single `storeHouse` warehouse entry before committing
 /// a route switch: either it expands into selectable `routes` (`urls`), or it
@@ -67,7 +69,7 @@ class SubscriptionLoader {
     String? preferredRouteUrl,
     String? preferredRouteName,
   }) async {
-    final url = rawUrl.trim();
+    final url = HttpClient.normalizeUrl(rawUrl);
     if (url.isEmpty) {
       throw ArgumentError('订阅地址不能为空');
     }
@@ -116,6 +118,10 @@ class SubscriptionLoader {
       return SubscriptionImportResult(sites: [site]);
     }
 
+    if (uri.path.toLowerCase().endsWith('.py')) {
+      return const SubscriptionImportResult(
+          skippedPythonCount: 1, warnings: ['不支持 Python 爬虫']);
+    }
     // Direct Apple CMS API heuristic.
     if (lowerUrl.contains('/provide/vod')) {
       final isXml = lowerUrl.contains('/at/xml') ||
@@ -130,17 +136,101 @@ class SubscriptionLoader {
       return SubscriptionImportResult(sites: [site]);
     }
 
-    final String rawText;
+    final body = await _fetch(url);
+    return _loadBody(body.text,
+        url: body.url,
+        depth: depth,
+        seen: seen,
+        preferredStoreHouseUrl: preferredStoreHouseUrl,
+        preferredStoreHouseName: preferredStoreHouseName,
+        preferredRouteUrl: preferredRouteUrl,
+        preferredRouteName: preferredRouteName);
+  }
+
+  Future<({String text, String url})> _fetch(String url) async {
     try {
-      rawText = await _http.getText(url);
+      final response = await _http
+          .getBytesResponse(url, headers: const {'User-Agent': 'okhttp/3.15'});
+      final data = response.data ?? const <int>[];
+      final bytes = data is Uint8List ? data : Uint8List.fromList(data);
+      final finalUrl = response.requestOptions.uri;
+      final original = Uri.parse(url);
+      return (
+        text: _decodeBody(bytes),
+        url: finalUrl.origin == original.origin
+            ? finalUrl.replace(userInfo: original.userInfo).toString()
+            : finalUrl.toString()
+      );
     } on DioException catch (e) {
       if (e.response?.statusCode == 401) {
         throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
       }
       rethrow;
     }
-    final trimmed = rawText.trimLeft();
+  }
 
+  static String _decodeBody(Uint8List bytes) {
+    // Keep comments and strings intact. The text decoder already validates
+    // Base64 wrappers. Only skip a binary prefix when it prevents UTF-8 decoding.
+    try {
+      return utf8.decode(bytes);
+    } on FormatException {
+      final marker = bytes.lastIndexOf(0x2a);
+      if (marker < 1 || bytes[marker - 1] != 0x2a) rethrow;
+      return utf8.decode(Uint8List.sublistView(bytes, marker - 1));
+    }
+  }
+
+  static Object? _decodeJson(String raw) {
+    final text = raw.trim();
+    if (!text.startsWith('2423')) {
+      final cleaned = JsonCommentStripper.decodeSubscriptionPayload(text);
+      return cleaned.isEmpty ? null : HttpClient.decodeLenientJson(cleaned);
+    }
+    const failure = FormatException('该线路使用了加密配置，解密失败');
+    if (text.length.isOdd || text.contains(RegExp('[^0-9a-fA-F]'))) {
+      throw failure;
+    }
+    final bytes = CatVodCrypto.hexToBytes(text);
+    var end = 3;
+    while (
+        end + 1 < bytes.length && !(bytes[end] == 35 && bytes[end + 1] == 36)) {
+      end++;
+    }
+    final offset = end + 2;
+    final ivSize = (bytes.length - offset) % 16 == 13 ? 13 : 16;
+    final ivStart = bytes.length - ivSize;
+    if (end > 18 || ivStart <= offset || (ivStart - offset) % 16 != 0) {
+      throw failure;
+    }
+    final key = Uint8List.sublistView(bytes, 2, end);
+    final iv = Uint8List.sublistView(bytes, ivStart);
+    final cipher = Uint8List.sublistView(bytes, offset, ivStart);
+    // Publishers pad short fields with either zero bytes or the digit '0'.
+    // CatVodCrypto already zero-extends the binary form.
+    List<int> padded(Uint8List field) =>
+        [...field, ...List.filled(16 - field.length, 0x30)];
+    for (final digit in [false, if (key.length < 16 || iv.length < 16) true]) {
+      final plain = CatVodCrypto.aesDecrypt(
+        cipher, digit ? padded(key) : key, iv: digit ? padded(iv) : iv,
+      );
+      if (plain.length == cipher.length) continue; // invalid PKCS7
+      try {
+        final decoded = jsonDecode(JsonCommentStripper.strip(utf8.decode(plain)));
+        if (decoded is Map) return decoded;
+      } on FormatException {
+        // Invalid plaintext for this padding convention.
+        continue;
+      }
+    }
+    throw failure;
+  }
+
+  SubscriptionImportResult? _webFeed(String rawText, String url, int depth) {
+    final trimmed = rawText.trimLeft();
+    if (!trimmed.startsWith('<')) return null;
+    final uri = Uri.parse(url);
+    if (uri.host.isEmpty) throw const FormatException('网页或 XML 站源需要有效的地址');
     // If the URL returned an XML CMS feed directly.
     if (trimmed.startsWith('<?xml') || trimmed.startsWith('<rss')) {
       final site = SiteConfig(
@@ -152,9 +242,15 @@ class SubscriptionLoader {
       return SubscriptionImportResult(sites: [site]);
     }
 
-    // If the URL returned an HTML website, treat it as a Pan HTML directory site.
     if (trimmed.toLowerCase().startsWith('<!doctype html') ||
         trimmed.toLowerCase().startsWith('<html')) {
+      if (depth > 0 ||
+          !RegExp(
+            r'(?:pan\.[\w.-]+/s/|/(?:voddetail|vodshow|vodtype|detail|vod/detail/id|vod/show/id)/\d+|/s/[a-z0-9_-]{6,}|module-poster-item|stui-vodlist__box)',
+            caseSensitive: false,
+          ).hasMatch(rawText)) {
+        throw const FormatException('该线路返回了普通网页，未找到有效订阅');
+      }
       final titleMatch = RegExp(
         r'<title[^>]*>([^<]+)</title>',
         caseSensitive: false,
@@ -171,11 +267,22 @@ class SubscriptionLoader {
       return SubscriptionImportResult(sites: [site]);
     }
 
-    // Otherwise parse as JSON subscription (single-repo, 1-level `urls`,
-    // or 2-level `storeHouse` multi-warehouse index).
-    final decodedText = JsonCommentStripper.decodeSubscriptionPayload(rawText);
-    final decoded = HttpClient.decodeLenientJson(decodedText);
+    throw const FormatException('未识别的网页内容');
+  }
 
+  Future<SubscriptionImportResult> _loadBody(
+    String rawText, {
+    required String url,
+    required int depth,
+    required Set<String> seen,
+    String? preferredStoreHouseUrl,
+    String? preferredStoreHouseName,
+    String? preferredRouteUrl,
+    String? preferredRouteName,
+  }) async {
+    final feed = _webFeed(rawText, url, depth);
+    if (feed != null) return feed;
+    final decoded = _decodeJson(rawText);
     if (decoded is Map) {
       final hasVideoSites = decoded['video'] is Map &&
           (decoded['video'] as Map)['sites'] is List;
@@ -207,7 +314,7 @@ class SubscriptionLoader {
       }
     }
 
-    return parseSubscriptionText(rawText, baseUrl: url);
+    return _mapRoot(decoded, baseUrl: url);
   }
 
   /// Loads subscription content from pasted/pushed raw text. Automatically
@@ -220,44 +327,15 @@ class SubscriptionLoader {
     String? preferredRouteUrl,
     String? preferredRouteName,
   }) async {
-    final decodedText = JsonCommentStripper.decodeSubscriptionPayload(rawText);
-    if (decodedText.isEmpty) {
-      return const SubscriptionImportResult(warnings: ['订阅内容为空']);
-    }
-    final decoded = HttpClient.decodeLenientJson(decodedText);
-    if (decoded is Map) {
-      final hasVideoSites = decoded['video'] is Map &&
-          (decoded['video'] as Map)['sites'] is List;
-      final hasRootSites = decoded['sites'] is List || hasVideoSites;
-      if (!hasRootSites) {
-        final rootUrl = (baseUrl ?? '').trim();
-        final seen = <String>{if (rootUrl.isNotEmpty) rootUrl};
-        final rawStoreHouses = decoded['storeHouse'] ?? decoded['storehouse'];
-        if (rawStoreHouses is List) {
-          return _loadStoreHouseManifest(
-            decoded,
-            rootUrl: rootUrl,
-            depth: 0,
-            visited: seen,
-            preferredStoreHouseUrl: preferredStoreHouseUrl,
-            preferredStoreHouseName: preferredStoreHouseName,
-            preferredRouteUrl: preferredRouteUrl,
-            preferredRouteName: preferredRouteName,
-          );
-        }
-        if (decoded['urls'] is List) {
-          return _loadUrlsManifest(
-            decoded,
-            rootUrl: rootUrl,
-            depth: 0,
-            visited: seen,
-            preferredRouteUrl: preferredRouteUrl,
-            preferredRouteName: preferredRouteName,
-          );
-        }
-      }
-    }
-    return parseSubscriptionText(rawText, baseUrl: baseUrl);
+    final url = HttpClient.normalizeUrl(baseUrl ?? '');
+    return _loadBody(rawText,
+        url: url,
+        depth: 0,
+        seen: {if (url.isNotEmpty) url},
+        preferredStoreHouseUrl: preferredStoreHouseUrl,
+        preferredStoreHouseName: preferredStoreHouseName,
+        preferredRouteUrl: preferredRouteUrl,
+        preferredRouteName: preferredRouteName);
   }
 
   /// Pure offline helper that detects a 1-level `urls` or 2-level `storeHouse`
@@ -266,9 +344,7 @@ class SubscriptionLoader {
     String rawText, {
     String? baseUrl,
   }) {
-    final cleaned = JsonCommentStripper.decodeSubscriptionPayload(rawText);
-    if (cleaned.isEmpty) return null;
-    final dynamic decoded = HttpClient.decodeLenientJson(cleaned);
+    final decoded = _decodeJson(rawText);
     if (decoded is! Map) return null;
     final hasVideoSites = decoded['video'] is Map &&
         (decoded['video'] as Map)['sites'] is List;
@@ -277,14 +353,14 @@ class SubscriptionLoader {
     final storeHouses = parseStoreHouses(decoded, baseUrl: baseUrl);
     if (storeHouses.isNotEmpty) {
       return MultiRepoConfig(
-        rootUrl: (baseUrl ?? '').trim(),
+        rootUrl: HttpClient.normalizeUrl(baseUrl ?? ''),
         storeHouses: storeHouses,
       );
     }
     final routes = parseRepoRoutes(decoded, baseUrl: baseUrl);
     if (routes.isNotEmpty) {
       return MultiRepoConfig(
-        rootUrl: (baseUrl ?? '').trim(),
+        rootUrl: HttpClient.normalizeUrl(baseUrl ?? ''),
         routes: routes,
       );
     }
@@ -365,7 +441,7 @@ class SubscriptionLoader {
   Future<StoreHouseInspectionResult> inspectStoreHouse(
     StoreHouseItem storeHouse,
   ) async {
-    final url = storeHouse.url.trim();
+    final url = HttpClient.normalizeUrl(storeHouse.url);
     if (url.isEmpty) {
       throw ArgumentError('仓库地址不能为空');
     }
@@ -378,8 +454,9 @@ class SubscriptionLoader {
 
     if (CatPawBundleHost.isJsMd5Url(url) ||
         _isJsPath(url) ||
+        uri.path.toLowerCase().endsWith('.py') ||
         url.toLowerCase().contains('/provide/vod')) {
-      final direct = await loadFromUrl(url);
+      final direct = await loadFromUrl(url, depth: 1);
       return StoreHouseInspectionResult(
         storeHouse: storeHouse,
         directResult: direct,
@@ -387,31 +464,9 @@ class SubscriptionLoader {
       );
     }
 
-    final String rawText;
-    try {
-      rawText = await _http.getText(url);
-    } on DioException catch (e) {
-      if (e.response?.statusCode == 401) {
-        throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
-      }
-      rethrow;
-    }
-
-    final trimmed = rawText.trimLeft();
-    if (trimmed.startsWith('<?xml') ||
-        trimmed.startsWith('<rss') ||
-        trimmed.toLowerCase().startsWith('<!doctype html') ||
-        trimmed.toLowerCase().startsWith('<html')) {
-      final direct = await loadFromUrl(url);
-      return StoreHouseInspectionResult(
-        storeHouse: storeHouse,
-        directResult: direct,
-        warnings: direct.warnings,
-      );
-    }
-
-    final decodedText = JsonCommentStripper.decodeSubscriptionPayload(rawText);
-    final decoded = HttpClient.decodeLenientJson(decodedText);
+    final body = await _fetch(url);
+    final feed = _webFeed(body.text, body.url, 1);
+    final decoded = feed == null ? _decodeJson(body.text) : null;
     if (decoded is Map) {
       final hasVideoSites = decoded['video'] is Map &&
           (decoded['video'] as Map)['sites'] is List;
@@ -419,7 +474,7 @@ class SubscriptionLoader {
       if (!hasRootSites && decoded['urls'] is List) {
         final routes = parseRepoRoutes(
           decoded,
-          baseUrl: url,
+          baseUrl: body.url,
           storeHouseName: storeHouse.name,
         );
         return StoreHouseInspectionResult(
@@ -430,7 +485,7 @@ class SubscriptionLoader {
       }
     }
 
-    final parsed = parseSubscriptionText(rawText, baseUrl: url);
+    final parsed = feed ?? _mapRoot(decoded, baseUrl: body.url);
     return StoreHouseInspectionResult(
       storeHouse: storeHouse,
       directResult: parsed,
@@ -501,8 +556,8 @@ class SubscriptionLoader {
         : List<int>.generate(storeHouses.length, (i) => i);
 
     final failedWarnings = <String>[];
-    int fallbackIdx = candidateIndices.first;
     int fallbackSkippedJar = 0;
+    var skippedPython = 0;
     MultiRepoConfig? fallbackNestedRepo;
 
     for (final idx in candidateIndices) {
@@ -531,12 +586,14 @@ class SubscriptionLoader {
           activeRouteUrl: nested.multiRepo?.activeRouteUrl ?? '',
         );
 
-        if (nested.sites.isNotEmpty || nested.lives.isNotEmpty) {
+        skippedPython += nested.skippedPythonCount;
+        if (nested.usable) {
           final label = mergedMulti.displayLabel;
           return SubscriptionImportResult(
             sites: nested.sites,
             lives: nested.lives,
             skippedJarCount: nested.skippedJarCount,
+            skippedPythonCount: skippedPython,
             multiRepo: mergedMulti,
             warnings: [
               '检测到多仓订阅，已加载：$label',
@@ -549,7 +606,6 @@ class SubscriptionLoader {
         if (fallbackNestedRepo == null ||
             (fallbackNestedRepo.routes.isEmpty && mergedMulti.routes.isNotEmpty)) {
           fallbackNestedRepo = mergedMulti;
-          fallbackIdx = idx;
           fallbackSkippedJar = nested.skippedJarCount;
         }
         if (nested.skippedJarCount > 0) {
@@ -568,17 +624,13 @@ class SubscriptionLoader {
       }
     }
 
-    final fallbackSh = storeHouses[fallbackIdx];
-    final preservedMulti = fallbackNestedRepo ??
-        MultiRepoConfig(
-          rootUrl: rootUrl,
-          storeHouses: storeHouses,
-          activeStoreHouseIndex: fallbackIdx,
-          activeStoreHouseName: fallbackSh.name,
-          activeStoreHouseUrl: fallbackSh.url,
-        );
+    final preservedMulti = MultiRepoConfig(
+        rootUrl: rootUrl,
+        storeHouses: storeHouses,
+        routes: fallbackNestedRepo?.routes ?? const []);
     return SubscriptionImportResult(
       skippedJarCount: fallbackSkippedJar,
+      skippedPythonCount: skippedPython,
       multiRepo: preservedMulti,
       warnings: [
         if (fallbackSkippedJar > 0) kAndroidJarOnlyMessage,
@@ -612,9 +664,8 @@ class SubscriptionLoader {
         : List<int>.generate(routes.length, (i) => i);
 
     final failedWarnings = <String>[];
-    int fallbackIdx = candidateIndices.first;
     int fallbackSkippedJar = 0;
-    var hasRecordedJarFallback = false;
+    var skippedPython = 0;
 
     for (final idx in candidateIndices) {
       final route = routes[idx];
@@ -631,11 +682,13 @@ class SubscriptionLoader {
           activeRouteName: route.name,
           activeRouteUrl: route.url,
         );
-        if (nested.sites.isNotEmpty || nested.lives.isNotEmpty) {
+        skippedPython += nested.skippedPythonCount;
+        if (nested.usable) {
           return SubscriptionImportResult(
             sites: nested.sites,
             lives: nested.lives,
             skippedJarCount: nested.skippedJarCount,
+            skippedPythonCount: skippedPython,
             multiRepo: multi,
             warnings: [
               '检测到多仓订阅，已自动加载线路：${route.name}',
@@ -646,14 +699,14 @@ class SubscriptionLoader {
         }
 
         if (nested.skippedJarCount > 0) {
-          if (!hasRecordedJarFallback) {
-            hasRecordedJarFallback = true;
-            fallbackIdx = idx;
+          if (fallbackSkippedJar == 0) {
             fallbackSkippedJar = nested.skippedJarCount;
           }
           failedWarnings.add(
             '线路「${route.name}」仅含 ${nested.skippedJarCount} 个安卓 .jar 源',
           );
+        } else if (nested.warnings.isNotEmpty) {
+          failedWarnings.addAll(nested.warnings);
         } else {
           failedWarnings.add('线路「${route.name}」未包含可用的跨平台站源');
         }
@@ -666,15 +719,12 @@ class SubscriptionLoader {
 
     // Never drop the multi-repo route list even if the default/all routes fail
     // or are Android `.jar`-only — preserve full `routes` so the user can switch.
-    final fallbackRoute = routes[fallbackIdx];
     return SubscriptionImportResult(
       skippedJarCount: fallbackSkippedJar,
+      skippedPythonCount: skippedPython,
       multiRepo: MultiRepoConfig(
         rootUrl: rootUrl,
         routes: routes,
-        activeRouteIndex: fallbackIdx,
-        activeRouteName: fallbackRoute.name,
-        activeRouteUrl: fallbackRoute.url,
       ),
       warnings: [
         if (fallbackSkippedJar > 0) kAndroidJarOnlyMessage,
@@ -703,6 +753,7 @@ class SubscriptionLoader {
     try {
       final head = await _http.headResponse(
         jsUrl,
+        headers: const {'User-Agent': 'okhttp/3.15'},
         receiveTimeout: const Duration(seconds: 8),
       );
       final rawLen = head.headers.value('content-length')?.trim() ?? '';
@@ -727,6 +778,7 @@ class SubscriptionLoader {
     try {
       md5Text = (await _http.getText(
         md5Url,
+        headers: const {'User-Agent': 'okhttp/3.15'},
         receiveTimeout: const Duration(seconds: 15),
       ))
           .trim();
@@ -750,6 +802,7 @@ class SubscriptionLoader {
     try {
       jsSource = await _http.getText(
         jsUrl,
+        headers: const {'User-Agent': 'okhttp/3.15'},
         receiveTimeout: const Duration(seconds: 60),
       );
     } on DioException catch (e) {
@@ -774,6 +827,7 @@ class SubscriptionLoader {
         sites: parsed.sites,
         lives: parsed.lives,
         skippedJarCount: parsed.skippedJarCount,
+        skippedPythonCount: parsed.skippedPythonCount,
         warnings: [
           '已识别 CatVodNode 聚合包（${HttpClient.maskUserInfoForDisplay(jsUrl)}），加载 ${parsed.sites.length} 个站源',
           ...parsed.warnings,
@@ -807,6 +861,7 @@ class SubscriptionLoader {
     try {
       jsSource = await _http.getText(
         jsUrl,
+        headers: const {'User-Agent': 'okhttp/3.15'},
         receiveTimeout: const Duration(seconds: 45),
       );
     } on DioException catch (e) {
@@ -841,14 +896,20 @@ class SubscriptionLoader {
     String? baseUrl,
     String? catPawBundleUrl,
   }) {
-    final cleaned = JsonCommentStripper.decodeSubscriptionPayload(rawText);
-    if (cleaned.isEmpty) {
-      return const SubscriptionImportResult(
-        warnings: ['订阅内容为空'],
-      );
-    }
+    final url = HttpClient.normalizeUrl(baseUrl ?? '');
+    return _webFeed(rawText, url, 0) ??
+        _mapRoot(_decodeJson(rawText),
+            baseUrl: url, catPawBundleUrl: catPawBundleUrl);
+  }
 
-    final dynamic root = HttpClient.decodeLenientJson(cleaned);
+  SubscriptionImportResult _mapRoot(
+    Object? root, {
+    String? baseUrl,
+    String? catPawBundleUrl,
+  }) {
+    if (root == null) {
+      return const SubscriptionImportResult(warnings: ['订阅内容为空']);
+    }
     if (root is! Map) {
       return const SubscriptionImportResult(
         warnings: ['订阅根节点不是有效的 JSON 对象'],
@@ -881,6 +942,7 @@ class SubscriptionLoader {
     final lives = <LiveSourceConfig>[];
     final warnings = <String>[];
     var skippedJarCount = 0;
+    var skippedPythonCount = 0;
 
     final rawSitesList = <dynamic>[
       if (root['sites'] is List) ...(root['sites'] as List),
@@ -900,6 +962,18 @@ class SubscriptionLoader {
         var ext = _stringifyExt(item['ext']);
         final jarField = (item['jar'] ?? '').toString().trim();
 
+        final spider = api.split(RegExp('[?#]')).first.toLowerCase();
+        if (spider.endsWith('.py') ||
+            (rawType.toString() == '3' &&
+                (const {'py', 'python', 'csp_python'}.contains(spider) ||
+                    ext
+                        .split(RegExp('[?#]'))
+                        .first
+                        .toLowerCase()
+                        .endsWith('.py')))) {
+          skippedPythonCount++;
+          continue;
+        }
         final isCatPawRoute = catPawBundleUrl != null &&
             catPawBundleUrl.isNotEmpty &&
             api.startsWith('/spider/');
@@ -973,6 +1047,9 @@ class SubscriptionLoader {
       _extractLiveSources(entry, baseUrl, lives);
     }
 
+    if (skippedPythonCount > 0) {
+      warnings.add('已跳过 $skippedPythonCount 个不支持的 Python 爬虫');
+    }
     if (skippedJarCount > 0) {
       if (sites.isEmpty) {
         warnings.add(kAndroidJarOnlyMessage);
@@ -987,6 +1064,7 @@ class SubscriptionLoader {
       sites: sites,
       lives: lives,
       skippedJarCount: skippedJarCount,
+      skippedPythonCount: skippedPythonCount,
       warnings: warnings,
     );
   }
@@ -998,7 +1076,7 @@ class SubscriptionLoader {
     required SiteType type,
     String? key,
   }) {
-    final trimmedUrl = apiUrl.trim();
+    final trimmedUrl = HttpClient.normalizeUrl(apiUrl);
     final cleanName = TitleCleaner.cleanSiteName(name);
     return SiteConfig(
       key: (key != null && key.trim().isNotEmpty)
@@ -1142,7 +1220,8 @@ class SubscriptionLoader {
         for (final raw in urls) {
           final s = raw.toString().trim();
           if (s.startsWith('http://') || s.startsWith('https://')) {
-            out.add(LiveSourceConfig(name: chName, url: s));
+            out.add(LiveSourceConfig(
+                name: chName, url: HttpClient.normalizeUrl(s)));
           } else if (s.contains('ext=')) {
             final idx = s.indexOf('ext=');
             final b64 = s.substring(idx + 4).split('&').first;
@@ -1165,10 +1244,12 @@ class SubscriptionLoader {
   static String _resolveRelativeUrl(String? baseUrl, String target) {
     final t = target.trim();
     if (t.isEmpty) return '';
-    if (t.startsWith('http://') || t.startsWith('https://')) return t;
+    if (t.startsWith('http://') || t.startsWith('https://')) {
+      return HttpClient.normalizeUrl(t);
+    }
     if (baseUrl == null || baseUrl.isEmpty) return t;
     try {
-      return Uri.parse(baseUrl).resolve(t).toString();
+      return HttpClient.normalizeUrl(Uri.parse(baseUrl).resolve(t).toString());
     } catch (_) {
       return t;
     }

@@ -26,6 +26,7 @@ class ProxyStreamStats {
     this.isNonVipBoost = false,
     this.hedgeCount = 0,
     this.strippedPrefixBytes = 0,
+    this.doviScanBytes = 0,
     this.doviProfile,
     this.container,
   });
@@ -45,6 +46,7 @@ class ProxyStreamStats {
   final bool isNonVipBoost;
   final int hedgeCount;
   final int strippedPrefixBytes;
+  final int doviScanBytes;
   final int? doviProfile;
   final String? container;
 
@@ -718,12 +720,16 @@ class LocalStreamProxy {
   /// configuration records (`dv_version_major == 1 && dv_version_minor == 0`)
   /// and returns the detected Dolby Vision profile (e.g. `5`, `7`, `8`).
   static int? detectDoviProfileFromBytes(Uint8List bytes) {
-    if (bytes.length < 16) return null;
+    final result = _scanDovi(bytes);
+    return result.profile ?? result.hint;
+  }
 
+  // A dvh1/dvhe sample entry is only a hint. A later dvcC/dvvC can identify P8.
+  static ({int? profile, int? hint}) _scanDovi(Uint8List bytes) {
     int? codecEntryFallback;
 
     // 1. Scan ISO BMFF `dvcC` / `dvvC` boxes and `dvh1` / `dvhe` sample entries.
-    final boxLimit = bytes.length - 12;
+    final boxLimit = bytes.length - 8;
     for (var i = 0; i <= boxLimit; i++) {
       final b4 = bytes[i + 4];
       final b5 = bytes[i + 5];
@@ -747,7 +753,7 @@ class LocalStreamProxy {
             bytes[payload + 1] == 0) {
           final profile = (bytes[payload + 2] >> 1) & 0x7F;
           if (profile >= 4 && profile <= 20) {
-            return profile;
+            return (profile: profile, hint: null);
           }
         }
       }
@@ -768,26 +774,21 @@ class LocalStreamProxy {
       }
 
       // 2. Matroska BlockAddIDExtraData (`0x41 0xED`) holding DOVIDecoderConfigurationRecord
-      if (bytes[i] == 0x41 && bytes[i + 1] == 0xED && i + 8 <= bytes.length) {
+      if (bytes[i] == 0x41 && bytes[i + 1] == 0xED) {
         final vint = bytes[i + 2];
-        if ((vint & 0x80) != 0) {
-          final len = vint & 0x7F;
-          final rec = i + 3;
-          if (len >= 5 &&
-              len <= 36 &&
-              rec + 4 <= bytes.length &&
-              bytes[rec] == 1 &&
-              bytes[rec + 1] == 0) {
-            final profile = (bytes[rec + 2] >> 1) & 0x7F;
-            if (profile >= 4 && profile <= 20) {
-              return profile;
-            }
+        if (vint >= 0x85 &&
+            vint <= 0xa4 &&
+            bytes[i + 3] == 1 &&
+            bytes[i + 4] == 0) {
+          final profile = bytes[i + 5] >> 1;
+          if (profile >= 4 && profile <= 20) {
+            return (profile: profile, hint: null);
           }
         }
       }
     }
 
-    return codecEntryFallback;
+    return (profile: null, hint: codecEntryFallback);
   }
 
   /// Identifies normalized container family (`'mp4'` or `'mkv'`) from the
@@ -1074,6 +1075,7 @@ class LocalStreamProxy {
       isNonVipBoost: entry.isNonVipBoost,
       hedgeCount: entry.hedgeCount,
       strippedPrefixBytes: entry.meta?.headerOffset ?? 0,
+      doviScanBytes: entry.dovi.scanned,
       doviProfile: entry.doviProfile ?? entry.meta?.doviProfile,
       container: entry.container ?? entry.meta?.container,
     );
@@ -1220,7 +1222,16 @@ class LocalStreamProxy {
         return;
       }
 
-      final meta = await _probeUpstream(entry);
+      final _UpstreamMeta meta;
+      try {
+        meta = await _probeUpstream(entry);
+      } on Exception {
+        response.statusCode = entry.disposed
+            ? HttpStatus.serviceUnavailable
+            : HttpStatus.badGateway;
+        await response.close();
+        return;
+      }
       if (entry.disposed) {
         response.statusCode = HttpStatus.serviceUnavailable;
         await response.close();
@@ -1366,7 +1377,22 @@ class LocalStreamProxy {
             final contentRange =
                 res.headers.value(HttpHeaders.contentRangeHeader);
             final total = _parseContentRangeTotal(contentRange);
-            final sampleBytes = await _readUpTo(res, probeReadBytes);
+            final Uint8List sampleBytes;
+            try {
+              if (total != null && _parseContentRangeStart(contentRange) != 0) {
+                throw const HttpException('Probe did not start at byte zero');
+              }
+              sampleBytes =
+                  await _readUpTo(res, probeReadBytes, cancelToken: cancelToken);
+              if (sampleBytes.isEmpty) {
+                throw const HttpException('Empty probe response');
+              }
+            } catch (_) {
+              _abortSilently(opened.request, res);
+              rethrow;
+            } finally {
+              activeReqs.remove(opened.request);
+            }
 
             if (total != null && total > 0) {
               if (opened.finalUri.toString() != entry.upstreamUrl) {
@@ -1386,12 +1412,9 @@ class LocalStreamProxy {
                       ? 'application/octet-stream'
                       : rawCt);
 
-              String? container;
-              if (sampleBytes.length > safeOffset) {
-                final netView = Uint8List.sublistView(sampleBytes, safeOffset);
-                entry.headCache = Uint8List.fromList(netView);
-                container = detectContainerFromNetBytes(netView);
-              }
+              final netView = Uint8List.sublistView(sampleBytes, safeOffset);
+              entry.headCache = netView;
+              final container = detectContainerFromNetBytes(netView);
               if (container == 'mp4') {
                 effectiveCt = 'video/mp4';
               } else if (container == 'mkv' &&
@@ -1402,10 +1425,9 @@ class LocalStreamProxy {
                 entry.container ??= container;
               }
 
-              final detectedDovi = detectDoviProfileFromBytes(sampleBytes);
-              if (detectedDovi != null) {
-                entry.doviProfile ??= detectedDovi;
-              }
+              entry.dovi.inspect(0, netView, total - safeOffset, container);
+              final detectedDovi = entry.dovi.profile;
+              entry.doviProfile ??= detectedDovi;
 
               return _UpstreamMeta(
                 supportsRange: true,
@@ -1517,6 +1539,7 @@ class LocalStreamProxy {
       try {
         res = await req.close().timeout(chunkTimeout);
       } catch (e) {
+        req.abort();
         activeRequests.remove(req);
         rethrow;
       }
@@ -2061,7 +2084,10 @@ class LocalStreamProxy {
       response.add(hotHit);
       await response.flush();
       await response.close();
-      if (reqEnd + 1 < virtualTotal && requestedBytes >= 64 * 1024) {
+      if (isPartial &&
+          !rawRange!.trim().endsWith('-') &&
+          reqEnd + 1 < virtualTotal &&
+          requestedBytes >= 64 * 1024) {
         _scheduleHotLookahead(
           entry,
           nextUpstreamStart: upstreamReqEnd + 1,
@@ -2087,7 +2113,7 @@ class LocalStreamProxy {
           entry.sessions.where((s) => s.isOpenEndedStream && !s.isCancelled).toList();
       while (openEnded.length >= 2) {
         final oldest = openEnded.removeAt(0);
-        oldest.cancel();
+        oldest.cancel(_RangeEnd.supersededBySeek);
       }
     }
 
@@ -2105,11 +2131,13 @@ class LocalStreamProxy {
     unawaited(response.done.catchError((_) {}).whenComplete(session.cancel));
 
     var headersCommitted = false;
+    var sent = false;
     try {
       // Wait for chunk 0 to succeed and pass validation BEFORE committing
       // HTTP 200/206 headers, so upstream failures never send a 0-byte 200 OK.
       await session.ensureFirstChunkReady();
       if (session.isCancelled) {
+        response.statusCode = HttpStatus.serviceUnavailable;
         return;
       }
 
@@ -2129,32 +2157,29 @@ class LocalStreamProxy {
       headersCommitted = true;
 
       await session.pipeTo(response);
-      if (!session.isCancelled) {
-        await response.close();
-      }
+      sent = !session.isCancelled;
     } catch (err) {
-      session.cancel();
       if (!headersCommitted) {
-        try {
-          response.statusCode = (err is _NonRetryableUpstreamException)
-              ? err.statusCode
-              : HttpStatus.badGateway;
-          await response.close();
-        } catch (_) {}
-      } else {
-        try {
-          await response.close();
-        } catch (_) {}
+        response.statusCode = (err is _NonRetryableUpstreamException)
+            ? err.statusCode
+            : HttpStatus.badGateway;
       }
     } finally {
       session.cancel();
       entry.sessions.remove(session);
       _recomputeMemoryStats();
       entry.notifySessionsToPump();
+      try {
+        await response.close();
+      } on IOException {
+        // A truncated committed response or a disconnected player.
+        sent = false;
+      }
       // For sequential short Range consumers (e.g. Apple AVPlayer fetching 512KB–2MB
       // slices), proactively warm the next 2 chunks into the shared hot cache so
       // subsequent short Range requests hit memory in <1ms.
-      if (!entry.disposed &&
+      if (sent &&
+          !entry.disposed &&
           !isOpenEndedStream &&
           requestedBytes >= 64 * 1024 &&
           reqEnd + 1 < virtualTotal) {
@@ -2237,8 +2262,7 @@ class LocalStreamProxy {
         _abortSilently(opened.request, res);
         return;
       }
-      final exactContentLength =
-          res.contentLength >= 0 && res.contentLength <= expectedLen;
+      final exactContentLength = res.contentLength <= expectedLen;
       final buffer = Uint8List(expectedLen);
       var offset = 0;
       var streamEndedNormally = false;
@@ -2352,17 +2376,24 @@ class LocalStreamProxy {
     return (start: start, end: min(rawEnd, total - 1));
   }
 
-  static Future<Uint8List> _readUpTo(
+  Future<Uint8List> _readUpTo(
     HttpClientResponse res,
-    int maxBytes,
-  ) async {
+    int maxBytes, {
+    _CancellationToken? cancelToken,
+  }) async {
     final builder = BytesBuilder(copy: false);
-    final exactContentLength =
-        res.contentLength >= 0 && res.contentLength <= maxBytes;
+    // A chunked 206 has no Content-Length. Let it reach EOF too.
+    final exactContentLength = res.contentLength <= maxBytes &&
+        (res.contentLength >= 0 || res.statusCode == HttpStatus.partialContent);
     var streamEndedNormally = false;
     final done = Completer<void>();
     late StreamSubscription<List<int>> sub;
-    sub = res.listen(
+    void cancelled() {
+      if (!done.isCompleted) done.completeError(const _CancelledException());
+    }
+
+    cancelToken?.addListener(cancelled);
+    sub = res.timeout(idleChunkTimeout).listen(
       (chunk) {
         if (chunk.isEmpty) return;
         final remaining = maxBytes - builder.length;
@@ -2392,8 +2423,9 @@ class LocalStreamProxy {
       cancelOnError: true,
     );
     try {
-      await done.future;
+      await done.future.timeout(chunkTimeout);
     } finally {
+      cancelToken?.removeListener(cancelled);
       if (!streamEndedNormally) {
         await sub.cancel();
       }
@@ -2624,6 +2656,129 @@ class _CachedHlsSegment {
 
   final Uint8List bytes;
   final String contentType;
+}
+
+// Inspect metadata windows, not every video frame. Adjacent ranges may
+// arrive in either order, so retain just the unmatched record edges.
+class _DoviProbe {
+  int? _confirmed, _hint;
+  int? get profile => _confirmed ?? _hint;
+  int scanned = 0;
+  int _head = 0;
+  int? _payloadStart, _payloadEnd;
+  int _nextBox = 0;
+  int? _moovStart, _moovEnd;
+  final _left = <int, Uint8List>{}, _right = <int, Uint8List>{};
+
+  void _scan(Uint8List data) {
+    scanned += data.length;
+    final result = LocalStreamProxy._scanDovi(data);
+    _confirmed = result.profile;
+    _hint ??= result.hint;
+  }
+
+  void inspect(int start, Uint8List data, int total, String? container) {
+    if (_confirmed != null || data.isEmpty) return;
+    final end = start + data.length;
+    if (end <= _head) return;
+    if (start < _head) {
+      data = Uint8List.sublistView(data, _head - start);
+      start = _head;
+    }
+    if (start == 0) _head = end;
+    // ISO BMFF top-level sizes identify the end of mdat, even for a
+    // trailing moov far larger than the normal tail window.
+    if (container == 'mp4' && _nextBox >= start && _nextBox < end) {
+      final view = ByteData.sublistView(data);
+      while (_nextBox + 8 <= end) {
+        final i = _nextBox - start;
+        var size = view.getUint32(i);
+        final type = view.getUint32(i + 4);
+        if (size == 1 && i + 16 <= data.length) size = view.getUint64(i + 8);
+        if (size == 0) size = total - _nextBox;
+        if (size < 8 || size > total - _nextBox) break;
+        if (type == 0x6d646174) {
+          // mdat
+          _payloadStart = _nextBox;
+          _payloadEnd = _nextBox + size;
+        } else if (type == 0x6d6f6f76) {
+          // moov
+          _moovStart = _nextBox;
+          _moovEnd = _nextBox + size;
+        }
+        _nextBox += size;
+      }
+    }
+    if (container == 'mkv' &&
+        _payloadStart == null &&
+        start < 2 * 1024 * 1024) {
+      // Tracks precede the first Matroska Cluster (1F 43 B6 75).
+      final limit = min(data.length, 2 * 1024 * 1024 - start);
+      for (var i = 0; i + 4 <= limit; i++) {
+        if (data[i] == 0x1f &&
+            data[i + 1] == 0x43 &&
+            data[i + 2] == 0xb6 &&
+            data[i + 3] == 0x75) {
+          // SeekHead lists the Cluster ID as a four-byte SeekID (53 AB 84).
+          if (i >= 3 &&
+              data[i - 3] == 0x53 &&
+              data[i - 2] == 0xab &&
+              data[i - 1] == 0x84) {
+            continue;
+          }
+          _payloadStart = start + i;
+          _payloadEnd = total;
+          break;
+        }
+      }
+    }
+    final headLimit = container == 'mkv' ? 2 * 1024 * 1024 : 512 * 1024;
+    final tail = container == 'mkv' ? total : max(0, total - 512 * 1024);
+    var payloadStart = min(_payloadStart ?? headLimit, headLimit);
+    var payloadEnd = _payloadEnd ?? tail;
+    if (_moovStart != null) {
+      if (_moovStart! < (_payloadStart ?? total)) {
+        payloadStart = _moovEnd!;
+      } else {
+        payloadEnd = _moovStart!;
+      }
+    }
+    if (start >= payloadStart && end <= payloadEnd) return;
+    if (start < payloadStart) {
+      _window(
+          start,
+          Uint8List.sublistView(
+              data, 0, min(data.length, payloadStart - start)));
+    }
+    final from = max(start, max(payloadStart, payloadEnd));
+    if (from < end && _confirmed == null) {
+      _window(from, Uint8List.sublistView(data, from - start));
+    }
+  }
+
+  void _window(int start, Uint8List bytes) {
+    final end = start + bytes.length;
+    _scan(bytes);
+    if (_confirmed != null) return;
+    final prefix = _right.remove(start);
+    final suffix = _left.remove(end);
+    final count = min(15, bytes.length);
+    if (prefix != null) {
+      _scan(Uint8List.fromList([...prefix, ...bytes.take(count)]));
+    } else if (start != 0) {
+      _left[start] = bytes.sublist(0, count);
+    }
+    if (_confirmed != null) return;
+    if (suffix != null) {
+      _scan(
+          Uint8List.fromList([...bytes.skip(bytes.length - count), ...suffix]));
+    } else {
+      _right[end] = bytes.sublist(bytes.length - count);
+    }
+    // Bound sparse seeks independently of file length.
+    if (_left.length > 64) _left.remove(_left.keys.first);
+    if (_right.length > 64) _right.remove(_right.keys.first);
+  }
 }
 
 class _RegisteredStream {
@@ -2863,6 +3018,7 @@ class _RegisteredStream {
       );
   Uri? resolvedUrl;
   Uint8List? headCache;
+  final dovi = _DoviProbe();
   _UpstreamMeta? meta;
   Future<_UpstreamMeta>? probeFuture;
   _CancellationToken? probeCancelToken;
@@ -2939,7 +3095,13 @@ class _RegisteredStream {
   }
 
   void putHotBlock(int upstreamStart, Uint8List bytes) {
-    if (disposed || hotCacheMaxBytes <= 0 || bytes.isEmpty) return;
+    if (disposed || bytes.isEmpty) return;
+    if (meta != null) {
+      dovi.inspect(upstreamStart - meta!.headerOffset, bytes,
+          meta!.virtualContentLength!, container);
+      doviProfile = dovi.profile;
+    }
+    if (hotCacheMaxBytes <= 0) return;
     if (bytes.length > hotCacheMaxBytes) return;
     final end = upstreamStart + bytes.length - 1;
     // Remove identical or strictly contained older slices to avoid duplication.
@@ -3117,6 +3279,8 @@ class _InFlightChunkState {
   bool hedged = false;
 }
 
+enum _RangeEnd { fatal, clientCancelled, supersededBySeek }
+
 class _RangeSession {
   _RangeSession({
     required this.proxy,
@@ -3148,6 +3312,7 @@ class _RangeSession {
   int inFlightCount = 0;
   int _inFlightBytes = 0;
   int cachedBytes = 0;
+  _RangeEnd? _end;
   Object? _fatalError;
   Completer<void>? _waiter;
   Timer? _headHedgeTimer;
@@ -3165,11 +3330,12 @@ class _RangeSession {
         throw _fatalError!;
       }
       _pumpWorkers();
+      if (_completedChunks.containsKey(0)) break;
       _armHeadHedgeTimer(0);
       await _waitForSignal();
     }
     _cancelHeadHedgeTimer();
-    if (!_cancelToken.isCancelled && _fatalError != null) {
+    if (_end == _RangeEnd.fatal) {
       throw _fatalError!;
     }
   }
@@ -3186,6 +3352,7 @@ class _RangeSession {
           throw _fatalError!;
         }
         _pumpWorkers();
+        if (_completedChunks.containsKey(_nextWriteIndex)) continue;
         _armHeadHedgeTimer(_nextWriteIndex);
         await _waitForSignal();
         continue;
@@ -3229,7 +3396,7 @@ class _RangeSession {
       } catch (_) {}
     }
 
-    if (!_cancelToken.isCancelled && _fatalError != null) {
+    if (_end == _RangeEnd.fatal) {
       throw _fatalError!;
     }
   }
@@ -3328,14 +3495,14 @@ class _RangeSession {
       // consuming any network concurrency slot.
       final upStart = vStart + headerOffset;
       final upEnd = vEnd + headerOffset;
-      final hotBytes = entry.tryReadHotRange(upStart, upEnd);
+      // headCache is already stripped; hot blocks use upstream offsets.
+      final head = entry.headCache;
+      final hotBytes = head != null && vEnd < head.length
+          ? Uint8List.sublistView(head, vStart, vEnd + 1)
+          : entry.tryReadHotRange(upStart, upEnd);
       if (hotBytes != null) {
         _nextScheduleIndex++;
         _nextScheduleOffset = vEnd + 1;
-        if (entry.doviProfile == null) {
-          final found = LocalStreamProxy.detectDoviProfileFromBytes(hotBytes);
-          if (found != null) entry.doviProfile = found;
-        }
         _completedChunks[idx] = hotBytes;
         cachedBytes += hotBytes.length;
         proxy._recomputeMemoryStats();
@@ -3418,13 +3585,6 @@ class _RangeSession {
       entry.putHotBlock(upstreamStart, data);
       entry.recordChunkSuccess(data.length);
 
-      if (entry.doviProfile == null) {
-        final found = LocalStreamProxy.detectDoviProfileFromBytes(data);
-        if (found != null) {
-          entry.doviProfile = found;
-        }
-      }
-
       _completedChunks[index] = data;
       cachedBytes += data.length;
       proxy._recomputeMemoryStats();
@@ -3443,8 +3603,8 @@ class _RangeSession {
       _inFlightBytes = max(0, _inFlightBytes - expectedLen);
       _inFlightChunks.remove(index);
       if (!_cancelToken.isCancelled) {
-        _fatalError ??= err;
-        cancel();
+        _fatalError = err;
+        cancel(_RangeEnd.fatal);
       }
       entry.notifySessionsToPump();
     }
@@ -3639,6 +3799,7 @@ class _RangeSession {
             _activeRequests.remove(activeReq);
             if (mirror.resolvedUrl != null && attempt == 0) {
               mirror.resolvedUrl = null;
+              lastError = _NonRetryableUpstreamException(res.statusCode);
               continue;
             }
             if (entry.hasMultipleMirrors) {
@@ -3715,8 +3876,8 @@ class _RangeSession {
             mirror.resolvedUrl = opened.finalUri;
           }
 
-          final exactContentLength =
-              res.contentLength >= 0 && res.contentLength <= expectedLen;
+          final exactContentLength = res.contentLength <= expectedLen &&
+              (res.contentLength >= 0 || res.statusCode == HttpStatus.partialContent);
           final buffer = Uint8List(expectedLen);
           var offset = 0;
           var streamEndedNormally = false;
@@ -3844,8 +4005,9 @@ class _RangeSession {
     }
   }
 
-  void cancel() {
+  void cancel([_RangeEnd reason = _RangeEnd.clientCancelled]) {
     if (_cancelToken.isCancelled) return;
+    _end = reason;
     _cancelHeadHedgeTimer();
     _cancelToken.cancel();
 

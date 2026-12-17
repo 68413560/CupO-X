@@ -661,11 +661,12 @@ class StorageService {
     return map;
   }
 
-  Future<HomePageData?> readHomeSnapshot(String siteKey) async {
+  Future<HomePageData?> readHomeSnapshot(String siteKey, {String? sourceId}) async {
     if (siteKey.isEmpty) return null;
     final map = await _loadHomeSnapshots();
     final entry = map[siteKey];
     if (entry is! Map) return null;
+    if (sourceId != null && entry['sourceId'] != sourceId) return null;
     final data = entry['data'];
     if (data is! Map) return null;
     try {
@@ -675,10 +676,11 @@ class StorageService {
     }
   }
 
-  Future<void> writeHomeSnapshot(String siteKey, HomePageData data) async {
+  Future<void> writeHomeSnapshot(String siteKey, HomePageData data, {String? sourceId}) async {
     if (siteKey.isEmpty) return;
     final map = await _loadHomeSnapshots();
     map[siteKey] = {
+      'sourceId': ?sourceId,
       'savedAt': DateTime.now().millisecondsSinceEpoch,
       'data': data.toJson(),
     };

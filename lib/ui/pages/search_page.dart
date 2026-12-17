@@ -83,6 +83,7 @@ class SearchPageState extends State<SearchPage> {
       Queue<({String key, String title, String year})>();
   int _doubanInFlight = 0;
   int _searchSeq = 0;
+  late int _catalogRevision;
   List<String> _suggestions = const [];
   bool _isSearching = false;
   bool _isSuggesting = false;
@@ -138,6 +139,7 @@ class SearchPageState extends State<SearchPage> {
     super.initState();
     _ownsScrollController = widget.scrollController == null;
     _scrollController = widget.scrollController ?? ScrollController();
+    _catalogRevision = widget.sourceManager.catalogRevision;
     widget.sourceManager.addListener(_onManagerChanged);
     if (widget.externalQuery != null &&
         widget.externalQuery!.trim().isNotEmpty) {
@@ -150,7 +152,13 @@ class SearchPageState extends State<SearchPage> {
   }
 
   void _onManagerChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    if (_catalogRevision != widget.sourceManager.catalogRevision) {
+      _catalogRevision = widget.sourceManager.catalogRevision;
+      _resetResults();
+    } else {
+      setState(() {});
+    }
   }
 
   @override
@@ -205,12 +213,16 @@ class SearchPageState extends State<SearchPage> {
   }
 
   void _onTvClear() {
+    _controller.clear();
+    _resetResults();
+  }
+
+  void _resetResults() {
     _tvAutoSearchDebounce?.cancel();
     _suggestDebounce?.cancel();
     _searchSub?.cancel();
     _searchSeq++;
     _suggestSeq++;
-    _controller.clear();
     setState(() {
       _activeKeyword = '';
       _isSearching = false;

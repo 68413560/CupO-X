@@ -49,9 +49,14 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
   final FocusNode _refreshBtnFocus = FocusNode(debugLabel: 'MultiRepoRefresh');
   final FocusNode _closeBtnFocus = FocusNode(debugLabel: 'MultiRepoClose');
 
-  final List<FocusNode> _storeHouseNodes = [];
-  final List<FocusNode> _routeNodes = [];
-  final Map<int, List<RepoRouteItem>> _inspectedRoutesCache = {};
+  final _houseScroll = ScrollController();
+  final _nodes = <(String, String), FocusNode>{};
+  final _inspectedRoutesCache = <String, List<RepoRouteItem>>{};
+  MultiRepoConfig? _seen;
+  List<({int originalIndex, RepoRouteItem route, String maskedUrl})>
+      _filteredEntries = const [];
+  static const _rowExtent = 70.0;
+  static const _houseExtent = 160.0;
 
   int _viewingStoreHouseIndex = -1;
   List<RepoRouteItem> _viewingRoutes = const [];
@@ -70,7 +75,8 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
   @override
   void initState() {
     super.initState();
-    _syncFromConfig(initial: true);
+    _syncFromConfig();
+    widget.sourceManager.addListener(_onCatalog);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _focusInitialTarget();
@@ -83,73 +89,100 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     _listScrollController.dispose();
     _refreshBtnFocus.dispose();
     _closeBtnFocus.dispose();
-    for (final n in _storeHouseNodes) {
-      n.dispose();
-    }
-    for (final n in _routeNodes) {
-      n.dispose();
+    widget.sourceManager.removeListener(_onCatalog);
+    _houseScroll.dispose();
+    for (final node in _nodes.values) {
+      node.dispose();
     }
     super.dispose();
   }
 
-  void _syncFromConfig({bool initial = false}) {
+  void _onCatalog() {
+    if (identical(_seen, _config)) return;
+    setState(_syncFromConfig);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focusInitialTarget();
+    });
+  }
+
+  void _syncFromConfig() {
     final cfg = _config;
-    if (cfg == null) {
-      _viewingStoreHouseIndex = -1;
-      _viewingRoutes = const [];
-      _syncFocusNodePool(_storeHouseNodes, 0, 'MultiRepoSH');
-      _syncFocusNodePool(_routeNodes, 0, 'MultiRepoRoute');
+    _seen = cfg;
+    _inspectedRoutesCache.clear();
+    final index = cfg?.activeStoreHouseIndex ?? -1;
+    _viewingStoreHouseIndex = index >= 0 && index < _houseCount ? index : -1;
+    _viewingRoutes = cfg?.routes ?? const [];
+    if (cfg != null &&
+        cfg.hasStoreHouses &&
+        _viewingStoreHouseIndex < 0 &&
+        _viewingRoutes.isNotEmpty) {
+      _viewingStoreHouseIndex = cfg.storeHouses
+          .indexWhere((sh) => sh.name == _viewingRoutes.first.storeHouseName);
+    }
+    if (cfg != null &&
+        _viewingStoreHouseIndex >= 0 &&
+        _viewingRoutes.isNotEmpty) {
+      _inspectedRoutesCache[cfg.storeHouses[_viewingStoreHouseIndex].url] =
+          _viewingRoutes;
+    }
+    _filter(_searchQuery, resetHidden: true);
+  }
+
+  void _filter(String value, {bool resetHidden = false}) {
+    final entries =
+        <({int originalIndex, RepoRouteItem route, String maskedUrl})>[];
+    final query = value.trim().toLowerCase();
+    for (var i = 0; i < _viewingRoutes.length; i++) {
+      final route = _viewingRoutes[i];
+      final masked = HttpClient.maskUserInfoForDisplay(route.url);
+      if (query.isEmpty ||
+          route.name.toLowerCase().contains(query) ||
+          masked.toLowerCase().contains(query)) {
+        entries.add((originalIndex: i, route: route, maskedUrl: masked));
+      }
+    }
+    if (resetHidden &&
+        value.isNotEmpty &&
+        (_viewingRoutes.length <= 6 || entries.isEmpty)) {
+      _searchController.clear();
+      _filter('');
       return;
     }
+    _searchQuery = value;
+    _filteredEntries = entries;
+    if (_listScrollController.hasClients) _listScrollController.jumpTo(0);
+  }
 
-    if (initial ||
-        _viewingStoreHouseIndex < 0 ||
-        _viewingStoreHouseIndex >= cfg.storeHouses.length) {
-      _viewingStoreHouseIndex = cfg.activeStoreHouseIndex >= 0 &&
-              cfg.activeStoreHouseIndex < cfg.storeHouses.length
-          ? cfg.activeStoreHouseIndex
-          : (cfg.storeHouses.isNotEmpty ? 0 : -1);
+  int get _houseCount => _config?.storeHouses.length ?? 0;
+  FocusNode _node(int index, {bool house = false}) {
+    final warehouse = house ? index : _viewingStoreHouseIndex;
+    final url = warehouse < 0 ? '' : _config!.storeHouses[warehouse].url;
+    final key = (url, house ? '' : _filteredEntries[index].route.url);
+    return _nodes.putIfAbsent(
+        key,
+        () => FocusNode(
+            debugLabel:
+                house ? 'MultiRepoSH_$index' : 'MultiRepoRoute_$index'));
+  }
+
+  void _focus(int index, {bool house = false}) {
+    CupoFocusNavigationTracker.markDirectionalNavigation();
+    final node = _node(index, house: house);
+    void focusMounted() {
+      final ctx = node.context;
+      if (!mounted || ctx == null || !ctx.mounted) return;
+      node.requestFocus();
+      Scrollable.ensureVisible(ctx, alignment: 0.35);
     }
 
-    if (cfg.hasStoreHouses && _viewingStoreHouseIndex >= 0) {
-      if (_viewingStoreHouseIndex == cfg.activeStoreHouseIndex &&
-          cfg.routes.isNotEmpty) {
-        _inspectedRoutesCache[_viewingStoreHouseIndex] = cfg.routes;
-      }
-      _viewingRoutes =
-          _inspectedRoutesCache[_viewingStoreHouseIndex] ??
-              (_viewingStoreHouseIndex == cfg.activeStoreHouseIndex
-                  ? cfg.routes
-                  : const []);
+    final scroll = house ? _houseScroll : _listScrollController;
+    if (node.context == null && scroll.hasClients) {
+      final offset = index * (house ? _houseExtent : _rowExtent);
+      scroll.jumpTo(offset.clamp(0.0, scroll.position.maxScrollExtent));
+      WidgetsBinding.instance.addPostFrameCallback((_) => focusMounted());
     } else {
-      _viewingRoutes = cfg.routes;
+      focusMounted();
     }
-
-    _syncFocusNodePool(_storeHouseNodes, cfg.storeHouses.length, 'MultiRepoSH');
-    _syncFocusNodePool(_routeNodes, _filteredEntries.length, 'MultiRepoRoute');
-  }
-
-  void _syncFocusNodePool(List<FocusNode> pool, int targetLen, String prefix) {
-    while (pool.length < targetLen) {
-      pool.add(FocusNode(debugLabel: '${prefix}_${pool.length}'));
-    }
-    while (pool.length > targetLen) {
-      pool.removeLast().dispose();
-    }
-  }
-
-  List<({int originalIndex, RepoRouteItem route})> get _filteredEntries {
-    final q = _searchQuery.trim().toLowerCase();
-    final out = <({int originalIndex, RepoRouteItem route})>[];
-    for (var i = 0; i < _viewingRoutes.length; i++) {
-      final r = _viewingRoutes[i];
-      if (q.isEmpty ||
-          r.name.toLowerCase().contains(q) ||
-          HttpClient.maskUserInfoForDisplay(r.url).toLowerCase().contains(q)) {
-        out.add((originalIndex: i, route: r));
-      }
-    }
-    return out;
   }
 
   bool _isRouteCurrentlyActive(RepoRouteItem route, int originalIdx) {
@@ -159,48 +192,27 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
         _viewingStoreHouseIndex != cfg.activeStoreHouseIndex) {
       return false;
     }
-    if (cfg.activeRouteUrl.isNotEmpty && route.url == cfg.activeRouteUrl) {
-      return true;
+    if (cfg.activeRouteUrl.isNotEmpty) {
+      return route.url == cfg.activeRouteUrl;
     }
     return cfg.activeRouteIndex == originalIdx && originalIdx >= 0;
   }
 
   void _focusInitialTarget() {
     final entries = _filteredEntries;
-    _syncFocusNodePool(_routeNodes, entries.length, 'MultiRepoRoute');
-    if (entries.isNotEmpty && _routeNodes.isNotEmpty) {
-      var targetIdx = 0;
-      for (var i = 0; i < entries.length; i++) {
-        if (_isRouteCurrentlyActive(entries[i].route, entries[i].originalIndex)) {
-          targetIdx = i;
-          break;
-        }
+    if (entries.isNotEmpty) {
+      if (_houseScroll.hasClients && _viewingStoreHouseIndex >= 0) {
+        _houseScroll.jumpTo((_viewingStoreHouseIndex * _houseExtent)
+            .clamp(0.0, _houseScroll.position.maxScrollExtent));
       }
-      CupoFocusNavigationTracker.markDirectionalNavigation();
-      _routeNodes[targetIdx].requestFocus();
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || targetIdx >= _routeNodes.length) return;
-        final ctx = _routeNodes[targetIdx].context;
-        if (ctx != null && ctx.mounted) {
-          Scrollable.ensureVisible(
-            ctx,
-            alignment: 0.35,
-            duration: const Duration(milliseconds: 140),
-            curve: Curves.easeOutCubic,
-          );
-        }
-      });
-      return;
+      final index = entries
+          .indexWhere((e) => _isRouteCurrentlyActive(e.route, e.originalIndex));
+      _focus(index < 0 ? 0 : index);
+    } else if (_houseCount > 0) {
+      _focus(_viewingStoreHouseIndex.clamp(0, _houseCount - 1), house: true);
+    } else {
+      _closeBtnFocus.requestFocus();
     }
-
-    if (_storeHouseNodes.isNotEmpty) {
-      final idx = _viewingStoreHouseIndex.clamp(0, _storeHouseNodes.length - 1);
-      CupoFocusNavigationTracker.markDirectionalNavigation();
-      _storeHouseNodes[idx].requestFocus();
-      return;
-    }
-
-    _closeBtnFocus.requestFocus();
   }
 
   Future<void> _selectStoreHouse(int idx) async {
@@ -209,7 +221,16 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     if (idx < 0 || idx >= cfg.storeHouses.length) return;
 
     final sh = cfg.storeHouses[idx];
-    final cached = _inspectedRoutesCache[idx];
+    if (cfg.activeStoreHouseUrl == sh.url &&
+        cfg.routes.isEmpty &&
+        (widget.sourceManager.sites.isNotEmpty ||
+            widget.sourceManager.liveSources.isNotEmpty)) {
+      Navigator.of(context).pop();
+      return;
+    }
+    final cached = sh.url == cfg.activeStoreHouseUrl
+        ? cfg.routes
+        : _inspectedRoutesCache[sh.url];
     if (cached != null && cached.isNotEmpty) {
       setState(() {
         _viewingStoreHouseIndex = idx;
@@ -218,11 +239,7 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
         _searchController.clear();
         _statusMessage = null;
         _statusIsError = false;
-        _syncFocusNodePool(
-          _routeNodes,
-          _filteredEntries.length,
-          'MultiRepoRoute',
-        );
+        _filter('');
       });
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _focusInitialTarget();
@@ -237,11 +254,24 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     });
 
     try {
-      final inspected = await widget.sourceManager.inspectStoreHouse(idx);
+      final pending = widget.sourceManager.openStoreHouse(idx);
+      final revision = widget.sourceManager.selectionRevision;
+      final inspected = await pending;
       if (!mounted) return;
+      if (revision != widget.sourceManager.selectionRevision) {
+        setState(() {
+          _loadingStoreHouse = false;
+          _statusMessage = null;
+        });
+        return;
+      }
 
       if (inspected.hasRoutes) {
-        _inspectedRoutesCache[idx] = inspected.routes;
+        if (!identical(cfg, _config)) {
+          setState(() => _loadingStoreHouse = false);
+          return;
+        }
+        _inspectedRoutesCache[sh.url] = inspected.routes;
         setState(() {
           _loadingStoreHouse = false;
           _viewingStoreHouseIndex = idx;
@@ -250,11 +280,7 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
           _searchController.clear();
           _statusMessage = '已展开「${sh.name}」（共 ${inspected.routes.length} 条线路），请选择线路';
           _statusIsError = false;
-          _syncFocusNodePool(
-            _routeNodes,
-            _filteredEntries.length,
-            'MultiRepoRoute',
-          );
+          _filter('');
         });
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (mounted) _focusInitialTarget();
@@ -262,21 +288,11 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
         return;
       }
 
-      // Warehouse points directly to a single-repo subscription -> switch immediately.
-      setState(() {
-        _loadingStoreHouse = false;
-        _switchingRouteUrl = sh.url;
-        _statusMessage = '正在切换至仓库「${sh.name}」...';
-        _statusIsError = false;
-      });
-      final switched = await widget.sourceManager.switchStoreHouse(idx);
-      if (!mounted) return;
+      final switched = inspected.directResult!;
+      _loadingStoreHouse = false;
       if (switched.sites.isNotEmpty || switched.lives.isNotEmpty) {
-        if (switched.sites.isNotEmpty) {
-          unawaited(widget.sourceManager.loadHome(forceRefresh: true));
-        }
         final msg =
-            '已切换至「${switched.multiRepo?.displayLabel ?? sh.name}」，加载 ${switched.sites.length} 个站源'
+            '已切换至「${switched.multiRepo?.displayLabel ?? sh.name}」，${switched.loadSummary}'
             '${switched.skippedJarCount > 0 ? '（跳过 ${switched.skippedJarCount} 个安卓 .jar 源）' : ''}';
         Navigator.of(context).pop(msg);
         return;
@@ -312,6 +328,12 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     final cfg = _config;
     if (cfg == null || _isBusy) return;
 
+    if (_isRouteCurrentlyActive(route, originalIndex) &&
+        (widget.sourceManager.sites.isNotEmpty ||
+            widget.sourceManager.liveSources.isNotEmpty)) {
+      Navigator.of(context).pop();
+      return;
+    }
     setState(() {
       _switchingRouteUrl = route.url;
       _statusMessage = '正在切换至「${route.name}」并解析站源...';
@@ -328,21 +350,18 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
         route,
         routeIndex: originalIndex,
         storeHouse: viewingSh,
-        storeHouseIndex: viewingSh != null ? _viewingStoreHouseIndex : null,
+        storeHouseIndex: _viewingStoreHouseIndex,
         routesOverride: _viewingRoutes,
       );
       if (!mounted) return;
 
       if (res.sites.isNotEmpty || res.lives.isNotEmpty) {
-        if (res.sites.isNotEmpty) {
-          unawaited(widget.sourceManager.loadHome(forceRefresh: true));
-        }
         final label = res.multiRepo?.displayLabel ?? route.name;
         final skipSuffix = res.skippedJarCount > 0
             ? '（跳过 ${res.skippedJarCount} 个安卓 .jar 源）'
             : '';
         Navigator.of(context).pop(
-          '已切换至「$label」，加载 ${res.sites.length} 个站源$skipSuffix',
+          '已切换至「$label」，${res.loadSummary}$skipSuffix',
         );
         return;
       }
@@ -357,8 +376,8 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
         _statusMessage = hint;
         _statusIsError = true;
       });
-      if (visibleIndex >= 0 && visibleIndex < _routeNodes.length) {
-        _routeNodes[visibleIndex].requestFocus();
+      if (visibleIndex >= 0 && visibleIndex < _filteredEntries.length) {
+        _focus(visibleIndex);
       }
     } catch (e) {
       if (!mounted) return;
@@ -368,14 +387,15 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
             '切换线路「${route.name}」失败：${HttpClient.redactCredentialsInText('$e')}';
         _statusIsError = true;
       });
-      if (visibleIndex >= 0 && visibleIndex < _routeNodes.length) {
-        _routeNodes[visibleIndex].requestFocus();
+      if (visibleIndex >= 0 && visibleIndex < _filteredEntries.length) {
+        _focus(visibleIndex);
       }
     }
   }
 
   Future<void> _refreshMultiRepo() async {
     if (_isBusy) return;
+    _inspectedRoutesCache.clear();
     setState(() {
       _refreshingManifest = true;
       _statusMessage = '正在刷新多仓订阅列表...';
@@ -384,25 +404,22 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     try {
       final res = await widget.sourceManager.refreshSubscription();
       if (!mounted) return;
-      _inspectedRoutesCache.clear();
       setState(() {
         _refreshingManifest = false;
-        _syncFromConfig(initial: true);
         if (res == null) {
           _statusMessage = '当前未保存外层多仓地址，无法远程刷新';
           _statusIsError = true;
         } else if (res.isAndroidJarOnly) {
           _statusMessage = SubscriptionLoader.kAndroidJarOnlyMessage;
           _statusIsError = true;
+        } else if (!res.usable) {
+          _statusMessage = '刷新失败，保留原站源。${res.warnings.firstOrNull ?? ''}';
+          _statusIsError = true;
         } else {
-          _statusMessage =
-              '已刷新多仓列表，当前加载 ${res.sites.length} 个站源';
+          _statusMessage = '已刷新多仓列表，当前${res.loadSummary}';
           _statusIsError = false;
         }
       });
-      if (res != null && res.sites.isNotEmpty) {
-        unawaited(widget.sourceManager.loadHome(forceRefresh: true));
-      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -430,9 +447,9 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.arrowDown) {
-      if (visibleIndex + 1 < _routeNodes.length) {
+      if (visibleIndex + 1 < _filteredEntries.length) {
         CupoFocusNavigationTracker.markDirectionalNavigation();
-        _routeNodes[visibleIndex + 1].requestFocus();
+        _focus(visibleIndex + 1);
         return KeyEventResult.handled;
       }
       return KeyEventResult.ignored;
@@ -440,17 +457,16 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     if (key == LogicalKeyboardKey.arrowUp) {
       if (visibleIndex > 0) {
         CupoFocusNavigationTracker.markDirectionalNavigation();
-        _routeNodes[visibleIndex - 1].requestFocus();
+        _focus(visibleIndex - 1);
         return KeyEventResult.handled;
       }
-      if (_storeHouseNodes.isNotEmpty) {
-        final idx =
-            _viewingStoreHouseIndex.clamp(0, _storeHouseNodes.length - 1);
+      if (_houseCount > 0) {
+        final idx = _viewingStoreHouseIndex.clamp(0, _houseCount - 1);
         CupoFocusNavigationTracker.markDirectionalNavigation();
-        _storeHouseNodes[idx].requestFocus();
+        _focus(idx, house: true);
         return KeyEventResult.handled;
       }
-      if (_viewingRoutes.length < 6) {
+      if (_viewingRoutes.length <= 6) {
         CupoFocusNavigationTracker.markDirectionalNavigation();
         _closeBtnFocus.requestFocus();
         return KeyEventResult.handled;
@@ -462,20 +478,19 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
   KeyEventResult _handleStoreHousePillKeyEvent(int shIdx, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
     final key = event.logicalKey;
-    if (key == LogicalKeyboardKey.arrowDown && _routeNodes.isNotEmpty) {
+    if (key == LogicalKeyboardKey.arrowDown && _filteredEntries.isNotEmpty) {
       CupoFocusNavigationTracker.markDirectionalNavigation();
-      _routeNodes.first.requestFocus();
+      _focus(0);
       return KeyEventResult.handled;
     }
-    if (key == LogicalKeyboardKey.arrowRight &&
-        shIdx + 1 < _storeHouseNodes.length) {
+    if (key == LogicalKeyboardKey.arrowRight && shIdx + 1 < _houseCount) {
       CupoFocusNavigationTracker.markDirectionalNavigation();
-      _storeHouseNodes[shIdx + 1].requestFocus();
+      _focus(shIdx + 1, house: true);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.arrowLeft && shIdx > 0) {
       CupoFocusNavigationTracker.markDirectionalNavigation();
-      _storeHouseNodes[shIdx - 1].requestFocus();
+      _focus(shIdx - 1, house: true);
       return KeyEventResult.handled;
     }
     return KeyEventResult.ignored;
@@ -488,8 +503,7 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
     final maxWidth = (screenSize.width - 40).clamp(280.0, 580.0);
     final maxHeight = (screenSize.height - 36).clamp(260.0, 504.0);
     final entries = _filteredEntries;
-    _syncFocusNodePool(_routeNodes, entries.length, 'MultiRepoRoute');
-    final showSearch = _viewingRoutes.length >= 6;
+    final showSearch = _viewingRoutes.length > 6;
     final canRefresh = cfg != null && cfg.rootUrl.trim().isNotEmpty;
 
     final subtitleParts = <String>[
@@ -594,34 +608,40 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
                   const SizedBox(height: 10),
                   SizedBox(
                     height: 38,
-                    child: ListView.separated(
+                    child: ListView.builder(
+                      controller: _houseScroll,
+                      itemExtent: _houseExtent,
                       scrollDirection: Axis.horizontal,
                       itemCount: cfg.storeHouses.length,
-                      separatorBuilder: (_, _) => const SizedBox(width: 8),
                       itemBuilder: (_, idx) {
                         final sh = cfg.storeHouses[idx];
                         final isViewing = idx == _viewingStoreHouseIndex;
                         final isActiveSh = idx == cfg.activeStoreHouseIndex;
-                        return CupoFocusPill(
-                          key: ValueKey('multi_repo_storehouse_$idx'),
-                          focusNode: _storeHouseNodes[idx],
-                          label: isActiveSh ? '${sh.name} · 当前' : sh.name,
-                          selected: isViewing,
-                          fontSize: 12.5,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 6,
-                          ),
-                          onKeyEvent: (_, event) =>
-                              _handleStoreHousePillKeyEvent(idx, event),
-                          onSelect: () => _selectStoreHouse(idx),
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 8),
+                          child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: CupoFocusPill(
+                                key: ValueKey('multi_repo_storehouse_$idx'),
+                                focusNode: _node(idx, house: true),
+                                label: isActiveSh ? '${sh.name} · 当前' : sh.name,
+                                selected: isViewing,
+                                fontSize: 12.5,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                onKeyEvent: (_, event) =>
+                                    _handleStoreHousePillKeyEvent(idx, event),
+                                onSelect: () => _selectStoreHouse(idx),
+                              )),
                         );
                       },
                     ),
                   ),
                 ],
 
-                // Optional TV-safe search bar when >= 6 routes
+                // Optional TV-safe search bar for long lists
                 if (showSearch) ...[
                   const SizedBox(height: 10),
                   CupoTvTextField(
@@ -647,11 +667,7 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
                                 _searchController.clear();
                                 setState(() {
                                   _searchQuery = '';
-                                  _syncFocusNodePool(
-                                    _routeNodes,
-                                    _filteredEntries.length,
-                                    'MultiRepoRoute',
-                                  );
+                                  _filter('');
                                 });
                               },
                             )
@@ -659,12 +675,7 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
                     ),
                     onChanged: (v) {
                       setState(() {
-                        _searchQuery = v;
-                        _syncFocusNodePool(
-                          _routeNodes,
-                          _filteredEntries.length,
-                          'MultiRepoRoute',
-                        );
+                        _filter(v);
                       });
                     },
                   ),
@@ -770,23 +781,22 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
                   )
                 else
                   Flexible(
-                    child: ListView.separated(
+                    child: ListView.builder(
+                      itemExtent: _rowExtent,
                       controller: _listScrollController,
                       shrinkWrap: true,
                       itemCount: entries.length,
-                      separatorBuilder: (_, _) => const SizedBox(height: 6),
                       itemBuilder: (_, visibleIdx) {
                         final entry = entries[visibleIdx];
                         final route = entry.route;
                         final isCurrent =
                             _isRouteCurrentlyActive(route, entry.originalIndex);
                         final isSwitchingThis = _switchingRouteUrl == route.url;
-                        final maskedUrl =
-                            HttpClient.maskUserInfoForDisplay(route.url);
+                        final maskedUrl = entry.maskedUrl;
 
                         return CupoFocusableBox(
                           key: ValueKey('multi_repo_route_$visibleIdx'),
-                          focusNode: _routeNodes[visibleIdx],
+                          focusNode: _node(visibleIdx),
                           ensureVisibleOnFocus: true,
                           onKeyEvent: (_, event) =>
                               _handleRouteItemKeyEvent(visibleIdx, event),
@@ -799,6 +809,7 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
                                   ),
                           builder: (_, focused, hovered) => AnimatedContainer(
                             duration: const Duration(milliseconds: 130),
+                            margin: const EdgeInsets.only(bottom: 6),
                             padding: const EdgeInsets.symmetric(
                               horizontal: 12,
                               vertical: 9,

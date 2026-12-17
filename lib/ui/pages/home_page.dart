@@ -77,11 +77,10 @@ class _HomePageState extends State<HomePage> {
       _lastMetaKey = '';
       return;
     }
-    final stillExists = _featuredItem != null &&
-        items.any((e) => e.vodKey == _featuredItem!.vodKey);
-    if (!stillExists) {
-      _selectFeatured(items.first, notify: false);
-    }
+    final next =
+        items.where((e) => e.vodKey == _featuredItem?.vodKey).firstOrNull ??
+            items.first;
+    if (!identical(next, _featuredItem)) _selectFeatured(next, notify: false);
   }
 
   void _selectFeatured(VodItem item, {bool notify = true}) {

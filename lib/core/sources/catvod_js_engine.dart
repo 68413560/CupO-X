@@ -98,9 +98,9 @@ class CatVodJsEngine {
   final Map<String, int> _initializedCatPawSites = {};
   final Map<String, String> _initializedCatPawCacheKeys = {};
 
-  final Map<String, String> _moduleSourceCache = {};
+  Map<String, String> _moduleSourceCache = {};
   final Map<String, String> _localStore = {};
-  final Map<String, List<BrowseFilterGroup>> _categoryFiltersCache = {};
+  Map<String, List<BrowseFilterGroup>> _categoryFiltersCache = {};
   final Map<String, _SpiderSession> _sessions = {};
   final Map<String, Future<_SpiderSession>> _pendingInits = {};
   final List<String> _recentErrors = [];
@@ -119,7 +119,7 @@ class CatVodJsEngine {
   void _onCatPawBundleStopped(String cacheKey, int instanceId) {
     final toRemove = <String>[];
     _initializedCatPawSites.forEach((initKey, boundId) {
-      if (boundId == instanceId ||
+      if (boundId == instanceId &&
           _initializedCatPawCacheKeys[initKey] == cacheKey) {
         toRemove.add(initKey);
       }
@@ -159,39 +159,29 @@ class CatVodJsEngine {
   Future<void> stopUnusedCatPawBundles({
     Set<String> keepBundleUrls = const {},
   }) async {
-    if (keepBundleUrls.isEmpty) {
-      _initializedCatPawSites.clear();
-      _initializedCatPawCacheKeys.clear();
-      await _catPawHost.disposeAll();
-      return;
-    }
     final keepKeys = keepBundleUrls
         .map(CatPawBundleHost.bundleCacheKey)
         .toSet();
-    final activeKeys = _catPawHost.activeBundleKeys;
-    for (final key in activeKeys) {
-      if (!keepKeys.contains(key)) {
-        await _catPawHost.stopBundle(key);
-        _initializedCatPawSites.removeWhere(
-          (initKey, _) => _initializedCatPawCacheKeys[initKey] == key,
-        );
-        _initializedCatPawCacheKeys.removeWhere((_, v) => v == key);
-      }
-    }
+    // Detach old instances before yielding to a new selection.
+    final removed = _catPawHost.activeBundleKeys.difference(keepKeys);
+    _initializedCatPawSites.removeWhere(
+      (key, _) => removed.contains(_initializedCatPawCacheKeys[key]),
+    );
+    _initializedCatPawCacheKeys.removeWhere((_, key) => removed.contains(key));
+    await Future.wait(removed.map(_catPawHost.stopBundle));
   }
 
   /// Clears cached JS modules, spider sessions, and stops stale CatPawNode
   /// bundle hosts (preserving only bundles listed in [keepBundleUrls]).
   Future<void> clearCache({Set<String> keepBundleUrls = const {}}) async {
-    _moduleSourceCache.clear();
-    _categoryFiltersCache.clear();
+    _moduleSourceCache = {};
+    _categoryFiltersCache = {};
     final oldSessions = _sessions.values.toList();
     _sessions.clear();
+    _pendingInits.clear();
+    _initializedCatPawSites.clear();
+    _initializedCatPawCacheKeys.clear();
     await stopUnusedCatPawBundles(keepBundleUrls: keepBundleUrls);
-    if (keepBundleUrls.isNotEmpty) {
-      _initializedCatPawSites.clear();
-      _initializedCatPawCacheKeys.clear();
-    }
     final drv = _driver;
     if (drv != null) {
       for (final s in oldSessions) {
@@ -250,32 +240,31 @@ class CatVodJsEngine {
     required String action,
     Map<String, dynamic>? body,
   }) async {
+    final generation = _moduleSourceCache;
+    final url = bundleSite.bundleUrl;
+    Future<dynamic> invoke() => _catPawHost.callSpider(
+          bundleUrl: url,
+          spiderPath: bundleSite.spiderPath,
+          action: action,
+          body: body,
+        );
+
     await _ensureCatPawSiteInitialized(site, bundleSite);
+    if (!identical(generation, _moduleSourceCache)) throw StateError('站源已切换');
+    final instance = _catPawHost.getRunningInstanceId(url);
     try {
-      return await _catPawHost.callSpider(
-        bundleUrl: bundleSite.bundleUrl,
-        spiderPath: bundleSite.spiderPath,
-        action: action,
-        body: body,
-      );
-    } on SocketException {
-      await _catPawHost.stopBundle(bundleSite.bundleUrl);
+      return await invoke();
+    } on IOException catch (error) {
+      if (error is! SocketException && error is! HttpException) rethrow;
+      if (!identical(generation, _moduleSourceCache)) rethrow;
+      // A late socket error from an old process must never stop its replacement.
+      if (instance != null && _catPawHost.getRunningInstanceId(url) == instance) {
+        await _catPawHost.stopBundle(url);
+      }
+      if (!identical(generation, _moduleSourceCache)) rethrow;
       await _ensureCatPawSiteInitialized(site, bundleSite);
-      return _catPawHost.callSpider(
-        bundleUrl: bundleSite.bundleUrl,
-        spiderPath: bundleSite.spiderPath,
-        action: action,
-        body: body,
-      );
-    } on HttpException {
-      await _catPawHost.stopBundle(bundleSite.bundleUrl);
-      await _ensureCatPawSiteInitialized(site, bundleSite);
-      return _catPawHost.callSpider(
-        bundleUrl: bundleSite.bundleUrl,
-        spiderPath: bundleSite.spiderPath,
-        action: action,
-        body: body,
-      );
+      if (!identical(generation, _moduleSourceCache)) rethrow;
+      return invoke();
     }
   }
 
@@ -297,6 +286,7 @@ class CatVodJsEngine {
   /// Calls `home(true)` and automatically falls back to `homeVod()` when
   /// `home()` returns categories without an inline video list.
   Future<HomePageData> fetchHome(SiteConfig site) async {
+    final filters = _categoryFiltersCache;
     final bundleSite = CatPawBundleHost.parseBundleSiteUrl(site.apiUrl);
     final dynamic rawHome;
     if (bundleSite != null) {
@@ -310,6 +300,7 @@ class CatVodJsEngine {
       final session = await _getOrInitSession(site);
       rawHome = await _callSpider(session, 'home', const [true]);
     }
+    if (!identical(filters, _categoryFiltersCache)) throw StateError('站源已切换');
     final homeMap = _decodeSpiderMap(rawHome);
 
     final categories = <VodCategory>[];
@@ -800,7 +791,8 @@ class CatVodJsEngine {
   }
 
   Future<String> _fetchModuleSource(String url) async {
-    final cached = _moduleSourceCache[url];
+    final cache = _moduleSourceCache;
+    final cached = cache[url];
     if (cached != null) return cached;
 
     final uri = Uri.tryParse(url);
@@ -811,7 +803,7 @@ class CatVodJsEngine {
     final text = isLoopback
         ? await _http.getText(url)
         : await _http.getTextWithVpnOrDirectFallback(url);
-    _moduleSourceCache[url] = text;
+    cache[url] = text;
     return text;
   }
 
@@ -1970,10 +1962,16 @@ class CatVodJsEngine {
     _pendingInits[cacheKey] = future;
     try {
       final session = await future;
+      if (!identical(_pendingInits[cacheKey], future)) {
+        await _driver?.disposeContext(session.contextId);
+        throw StateError('站源已切换');
+      }
       _sessions[cacheKey] = session;
       return session;
     } finally {
-      _pendingInits.remove(cacheKey);
+      if (identical(_pendingInits[cacheKey], future)) {
+        _pendingInits.remove(cacheKey);
+      }
     }
   }
 
@@ -2047,9 +2045,8 @@ class CatVodJsEngine {
     } catch (e) {
       if (allowRebuild && method != 'init' && _isNoContextError(e)) {
         final cacheKey = _sessionCacheKey(session.site);
-        if (_sessions[cacheKey]?.contextId == session.contextId) {
-          _sessions.remove(cacheKey);
-        }
+        if (!identical(_sessions[cacheKey], session)) rethrow;
+        _sessions.remove(cacheKey);
         final rebuilt = await _getOrInitSession(session.site);
         return _callSpider(rebuilt, method, args, allowRebuild: false);
       }

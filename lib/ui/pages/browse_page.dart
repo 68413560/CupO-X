@@ -47,7 +47,7 @@ class BrowsePageState extends State<BrowsePage> {
 
   String _selectedTypeId = '';
   String _settledTypeId = '';
-  String _lastSiteKey = '';
+  String _lastSourceId = '';
   Timer? _settleTimer;
   Timer? _transientWindowTimer;
   bool _recentTransientSwitch = false;
@@ -355,8 +355,8 @@ class BrowsePageState extends State<BrowsePage> {
 
   void _onManagerChanged() {
     if (!mounted) return;
-    final activeKey = widget.sourceManager.activeSite?.key ?? '';
-    if (activeKey != _lastSiteKey) {
+    final activeKey = widget.sourceManager.activeSourceId;
+    if (activeKey != _lastSourceId) {
       _syncSiteAndLoad();
     } else if (_selectedTypeId.isEmpty &&
         widget.sourceManager.homeData.categories.isNotEmpty) {
@@ -367,7 +367,10 @@ class BrowsePageState extends State<BrowsePage> {
   }
 
   void _syncSiteAndLoad() {
-    _lastSiteKey = widget.sourceManager.activeSite?.key ?? '';
+    _lastSourceId = widget.sourceManager.activeSourceId;
+    _filterSeq++;
+    _filters = const BrowseFilterSelection();
+    _filterOpen = false;
     _previewItem = null;
     _previewCategoryId = '';
     _previewMeta = null;
@@ -485,7 +488,7 @@ class BrowsePageState extends State<BrowsePage> {
     _settleTimer?.cancel();
     _transientWindowTimer?.cancel();
     _recentTransientSwitch = false;
-    _requestSeq++;
+    final request = ++_requestSeq;
     setState(() {
       _selectedTypeId = typeId;
       _settledTypeId = typeId;
@@ -494,7 +497,7 @@ class BrowsePageState extends State<BrowsePage> {
       _hasMore = true;
     });
     await _loadFiltersForCategory(matchedCat, preserveCompatibleFilters: true);
-    if (!mounted || _selectedTypeId != typeId) return;
+    if (!mounted || request != _requestSeq) return;
     await _loadNextPage(replaceExisting: true);
   }
 

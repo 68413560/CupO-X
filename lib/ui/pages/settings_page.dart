@@ -216,26 +216,19 @@ class _SettingsPageState extends State<SettingsPage> {
           final hint = res.isAndroidJarOnly
               ? SubscriptionLoader.kAndroidJarOnlyMessage
               : '默认线路暂不可用，请点击「切换线路 / 仓库」选择其他线路';
-          _toast('已保存多仓列表（共 ${multi.totalOptionCount} 条线路），$hint');
+          _toast('已保存多仓列表，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint');
         } else {
           final skipText =
               res.skippedJarCount > 0 ? '，跳过 ${res.skippedJarCount} 个安卓 .jar 源' : '';
-          final liveText =
-              res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : '';
           _toast(
-            '已加载多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），导入 ${res.sites.length} 个站源$skipText$liveText',
+            '已加载多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}$skipText',
           );
         }
       } else if (res.isAndroidJarOnly) {
         _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
       } else {
-        final msg =
-            '导入 ${res.sites.length} 个跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源'
-            '${res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : ''}';
+        final msg = res.usable ? res.loadSummary : (res.warnings.firstOrNull ?? '未发现可用站源');
         _toast(msg);
-      }
-      if (res.sites.isNotEmpty) {
-        unawaited(widget.sourceManager.loadHome(forceRefresh: true));
       }
     } catch (e) {
       if (mounted) _toast('导入失败：${HttpClient.redactCredentialsInText('$e')}');
@@ -264,9 +257,6 @@ class _SettingsPageState extends State<SettingsPage> {
         if (!mounted) return;
         _syncSubscriptionUrlField(widget.sourceManager.storage.subscriptionUrl);
         _toast('已自动解析聚合猫源，导入 ${imported.sites.length} 个站源');
-        if (imported.sites.isNotEmpty) {
-          unawaited(widget.sourceManager.loadHome(forceRefresh: true));
-        }
       } catch (e) {
         if (mounted) {
           _toast('添加猫源失败：${HttpClient.redactCredentialsInText('$e')}');
@@ -352,13 +342,12 @@ class _SettingsPageState extends State<SettingsPage> {
         _toast('当前未保存外层多仓地址，无法远程刷新');
       } else if (res.isAndroidJarOnly) {
         _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
+      } else if (!res.usable) {
+        _toast('刷新失败，保留原站源。${res.warnings.firstOrNull ?? ''}');
       } else {
         final label = res.multiRepo?.displayLabel ?? '';
         final prefix = label.isNotEmpty ? '多仓「$label」已刷新，' : '订阅已刷新，';
-        _toast('$prefix当前加载 ${res.sites.length} 个跨平台站源');
-        if (res.sites.isNotEmpty) {
-          unawaited(widget.sourceManager.loadHome(forceRefresh: true));
-        }
+        _toast('$prefix${res.loadSummary}');
       }
     } catch (e) {
       if (mounted) {
@@ -381,13 +370,14 @@ class _SettingsPageState extends State<SettingsPage> {
       final res =
           await widget.sourceManager.importSubscriptionText(rawJson.trim());
       if (!mounted) return;
+      _syncSubscriptionUrlField(widget.sourceManager.storage.subscriptionUrl);
       final multi = res.multiRepo;
       if (res.sites.isEmpty && res.lives.isEmpty) {
         if (multi != null && multi.isMultiRepo) {
           final hint = res.isAndroidJarOnly
               ? SubscriptionLoader.kAndroidJarOnlyMessage
               : '默认线路暂不可用，请点击「切换线路 / 仓库」选择其他线路';
-          _toast('已保存多仓列表（共 ${multi.totalOptionCount} 条线路），$hint');
+          _toast('已保存多仓列表，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint');
         } else if (res.isAndroidJarOnly) {
           _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
         } else {
@@ -395,21 +385,18 @@ class _SettingsPageState extends State<SettingsPage> {
         }
         return;
       }
-      if (res.sites.isNotEmpty) {
-        unawaited(widget.sourceManager.loadHome(forceRefresh: true));
-      }
       final skipNote = res.skippedJarCount > 0
           ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）'
           : '';
       if (multi != null && multi.isMultiRepo) {
         _toast(
-          '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.sites.length} 个站源、${res.lives.length} 个直播源$skipNote',
+          '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}$skipNote',
         );
       } else {
-        _toast('已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源$skipNote');
+        _toast('已导入 ${res.loadSummary}$skipNote');
       }
     } catch (e) {
-      if (mounted) _toast('JSON 导入失败：$e');
+      if (mounted) _toast('JSON 导入失败：${HttpClient.redactCredentialsInText('$e')}');
     } finally {
       if (mounted) setState(() => _isImporting = false);
     }

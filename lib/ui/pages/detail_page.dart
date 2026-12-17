@@ -52,7 +52,11 @@ class DetailPage extends StatefulWidget {
       final p = detectPanProviderForEpisode(ep);
       if (p != null) return p;
     }
-    final lower = source.name.toLowerCase();
+    return _nameProvider(source.name);
+  }
+
+  static PanProvider? _nameProvider(String name) {
+    final lower = name.toLowerCase();
     if (lower.contains('百度')) return PanProvider.baidu;
     if (lower.contains('夸克')) return PanProvider.quark;
     if (lower.contains('uc')) return PanProvider.uc;
@@ -70,6 +74,11 @@ class DetailPage extends StatefulWidget {
   }) {
     final provider = detectPanProviderForEpisode(ep) ??
         (source != null ? detectPanProviderForSource(source) : null);
+    return _resolvedLabel(ep, provider, index, maxLen);
+  }
+
+  static String _resolvedLabel(
+      PlayEpisode ep, PanProvider? provider, int index, int maxLen) {
     if (provider == null) {
       return _formatEpisodeLabel(ep.name, maxLen: maxLen);
     }
@@ -254,6 +263,37 @@ class DetailPage extends StatefulWidget {
   State<DetailPage> createState() => _DetailPageState();
 }
 
+/// One immutable route object owns one set of labels, in original order.
+class EpisodeRouteLabels {
+  EpisodeRouteLabels._(PlaySource source) {
+    providers = source.episodes
+        .map(DetailPage.detectPanProviderForEpisode)
+        .toList(growable: false);
+    requiredProviders = providers.nonNulls.toSet();
+    provider =
+        requiredProviders.firstOrNull ?? DetailPage._nameProvider(source.name);
+    labels = List.generate(
+        providers.length,
+        (i) => DetailPage._resolvedLabel(
+            source.episodes[i], providers[i] ?? provider, i, 160),
+        growable: false);
+    hasLongNames = EpisodePickerHelper.hasLongTitles(labels);
+  }
+
+  static final _cache = Expando<EpisodeRouteLabels>();
+  factory EpisodeRouteLabels(PlaySource source) =>
+      _cache[source] ??= EpisodeRouteLabels._(source);
+
+  late final List<PanProvider?> providers;
+  late final Set<PanProvider> requiredProviders;
+  late final PanProvider? provider;
+  late final List<String> labels;
+  late final bool hasLongNames;
+
+  int originalIndex(int displayIndex, bool reversed) =>
+      reversed ? labels.length - 1 - displayIndex : displayIndex;
+}
+
 class _DetailPageState extends State<DetailPage> {
   static const int _pageChunkSize = 20;
 
@@ -385,12 +425,11 @@ class _DetailPageState extends State<DetailPage> {
   }
 
   PanProvider? _detectSourcePanProvider(PlaySource source) =>
-      DetailPage.detectPanProviderForSource(source);
+      EpisodeRouteLabels(source).provider;
 
   bool _routeNeedsCloudBinding(PlaySource source) {
     final storage = widget.sourceManager.storage;
-    for (final ep in source.episodes) {
-      final provider = DetailPage.detectPanProviderForEpisode(ep);
+    for (final provider in EpisodeRouteLabels(source).requiredProviders) {
       if (provider == PanProvider.quark &&
           storage.quarkCookie.trim().isEmpty) {
         return true;
@@ -896,23 +935,13 @@ class _DetailPageState extends State<DetailPage> {
 
     final needsCloudAuth = _routeNeedsCloudBinding(activeSource);
     final total = activeSource.episodes.length;
-    final indexedEpisodes = List<({int originalIndex, PlayEpisode ep})>.generate(
-      total,
-      (i) => (originalIndex: i, ep: activeSource.episodes[i]),
-    );
-    final ordered =
-        _reversedOrder ? indexedEpisodes.reversed.toList() : indexedEpisodes;
-
-    // Paginate into 20-episode ranges when > 24 episodes
-    final useChunks = ordered.length > 24;
-    final chunkCount = useChunks ? (ordered.length / _pageChunkSize).ceil() : 1;
+    final routeLabels = EpisodeRouteLabels(activeSource);
+    final useChunks = total > 24;
+    final chunkCount = useChunks ? (total / _pageChunkSize).ceil() : 1;
     final safeChunk = _selectedChunkIndex.clamp(0, chunkCount - 1);
-    final visible = useChunks
-        ? ordered.sublist(
-            safeChunk * _pageChunkSize,
-            ((safeChunk + 1) * _pageChunkSize).clamp(0, ordered.length),
-          )
-        : ordered;
+    final start = safeChunk * _pageChunkSize;
+    final visibleCount =
+        useChunks ? (total - start).clamp(0, _pageChunkSize) : total;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1013,7 +1042,7 @@ class _DetailPageState extends State<DetailPage> {
                   CupoFocusPill(
                     key: ValueKey('detail_chunk_$c'),
                     label:
-                        '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, ordered.length)}',
+                        '${c * _pageChunkSize + 1}-${((c + 1) * _pageChunkSize).clamp(1, total)}',
                     selected: c == safeChunk,
                     autoSelectOnFocus: true,
                     fontSize: 12,
@@ -1036,40 +1065,27 @@ class _DetailPageState extends State<DetailPage> {
         const SizedBox(height: 14),
         Builder(
           builder: (_) {
-            const fullDisplayMaxLen = 160;
-            final routeLabels = [
-              for (var i = 0; i < activeSource.episodes.length; i++)
-                DetailPage.formatEpisodeChipLabel(
-                  activeSource.episodes[i],
-                  source: activeSource,
-                  index: i,
-                  maxLen: fullDisplayMaxLen,
-                ),
-            ];
-            final hasLongNames = EpisodePickerHelper.hasLongTitles(routeLabels);
-            final visibleLabels = [
-              for (final e in visible) routeLabels[e.originalIndex],
-            ];
-
             return EpisodeAdaptiveCollection(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
-              itemCount: visible.length,
-              isLongTitleMode: hasLongNames,
+              itemCount: visibleCount,
+              isLongTitleMode: routeLabels.hasLongNames,
               itemBuilder: (_, idx, layout) {
-                final entry = visible[idx];
+                final originalIndex =
+                    routeLabels.originalIndex(start + idx, _reversedOrder);
                 final isResumedEp = _history != null &&
                     _history!.routeIndex == _selectedRouteIndex &&
-                    _history!.episodeIndex == entry.originalIndex;
-                final fullName = EpisodePickerHelper.fullTitle(entry.ep);
-                final displayLabel = visibleLabels[idx];
+                    _history!.episodeIndex == originalIndex;
+                final fullName = EpisodePickerHelper.fullTitle(
+                    activeSource.episodes[originalIndex]);
+                final displayLabel = routeLabels.labels[originalIndex];
 
                 return EpisodeInteractiveTile(
-                  key: ValueKey('detail_episode_tile_${entry.originalIndex}'),
+                  key: ValueKey('detail_episode_tile_$originalIndex'),
                   fullTitle: fullName,
                   onTap: () => _openPlayer(
                     routeIndex: _selectedRouteIndex,
-                    episodeIndex: entry.originalIndex,
+                    episodeIndex: originalIndex,
                     positionMs: isResumedEp ? _history!.positionMs : 0,
                   ),
                   builder: (_, focused, hovered) => AnimatedContainer(

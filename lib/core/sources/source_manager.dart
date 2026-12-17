@@ -23,6 +23,14 @@ import 'pan_site_engine.dart';
 import 'pinyin_suggest_service.dart';
 import 'subscription_loader.dart';
 
+typedef _CatalogSnapshot = ({
+  String url,
+  MultiRepoConfig? manifest,
+  String activeKey,
+  List<SiteConfig> sites,
+  List<LiveSourceConfig> lives,
+});
+
 /// Unified application controller (`ChangeNotifier`) coordinating subscriptions,
 /// instant 0.1s Stale-While-Revalidate home snapshots, category paging, detail
 /// loading with automatic cloud share expansion, live TV playlists, and
@@ -84,6 +92,14 @@ class SourceManager extends ChangeNotifier {
   List<LiveSourceConfig> _liveSources = const [];
   MultiRepoConfig? _multiRepoConfig;
   bool _isSwitchingRepo = false;
+  int _operation = 0;
+  int _homeRequest = 0;
+  int _catalogRevision = 0;
+  int get catalogRevision => _catalogRevision;
+  int get selectionRevision => _operation;
+  String get activeSourceId => activeSite?.sourceId ?? '';
+  String _subscriptionUrl = '';
+  final _inspections = <String, StoreHouseInspectionResult>{};
   int _liveSourcesRevision = 0;
   String _lastImportedLiveUrl = '';
   String _activeSiteKey = '';
@@ -100,7 +116,7 @@ class SourceManager extends ChangeNotifier {
   PinyinSuggestService get pinyinSuggest => _pinyinSuggest;
   UpdateService get updateService => _updateService;
 
-  List<SiteConfig> get sites => List<SiteConfig>.unmodifiable(_sites);
+  List<SiteConfig> get sites => _sites;
 
   /// Built-in Douban Discovery virtual site pinned #1 followed by all playable sites.
   List<SiteConfig> get allBrowsableSites => List<SiteConfig>.unmodifiable([
@@ -108,15 +124,13 @@ class SourceManager extends ChangeNotifier {
         ..._sites,
       ]);
 
-  List<LiveSourceConfig> get liveSources =>
-      List<LiveSourceConfig>.unmodifiable(_liveSources);
+  List<LiveSourceConfig> get liveSources => _liveSources;
   MultiRepoConfig? get multiRepoConfig => _multiRepoConfig;
   bool get isMultiRepo => _multiRepoConfig?.isMultiRepo ?? false;
   bool get isSwitchingRepo => _isSwitchingRepo;
   List<StoreHouseItem> get storeHouses =>
-      List<StoreHouseItem>.unmodifiable(_multiRepoConfig?.storeHouses ?? const []);
-  List<RepoRouteItem> get repoRoutes =>
-      List<RepoRouteItem>.unmodifiable(_multiRepoConfig?.routes ?? const []);
+      _multiRepoConfig?.storeHouses ?? const [];
+  List<RepoRouteItem> get repoRoutes => _multiRepoConfig?.routes ?? const [];
   String get activeRepoDisplayName => _multiRepoConfig?.displayLabel ?? '';
   int get liveSourcesRevision => _liveSourcesRevision;
   String get lastImportedLiveUrl => _lastImportedLiveUrl;
@@ -172,6 +186,8 @@ class SourceManager extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _operation++;
+    _homeRequest++;
     unawaited(_catvodJsEngine.dispose());
     super.dispose();
   }
@@ -182,23 +198,26 @@ class SourceManager extends ChangeNotifier {
     if (!storage.isInitialized) {
       await storage.init();
     }
-    _sites = _sortSitesByOrder(
+    _sites = List.unmodifiable(_sortSitesByOrder(
       storage
           .getSites()
           .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
           .toList(),
-    );
-    _liveSources = storage.getLiveSources();
-    _multiRepoConfig = storage.getMultiRepoConfig();
+    ));
+    _liveSources = List.unmodifiable(storage.getLiveSources());
+    _subscriptionUrl = storage.subscriptionUrl;
+    _multiRepoConfig = _freezeManifest(storage.getMultiRepoConfig());
     _activeSiteKey = storage.activeSiteKey;
     if (_activeSiteKey.isEmpty) {
       _activeSiteKey = DoubanDiscoveryEngine.siteKey;
     }
 
+    _written = _snapshot;
+    final request = _homeRequest;
     final current = activeSite;
     if (current != null) {
-      final cached = await storage.readHomeSnapshot(current.key);
-      if (cached != null && !cached.isEmpty) {
+      final cached = await _cachedHome(current);
+      if (request == _homeRequest && cached != null && !cached.isEmpty) {
         _homeData = cached;
       }
     }
@@ -207,374 +226,284 @@ class SourceManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Imports a remote subscription / TVBox multi-repo (`urls` / `storeHouse`) /
-  /// CatVodNode `*.js.md5` / single `.js` / CMS / Pan HTML URL, persists sites,
-  /// live sources, and multi-repo metadata, and activates the first playable
-  /// imported site immediately.
-  Future<SubscriptionImportResult> importSubscription(String url) async {
-    final result = await _subscriptionLoader.loadFromUrl(url);
-    await _applyImportResult(
-      result,
-      subscriptionUrl: url,
-      activateFirstSite: true,
-      updateMultiRepo: true,
-    );
-    return result;
+  static MultiRepoConfig? _freezeManifest(MultiRepoConfig? config) {
+    if (config == null || !config.isMultiRepo) return null;
+    return config.copyWith(
+        storeHouses: List.unmodifiable(config.storeHouses),
+        routes: List.unmodifiable(config.routes));
   }
 
-  /// Re-fetches the currently persisted subscription URL (e.g. on manual refresh).
-  /// For multi-repo subscriptions, re-fetches the outer manifest while preserving
-  /// the currently selected warehouse & route (matched by URL or name).
-  Future<SubscriptionImportResult?> refreshSubscription() async {
-    final currentMulti = _multiRepoConfig;
-    final url = (currentMulti != null && currentMulti.rootUrl.trim().isNotEmpty)
-        ? currentMulti.rootUrl.trim()
-        : storage.subscriptionUrl.trim();
-    if (url.isEmpty) return null;
-
-    final result = await _subscriptionLoader.loadFromUrl(
-      url,
-      preferredStoreHouseUrl: currentMulti?.activeStoreHouseUrl,
-      preferredStoreHouseName: currentMulti?.activeStoreHouseName,
-      preferredRouteUrl: currentMulti?.activeRouteUrl,
-      preferredRouteName: currentMulti?.activeRouteName,
-    );
-    final keepCurrentSite = _activeSiteKey.isNotEmpty &&
-        !DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
-        result.sites.any((s) => s.key == _activeSiteKey);
-    await _applyImportResult(
-      result,
-      subscriptionUrl: url,
-      activateFirstSite: !keepCurrentSite,
-      updateMultiRepo: true,
-    );
-    return result;
-  }
-
-  /// Inspects a warehouse entry in a 2-level `storeHouse` multi-repo so the UI
-  /// can expand and display its `urls` route list before switching.
-  Future<StoreHouseInspectionResult> inspectStoreHouse(
-    int storeHouseIndex,
-  ) async {
-    final current = _multiRepoConfig;
-    if (current == null ||
-        storeHouseIndex < 0 ||
-        storeHouseIndex >= current.storeHouses.length) {
-      throw RangeError('无效的仓库索引: $storeHouseIndex');
+  int _beginSelection({bool busy = false}) {
+    final id = ++_operation;
+    if (_isSwitchingRepo != busy) {
+      _isSwitchingRepo = busy;
+      if (busy) notifyListeners();
     }
-    return _subscriptionLoader.inspectStoreHouse(
-      current.storeHouses[storeHouseIndex],
-    );
+    return id;
   }
 
-  /// Switches the active warehouse in a 2-level `storeHouse` multi-repo.
-  /// Expands the warehouse's `urls` (if present) and loads the first playable
-  /// route (or [preferredRouteIndex]), safely cleaning up stale
-  /// `CatPawBundleHost` processes and never losing the multi-repo list on failure.
+  static const _obsolete = SubscriptionImportResult(warnings: ['已切换到其他选择']);
+
+  Future<SubscriptionImportResult> _select(
+    Future<SubscriptionImportResult> Function() load, {
+    String? url,
+    bool refresh = false,
+    int? operation,
+  }) async {
+    final id = operation ?? _beginSelection(busy: true);
+    try {
+      final result = await load();
+      if (id != _operation) return _obsolete;
+      if (!result.usable &&
+          (refresh || url == null || result.multiRepo?.isMultiRepo != true)) {
+        return result;
+      }
+      final keep = refresh && result.sites.any((s) => s.key == _activeSiteKey);
+      _isSwitchingRepo = false;
+      await _applyImportResult(result,
+          subscriptionUrl: url,
+          activateFirstSite: !keep,
+          updateMultiRepo: true,
+          scheduleHome: true);
+      return id == _operation ? result : _obsolete;
+    } catch (_) {
+      if (id != _operation) return _obsolete;
+      rethrow;
+    } finally {
+      if (id == _operation && _isSwitchingRepo) {
+        _isSwitchingRepo = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<SubscriptionImportResult> importSubscription(String url) =>
+      _select(() => _subscriptionLoader.loadFromUrl(url),
+          url: HttpClient.normalizeUrl(url));
+
+  Future<SubscriptionImportResult> importSubscriptionText(String rawText,
+          {String? baseUrl}) =>
+      _select(() => _subscriptionLoader.loadFromText(rawText, baseUrl: baseUrl),
+          url: HttpClient.normalizeUrl(baseUrl ?? ''));
+
+  Future<SubscriptionImportResult?> refreshSubscription() async {
+    final current = _multiRepoConfig;
+    final url = current?.rootUrl ?? _subscriptionUrl;
+    if (url.isEmpty) return null;
+    _inspections.clear();
+    return _select(
+        () => _subscriptionLoader.loadFromUrl(
+              url,
+              preferredStoreHouseUrl: current?.activeStoreHouseUrl,
+              preferredStoreHouseName: current?.activeStoreHouseName,
+              preferredRouteUrl: current?.activeRouteUrl,
+              preferredRouteName: current?.activeRouteName,
+            ),
+        url: url,
+        refresh: true);
+  }
+
+  Future<StoreHouseInspectionResult> inspectStoreHouse(
+      int storeHouseIndex) async {
+    final current = _multiRepoConfig;
+    if (current == null) throw RangeError('无效的仓库索引: $storeHouseIndex');
+    final sh = current.storeHouses[storeHouseIndex];
+    final cached = _inspections[sh.url];
+    if (cached != null) return cached;
+    final id = _operation;
+    final inspected = await _subscriptionLoader.inspectStoreHouse(sh);
+    if (id == _operation &&
+        identical(current, _multiRepoConfig) &&
+        (inspected.hasRoutes || inspected.directResult?.usable == true)) {
+      _inspections[sh.url] = inspected;
+    }
+    return inspected;
+  }
+
+  // Keep the intent alive even when the dialog closes during inspection.
+  Future<StoreHouseInspectionResult> openStoreHouse(int index) async {
+    final sh = _multiRepoConfig!.storeHouses[index];
+    final id = _beginSelection(busy: true);
+    try {
+      final inspected = await inspectStoreHouse(index);
+      if (id != _operation) {
+        return StoreHouseInspectionResult(
+            storeHouse: sh, directResult: _obsolete);
+      }
+      if (inspected.hasRoutes) return inspected;
+      final result = await _select(
+          () async => _warehouseResult(
+              index,
+              inspected.directResult ??
+                  const SubscriptionImportResult(warnings: ['该仓库未包含有效站源'])),
+          operation: id);
+      return StoreHouseInspectionResult(storeHouse: sh, directResult: result);
+    } catch (_) {
+      if (id == _operation) rethrow;
+      return StoreHouseInspectionResult(storeHouse: sh, directResult: _obsolete);
+    } finally {
+      if (id == _operation && _isSwitchingRepo) {
+        _isSwitchingRepo = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  SubscriptionImportResult _warehouseResult(
+      int index, SubscriptionImportResult result) {
+    final current = _multiRepoConfig!;
+    final sh = current.storeHouses[index];
+    return result.withSelection(result.usable
+        ? current.copyWith(
+            activeStoreHouseIndex: index,
+            activeStoreHouseName: sh.name,
+            activeStoreHouseUrl: sh.url,
+            routes: const [],
+            activeRouteIndex: -1,
+            activeRouteName: '',
+            activeRouteUrl: '',
+          )
+        : current);
+  }
+
   Future<SubscriptionImportResult> switchStoreHouse(
     int storeHouseIndex, {
     int? preferredRouteIndex,
-  }) async {
-    final current = _multiRepoConfig;
-    if (current == null ||
-        storeHouseIndex < 0 ||
-        storeHouseIndex >= current.storeHouses.length) {
-      throw RangeError('无效的仓库索引: $storeHouseIndex');
-    }
-
-    _isSwitchingRepo = true;
-    notifyListeners();
-    try {
-      final sh = current.storeHouses[storeHouseIndex];
-      final inspected = await _subscriptionLoader.inspectStoreHouse(sh);
-
-      if (inspected.hasRoutes) {
+  }) =>
+      _select(() async {
+        final id = _operation;
+        final inspected = await inspectStoreHouse(storeHouseIndex);
+        if (id != _operation) return _obsolete;
         final routes = inspected.routes;
-        final candidateIndices = (preferredRouteIndex != null &&
-                preferredRouteIndex >= 0 &&
-                preferredRouteIndex < routes.length)
-            ? <int>[preferredRouteIndex]
-            : List<int>.generate(routes.length, (i) => i);
-
+        if (routes.isEmpty) {
+          return _warehouseResult(
+              storeHouseIndex,
+              inspected.directResult ??
+                  const SubscriptionImportResult(warnings: ['该仓库未包含有效站源']));
+        }
         final warnings = <String>[];
-        var fallbackIdx = candidateIndices.first;
-        var fallbackSkippedJar = 0;
-
-        for (final idx in candidateIndices) {
-          final route = routes[idx];
+        var skipped = 0;
+        var skippedPython = 0;
+        if (preferredRouteIndex != null) {
+          RangeError.checkValidIndex(preferredRouteIndex, routes);
+        }
+        final indices = preferredRouteIndex == null
+            ? Iterable<int>.generate(routes.length)
+            : [preferredRouteIndex];
+        for (final index in indices) {
+          final route = routes[index];
           try {
-            final loaded = await _subscriptionLoader.loadFromUrl(route.url);
-            if (loaded.sites.isNotEmpty || loaded.lives.isNotEmpty) {
-              final nextMulti = current.copyWith(
-                activeStoreHouseIndex: storeHouseIndex,
-                activeStoreHouseName: sh.name,
-                activeStoreHouseUrl: sh.url,
-                routes: routes,
-                activeRouteIndex: idx,
-                activeRouteName: route.name,
-                activeRouteUrl: route.url,
-              );
-              final applied = SubscriptionImportResult(
-                sites: loaded.sites,
-                lives: loaded.lives,
-                skippedJarCount: loaded.skippedJarCount,
-                warnings: [...warnings, ...loaded.warnings],
-                multiRepo: nextMulti,
-              );
-              await _applyImportResult(
-                applied,
-                activateFirstSite: true,
-                updateMultiRepo: true,
-              );
-              return applied;
+            final result =
+                await _loadRoute(route, index, routes, storeHouseIndex);
+            if (id != _operation) return _obsolete;
+            if (result.usable) {
+              return result.withSelection(result.multiRepo,
+                  messages: [...warnings, ...result.warnings],
+                  skippedPython: skippedPython + result.skippedPythonCount);
             }
-            if (loaded.skippedJarCount > 0) {
-              fallbackIdx = idx;
-              fallbackSkippedJar = loaded.skippedJarCount;
-              warnings.add(
-                '线路「${route.name}」仅含 ${loaded.skippedJarCount} 个安卓 .jar 源',
-              );
-            } else {
-              warnings.add('线路「${route.name}」未包含可用的跨平台站源');
-            }
-          } catch (e) {
+            skipped += result.skippedJarCount;
+            skippedPython += result.skippedPythonCount;
+            warnings.addAll(result.warnings);
+          } on Exception catch (e) {
+            if (id != _operation) return _obsolete;
             warnings.add(
-              '线路「${route.name}」加载失败：${HttpClient.redactCredentialsInText('$e')}',
-            );
+                '线路「${route.name}」加载失败：${HttpClient.redactCredentialsInText('$e')}');
           }
         }
-
-        // Preserve warehouse & expanded routes so user can pick another line.
-        final preserved = current.copyWith(
-          activeStoreHouseIndex: storeHouseIndex,
-          activeStoreHouseName: sh.name,
-          activeStoreHouseUrl: sh.url,
-          routes: routes,
-          activeRouteIndex: fallbackIdx,
-          activeRouteName: routes[fallbackIdx].name,
-          activeRouteUrl: routes[fallbackIdx].url,
-        );
-        _multiRepoConfig = preserved;
-        await storage.saveMultiRepoConfig(preserved);
-        notifyListeners();
         return SubscriptionImportResult(
-          skippedJarCount: fallbackSkippedJar,
-          multiRepo: preserved,
-          warnings: [
-            if (fallbackSkippedJar > 0) SubscriptionLoader.kAndroidJarOnlyMessage,
-            ...warnings,
-          ],
-        );
-      }
+            warnings: warnings,
+            skippedJarCount: skipped,
+            skippedPythonCount: skippedPython,
+            multiRepo: _multiRepoConfig);
+      });
 
-      final direct = inspected.directResult ??
-          const SubscriptionImportResult(warnings: ['该仓库未包含有效站源']);
-      final nextMulti = current.copyWith(
-        activeStoreHouseIndex: storeHouseIndex,
-        activeStoreHouseName: sh.name,
-        activeStoreHouseUrl: sh.url,
-        routes: const [],
-        activeRouteIndex: -1,
-        activeRouteName: '',
-        activeRouteUrl: '',
-      );
-      if (direct.sites.isNotEmpty || direct.lives.isNotEmpty) {
-        final applied = SubscriptionImportResult(
-          sites: direct.sites,
-          lives: direct.lives,
-          skippedJarCount: direct.skippedJarCount,
-          warnings: direct.warnings,
-          multiRepo: nextMulti,
-        );
-        await _applyImportResult(
-          applied,
-          activateFirstSite: true,
-          updateMultiRepo: true,
-        );
-        return applied;
-      }
-
-      final jarWarnings = <String>[
-        if (direct.isAndroidJarOnly &&
-            !direct.warnings.contains(SubscriptionLoader.kAndroidJarOnlyMessage))
-          SubscriptionLoader.kAndroidJarOnlyMessage,
-        ...direct.warnings,
-      ];
-      return SubscriptionImportResult(
-        skippedJarCount: direct.skippedJarCount,
-        multiRepo: _multiRepoConfig,
-        warnings: jarWarnings,
-      );
-    } finally {
-      _isSwitchingRepo = false;
-      notifyListeners();
-    }
+  Future<SubscriptionImportResult> _loadRoute(RepoRouteItem route, int index,
+      List<RepoRouteItem> routes, int warehouse) async {
+    final current = _multiRepoConfig!;
+    final sh = warehouse >= 0 ? current.storeHouses[warehouse] : null;
+    final loaded = await _subscriptionLoader.loadFromUrl(route.url,
+        depth: sh == null ? 1 : 2);
+    if (!loaded.usable) return loaded.withSelection(current);
+    return loaded.withSelection(current.copyWith(
+      activeStoreHouseIndex: warehouse,
+      activeStoreHouseName: sh?.name ?? '',
+      activeStoreHouseUrl: sh?.url ?? '',
+      routes: routes,
+      activeRouteIndex: index,
+      activeRouteName: route.name,
+      activeRouteUrl: route.url,
+    ));
   }
 
-  /// Switches to a specific [RepoRouteItem] within the active multi-repo
-  /// subscription. Runs the full subscription pipeline (`sites` JSON, `.js`
-  /// spiders, `index.js.md5` bundles, `lives`, pan sites), cleanly disposes
-  /// unused `CatPawBundleHost` processes, and keeps the multi-repo list intact
-  /// with a clear Chinese hint when the selected route is Android `.jar`-only.
   Future<SubscriptionImportResult> switchRepoRoute(
     RepoRouteItem route, {
     int? routeIndex,
     StoreHouseItem? storeHouse,
     int? storeHouseIndex,
     List<RepoRouteItem>? routesOverride,
-  }) async {
-    final current = _multiRepoConfig;
-    if (current == null) {
-      throw StateError('当前不是多仓订阅，无法切换线路');
-    }
-
-    _isSwitchingRepo = true;
-    notifyListeners();
-    try {
-      final loaded = await _subscriptionLoader.loadFromUrl(route.url);
-      final targetRoutes = routesOverride ?? current.routes;
-      final resolvedRouteIdx = (routeIndex != null &&
-              routeIndex >= 0 &&
-              routeIndex < targetRoutes.length)
-          ? routeIndex
-          : targetRoutes.indexWhere((r) => r.url == route.url);
-
-      final resolvedStoreHouseIdx = storeHouseIndex ??
-          (storeHouse != null
-              ? current.storeHouses.indexWhere((s) => s.url == storeHouse.url)
-              : current.activeStoreHouseIndex);
-      final resolvedStoreHouseName = storeHouse?.name ??
-          (route.storeHouseName.isNotEmpty
-              ? route.storeHouseName
-              : current.activeStoreHouseName);
-      final resolvedStoreHouseUrl =
-          storeHouse?.url ?? current.activeStoreHouseUrl;
-
-      if (loaded.sites.isEmpty && loaded.lives.isEmpty) {
-        final warnings = <String>[
-          if (loaded.isAndroidJarOnly &&
-              !loaded.warnings.contains(SubscriptionLoader.kAndroidJarOnlyMessage))
-            SubscriptionLoader.kAndroidJarOnlyMessage,
-          ...loaded.warnings,
-        ];
-        if (warnings.isEmpty) {
-          warnings.add('线路「${route.name}」未包含可用的跨平台站源');
+  }) =>
+      _select(() {
+        final current = _multiRepoConfig;
+        if (current == null) throw StateError('当前不是多仓订阅，无法切换线路');
+        final routes = routesOverride ?? current.routes;
+        final index = routeIndex != null &&
+                routeIndex >= 0 &&
+                routes.elementAtOrNull(routeIndex)?.url == route.url
+            ? routeIndex
+            : routes.indexWhere((r) => r.url == route.url);
+        if (index < 0) throw StateError('线路清单已变更，请重新选择');
+        final warehouse = storeHouse == null
+            ? storeHouseIndex ?? current.activeStoreHouseIndex
+            : current.storeHouses.indexWhere((s) => s.url == storeHouse.url);
+        if (storeHouse != null && warehouse < 0) {
+          throw StateError('仓库清单已变更，请重新选择');
         }
-        return SubscriptionImportResult(
-          skippedJarCount: loaded.skippedJarCount,
-          multiRepo: _multiRepoConfig,
-          warnings: warnings,
-        );
-      }
+        return _loadRoute(route, index, routes, warehouse);
+      });
 
-      final nextMulti = current.copyWith(
-        storeHouses: current.storeHouses,
-        activeStoreHouseIndex: resolvedStoreHouseIdx,
-        activeStoreHouseName: resolvedStoreHouseName,
-        activeStoreHouseUrl: resolvedStoreHouseUrl,
-        routes: targetRoutes,
-        activeRouteIndex: resolvedRouteIdx,
-        activeRouteName: route.name,
-        activeRouteUrl: route.url,
-      );
-      final applied = SubscriptionImportResult(
-        sites: loaded.sites,
-        lives: loaded.lives,
-        skippedJarCount: loaded.skippedJarCount,
-        warnings: loaded.warnings,
-        multiRepo: nextMulti,
-      );
-      await _applyImportResult(
-        applied,
-        activateFirstSite: true,
-        updateMultiRepo: true,
-      );
-      return applied;
-    } finally {
-      _isSwitchingRepo = false;
-      notifyListeners();
-    }
-  }
-
-  /// Imports from raw JSON subscription text directly (supporting both single-repo
-  /// and `urls` / `storeHouse` multi-repo JSON) and activates the first imported site.
-  Future<SubscriptionImportResult> importSubscriptionText(
-    String rawText, {
-    String? baseUrl,
-  }) async {
-    final result =
-        await _subscriptionLoader.loadFromText(rawText, baseUrl: baseUrl);
-    await _applyImportResult(
-      result,
-      subscriptionUrl: baseUrl,
-      activateFirstSite: true,
-      updateMultiRepo: true,
-    );
-    return result;
-  }
-
-  /// Applies a pre-parsed [SubscriptionImportResult] cleanly without clearing
-  /// existing local sites if [result.sites] is empty.
   Future<void> applySubscriptionResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
     bool activateFirstSite = false,
     bool updateMultiRepo = false,
-  }) =>
-      _applyImportResult(
-        result,
+  }) {
+    _beginSelection();
+    return _applyImportResult(result,
         subscriptionUrl: subscriptionUrl,
         activateFirstSite: activateFirstSite,
-        updateMultiRepo: updateMultiRepo,
-      );
+        updateMultiRepo: updateMultiRepo);
+  }
 
-  /// Merges updated built-in sites/lives during app upgrades while preserving
-  /// the user's current `activeSiteKey` and any custom sites/lives.
   Future<void> applyMergedBuiltinSubscription({
     required List<SiteConfig> sites,
     List<LiveSourceConfig>? lives,
     String? subscriptionUrl,
-  }) async {
-    if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
-      await storage.setSubscriptionUrl(subscriptionUrl.trim());
-    }
-    if (sites.isNotEmpty) {
-      _sites = _sortSitesByOrder(
-        sites
-            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-            .toList(),
-      );
-      await _catvodJsEngine.stopUnusedCatPawBundles(
-        keepBundleUrls: _extractCatPawBundleUrls(_sites),
-      );
-      await storage.saveSites(_sites);
-    }
-    if (lives != null && lives.isNotEmpty) {
-      _liveSources = lives;
-      _liveSourcesRevision++;
-      await storage.saveLiveSources(_liveSources);
-    }
-    notifyListeners();
-  }
+  }) =>
+      _applyImportResult(
+          SubscriptionImportResult(sites: sites, lives: lives ?? const []),
+          subscriptionUrl: subscriptionUrl,
+          builtin: true);
 
   /// Adds or replaces a single custom site manually.
   Future<void> addCustomSite(SiteConfig site) async {
+    if (_sites.isNotEmpty && mapEquals(_sites.first.toJson(), site.toJson())) {
+      return;
+    }
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == site.key);
     updated.insert(0, site);
-    _sites = updated;
-    await _catvodJsEngine.stopUnusedCatPawBundles(
-      keepBundleUrls: _extractCatPawBundleUrls(_sites),
-    );
-    await storage.saveSites(_sites);
-    if (_activeSiteKey.isEmpty ||
-        DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey)) {
+    _beginSelection();
+    final old = activeSourceId;
+    _sites = List.unmodifiable(updated);
+    _catalogRevision++;
+    if (DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) ||
+        _activeSiteKey.isEmpty) {
       _activeSiteKey = site.key;
-      await storage.setActiveSiteKey(_activeSiteKey);
-      _homeData = const HomePageData();
-      _homeError = '';
     }
-    notifyListeners();
+    if (old != activeSourceId) _resetHome();
+    await _publish(
+        cleanup: _catvodJsEngine.stopUnusedCatPawBundles(
+            keepBundleUrls: _extractCatPawBundleUrls(_sites)));
   }
 
   Future<void> addCustomLiveSource(LiveSourceConfig source) async {
@@ -589,11 +518,8 @@ class SourceManager extends ChangeNotifier {
     } else {
       updated.add(normalized);
     }
-    _liveSources = updated;
     _lastImportedLiveUrl = normalized.url;
-    _liveSourcesRevision++;
-    await storage.saveLiveSources(_liveSources);
-    notifyListeners();
+    if (_replaceLives(updated)) await _publish();
   }
 
   /// Fetches and validates a remote M3U / TXT live playlist [url] BEFORE
@@ -714,35 +640,28 @@ class SourceManager extends ChangeNotifier {
   Future<void> removeSite(String siteKey) async {
     final updated = List<SiteConfig>.from(_sites)
       ..removeWhere((s) => s.key == siteKey);
-    _sites = updated;
-    await _catvodJsEngine.stopUnusedCatPawBundles(
-      keepBundleUrls: _extractCatPawBundleUrls(_sites),
-    );
-    await storage.saveSites(_sites);
+    if (updated.length == _sites.length) return;
+    _beginSelection();
+    _sites = List.unmodifiable(updated);
+    _catalogRevision++;
     if (_activeSiteKey == siteKey) {
-      _activeSiteKey = _sites.isNotEmpty ? _sites.first.key : '';
-      await storage.setActiveSiteKey(_activeSiteKey);
-      _homeData = _activeSiteKey.isNotEmpty
-          ? (await storage.readHomeSnapshot(_activeSiteKey) ??
-              const HomePageData())
-          : const HomePageData();
+      _activeSiteKey =
+          _sites.isNotEmpty ? _sites.first.key : DoubanDiscoveryEngine.siteKey;
+      _resetHome();
     }
-    notifyListeners();
+    await _publish(
+        cleanup: _catvodJsEngine.stopUnusedCatPawBundles(
+            keepBundleUrls: _extractCatPawBundleUrls(_sites)));
   }
 
   Future<void> removeLiveSource(String url) async {
     final updated = List<LiveSourceConfig>.from(_liveSources)
       ..removeWhere((l) => l.url == url);
-    _liveSources = updated;
-    if (_lastImportedLiveUrl == url) {
-      _lastImportedLiveUrl = '';
-    }
-    _liveSourcesRevision++;
-    await storage.saveLiveSources(_liveSources);
+    if (!_replaceLives(updated)) return;
+    await _publish();
     if (StorageService.isLocalLiveSourceUrl(url)) {
       await storage.deleteLocalLivePlaylist(url);
     }
-    notifyListeners();
   }
 
   /// Suggests Chinese movie/TV titles for Pinyin-initial queries (e.g. `QYN`),
@@ -789,43 +708,54 @@ class SourceManager extends ChangeNotifier {
 
   Future<void> setActiveSite(String siteKey, {bool refreshHome = true}) async {
     if (siteKey == _activeSiteKey && !_homeData.isEmpty && !refreshHome) return;
+    _beginSelection();
     _activeSiteKey = siteKey;
-    await storage.setActiveSiteKey(siteKey);
-
-    final cached = await storage.readHomeSnapshot(siteKey);
-    _homeData = cached ?? const HomePageData();
-    _homeError = '';
-    notifyListeners();
-
-    if (refreshHome) {
-      await loadHome(forceRefresh: true);
-    }
-  }
-
-  /// Stale-While-Revalidate home loader: immediately surfaces cached snapshot,
-  /// then asynchronously fetches fresh catalog data and updates the snapshot.
-  Future<HomePageData> loadHome({bool forceRefresh = false}) async {
-    final site = activeSite;
-    if (site == null) {
-      _homeData = const HomePageData();
-      _homeError = '';
-      notifyListeners();
-      return _homeData;
-    }
-
-    if (!forceRefresh && _homeData.isEmpty) {
-      final cached = await storage.readHomeSnapshot(site.key);
-      if (cached != null && !cached.isEmpty) {
-        _homeData = cached;
+    _resetHome();
+    final request = _homeRequest;
+    final site = activeSite!;
+    final persisted = _publish();
+    final cached = await _cachedHome(site);
+    if (request == _homeRequest && site.sourceId == activeSourceId) {
+      if (cached != null) _homeData = cached;
+      if (refreshHome) {
+        await loadHome(forceRefresh: true);
+      } else if (cached != null) {
         notifyListeners();
       }
     }
+    await persisted;
+  }
 
+  void _resetHome() {
+    _homeRequest++;
+    _isLoadingHome = false;
+    _homeData = const HomePageData();
+    _homeError = '';
+  }
+
+  String? _owner(SiteConfig site) =>
+      DoubanDiscoveryEngine.isDoubanSiteKey(site.key) ? null : site.sourceId;
+
+  Future<HomePageData?> _cachedHome(SiteConfig site) =>
+      storage.readHomeSnapshot(site.key, sourceId: _owner(site));
+
+  Future<HomePageData> loadHome({bool forceRefresh = false}) async {
+    final site = activeSite!;
+    final request = ++_homeRequest;
+    final source = site.sourceId;
+    bool current() => request == _homeRequest && source == activeSourceId;
     _isLoadingHome = true;
     _homeError = '';
     notifyListeners();
-
     try {
+      if (!forceRefresh && _homeData.isEmpty) {
+        final cached = await _cachedHome(site);
+        if (!current()) return _homeData;
+        if (cached != null && !cached.isEmpty) {
+          _homeData = cached;
+          notifyListeners();
+        }
+      }
       final HomePageData fresh;
       if (DoubanDiscoveryEngine.isDoubanSiteKey(site.key)) {
         fresh = await _doubanDiscovery.fetchHome();
@@ -836,17 +766,23 @@ class SourceManager extends ChangeNotifier {
       } else {
         fresh = await _cmsEngine.fetchHome(site);
       }
-      if (!fresh.isEmpty) {
+      if (current() && !fresh.isEmpty) {
         _homeData = fresh;
-        await storage.writeHomeSnapshot(site.key, fresh);
+        await storage.writeHomeSnapshot(site.key, fresh,
+            sourceId: _owner(site));
       }
       return _homeData;
     } catch (e) {
-      _homeError = '加载站源「${site.name}」首页失败: $e';
+      if (current()) {
+        _homeError =
+            '加载站源「${site.name}」首页失败: ${HttpClient.redactCredentialsInText('$e')}';
+      }
       return _homeData;
     } finally {
-      _isLoadingHome = false;
-      notifyListeners();
+      if (current()) {
+        _isLoadingHome = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -1461,17 +1397,15 @@ class SourceManager extends ChangeNotifier {
   }
 
   Future<void> clearSubscription() async {
+    _beginSelection();
+    if (_sites.isNotEmpty) _catalogRevision++;
     _sites = const [];
     _multiRepoConfig = null;
+    _inspections.clear();
+    _subscriptionUrl = '';
     _activeSiteKey = DoubanDiscoveryEngine.siteKey;
-    _homeData = const HomePageData();
-    _homeError = '';
-    await storage.setSubscriptionUrl('');
-    await storage.saveMultiRepoConfig(null);
-    await storage.saveSites(_sites);
-    await storage.setActiveSiteKey(_activeSiteKey);
-    await _catvodJsEngine.clearCache();
-    notifyListeners();
+    _resetHome();
+    await _publish(cleanup: _catvodJsEngine.clearCache());
   }
 
   static Set<String> _extractCatPawBundleUrls(Iterable<SiteConfig> sites) {
@@ -1485,68 +1419,131 @@ class SourceManager extends ChangeNotifier {
     return out;
   }
 
+  _CatalogSnapshot get _snapshot => (
+        url: _subscriptionUrl,
+        manifest: _multiRepoConfig,
+        sites: _sites,
+        lives: _liveSources,
+        activeKey: _activeSiteKey
+      );
+  _CatalogSnapshot? _written, _pending;
+  Future<void>? _writing;
+
+  Future<void> _drainWrites() async {
+    try {
+      while (_pending != null) {
+        final next = _pending!;
+        _pending = null;
+        final last = _written;
+        await Future.wait([
+          if (last?.url != next.url) storage.setSubscriptionUrl(next.url),
+          if (last?.manifest != next.manifest)
+            storage.saveMultiRepoConfig(next.manifest),
+          if (last?.sites != next.sites) storage.saveSites(next.sites),
+          if (last?.lives != next.lives) storage.saveLiveSources(next.lives),
+          if (last?.activeKey != next.activeKey)
+            storage.setActiveSiteKey(next.activeKey),
+        ]);
+        _written = next;
+      }
+    } finally {
+      _writing = null;
+    }
+  }
+
+  Future<void> _publish(
+      {Future<void>? cleanup, bool scheduleHome = false}) async {
+    _pending = _snapshot;
+    final persisted = _writing ??= _drainWrites();
+    if (scheduleHome) {
+      // loadHome publishes the new catalog and loading state together.
+      unawaited(loadHome(forceRefresh: true));
+    } else {
+      notifyListeners();
+    }
+    if (cleanup == null) return persisted;
+    await Future.wait([persisted, cleanup]);
+  }
+
+  bool _replaceLives(List<LiveSourceConfig> next) {
+    if (_liveSources.length == next.length &&
+        !next.asMap().entries.any((e) =>
+            _liveSources[e.key].url != e.value.url ||
+            _liveSources[e.key].name != e.value.name)) {
+      return false;
+    }
+    _liveSources = List.unmodifiable(next);
+    _liveSourcesRevision++;
+    if (!_liveSources.any((l) => l.url == _lastImportedLiveUrl)) {
+      _lastImportedLiveUrl = '';
+    }
+    return true;
+  }
+
   Future<void> _applyImportResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
     bool activateFirstSite = false,
     bool updateMultiRepo = false,
+    bool scheduleHome = false,
+    bool builtin = false,
   }) async {
-    if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
-      await storage.setSubscriptionUrl(subscriptionUrl.trim());
+    final oldSource = activeSourceId;
+    final selection = result.multiRepo;
+    if (subscriptionUrl != null) {
+      _subscriptionUrl = HttpClient.normalizeUrl(subscriptionUrl);
     }
     if (updateMultiRepo) {
-      final nextMulti = result.multiRepo;
-      if (nextMulti != null && nextMulti.isMultiRepo) {
-        _multiRepoConfig = nextMulti;
-        await storage.saveMultiRepoConfig(nextMulti);
-      } else {
-        _multiRepoConfig = null;
-        await storage.saveMultiRepoConfig(null);
-      }
+      _inspections.clear();
+      _multiRepoConfig = _freezeManifest(selection);
     }
+    Future<void>? cleanup;
     if (result.sites.isNotEmpty) {
-      final nextSites = _sortSitesByOrder(
-        result.sites
-            .where((s) => !DoubanDiscoveryEngine.isDoubanSiteKey(s.key))
-            .toList(),
-      );
-      final keepBundleUrls = _extractCatPawBundleUrls(nextSites);
-      await _catvodJsEngine.clearCache(keepBundleUrls: keepBundleUrls);
-      _sites = nextSites;
-      await storage.saveSites(_sites);
+      final next = _sortSitesByOrder([
+        for (final site in result.sites)
+          if (!DoubanDiscoveryEngine.isDoubanSiteKey(site.key))
+            if (builtin || !updateMultiRepo)
+              site
+            else
+              site.copyWith(
+                  warehouseUrl: selection == null
+                      ? ''
+                      : selection.hasStoreHouses
+                          ? selection.activeStoreHouseUrl
+                          : selection.rootUrl,
+                  routeUrl: selection?.activeRouteUrl ?? _subscriptionUrl),
+      ]);
+      if (next.length != _sites.length ||
+          next.asMap().entries.any(
+              (e) => !mapEquals(e.value.toJson(), _sites[e.key].toJson()))) {
+        _sites = List.unmodifiable(next);
+        _catalogRevision++;
+      }
+      final keep = _extractCatPawBundleUrls(_sites);
+      cleanup = builtin
+          ? _catvodJsEngine.stopUnusedCatPawBundles(keepBundleUrls: keep)
+          : _catvodJsEngine.clearCache(keepBundleUrls: keep);
       if (activateFirstSite && _sites.isNotEmpty) {
-        final chosen = _pickInitialActiveSite(_sites);
-        _activeSiteKey = chosen.key;
-        await storage.setActiveSiteKey(_activeSiteKey);
-        _homeData = const HomePageData();
-        _homeError = '';
-      } else if (_activeSiteKey.isEmpty) {
+        _activeSiteKey = _pickInitialActiveSite(_sites).key;
+      } else if (!_sites.any((s) => s.key == _activeSiteKey)) {
         _activeSiteKey = DoubanDiscoveryEngine.siteKey;
-        await storage.setActiveSiteKey(_activeSiteKey);
-      } else if (!DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
-          !_sites.any((s) => s.key == _activeSiteKey)) {
-        _activeSiteKey = DoubanDiscoveryEngine.siteKey;
-        await storage.setActiveSiteKey(_activeSiteKey);
       }
+      if (oldSource != activeSourceId) _resetHome();
     }
-    if (result.lives.isNotEmpty) {
-      final previousLiveUrls = _liveSources.map((l) => l.url).toList();
-      final nextLiveUrls = result.lives.map((l) => l.url).toSet();
-      _liveSources = result.lives;
-      if (_lastImportedLiveUrl.isNotEmpty &&
-          !nextLiveUrls.contains(_lastImportedLiveUrl)) {
-        _lastImportedLiveUrl = '';
-      }
-      _liveSourcesRevision++;
-      await storage.saveLiveSources(_liveSources);
-      for (final oldUrl in previousLiveUrls) {
-        if (StorageService.isLocalLiveSourceUrl(oldUrl) &&
-            !nextLiveUrls.contains(oldUrl)) {
-          await storage.deleteLocalLivePlaylist(oldUrl);
+    final previous = _liveSources;
+    final changed = result.lives.isNotEmpty && _replaceLives(result.lives);
+    await _publish(
+        cleanup: cleanup,
+        scheduleHome: scheduleHome && result.sites.isNotEmpty);
+    if (changed) {
+      final retained = _liveSources.map((l) => l.url).toSet();
+      for (final live in previous) {
+        if (StorageService.isLocalLiveSourceUrl(live.url) &&
+            !retained.contains(live.url)) {
+          await storage.deleteLocalLivePlaylist(live.url);
         }
       }
     }
-    notifyListeners();
   }
 
   SiteConfig? _findSiteByKey(String key) {

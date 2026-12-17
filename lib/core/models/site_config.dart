@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 enum SiteType {
   cmsJson,
   cmsXml,
@@ -30,6 +32,8 @@ class SiteConfig {
     this.searchable = true,
     this.quickSearch = true,
     this.ext = '',
+    this.warehouseUrl = '',
+    this.routeUrl = '',
     this.order = 0,
     this.enabled = true,
   });
@@ -41,6 +45,10 @@ class SiteConfig {
   final bool searchable;
   final bool quickSearch;
   final String ext;
+  final String warehouseUrl;
+  final String routeUrl;
+  String get sourceId =>
+      jsonEncode([warehouseUrl, routeUrl, key, type.name, apiUrl, ext]);
   final int order;
   final bool enabled;
 
@@ -55,6 +63,8 @@ class SiteConfig {
     bool? searchable,
     bool? quickSearch,
     String? ext,
+    String? warehouseUrl,
+    String? routeUrl,
     int? order,
     bool? enabled,
   }) {
@@ -66,6 +76,8 @@ class SiteConfig {
       searchable: searchable ?? this.searchable,
       quickSearch: quickSearch ?? this.quickSearch,
       ext: ext ?? this.ext,
+      warehouseUrl: warehouseUrl ?? this.warehouseUrl,
+      routeUrl: routeUrl ?? this.routeUrl,
       order: order ?? this.order,
       enabled: enabled ?? this.enabled,
     );
@@ -79,6 +91,8 @@ class SiteConfig {
         'searchable': searchable,
         'quickSearch': quickSearch,
         'ext': ext,
+        if (warehouseUrl.isNotEmpty) 'warehouseUrl': warehouseUrl,
+        if (routeUrl.isNotEmpty) 'routeUrl': routeUrl,
         'order': order,
         'enabled': enabled,
       };
@@ -92,6 +106,8 @@ class SiteConfig {
       searchable: json['searchable'] is bool ? json['searchable'] as bool : true,
       quickSearch:
           json['quickSearch'] is bool ? json['quickSearch'] as bool : true,
+      warehouseUrl: (json['warehouseUrl'] ?? '').toString(),
+      routeUrl: (json['routeUrl'] ?? '').toString(),
       ext: (json['ext'] ?? '').toString(),
       order: json['order'] is num ? (json['order'] as num).toInt() : 0,
       enabled: json['enabled'] is bool ? json['enabled'] as bool : true,
@@ -263,9 +279,7 @@ class MultiRepoConfig {
     }
     if (route.isNotEmpty) return route;
     if (sh.isNotEmpty) return sh;
-    if (routes.isNotEmpty) return routes.first.name;
-    if (storeHouses.isNotEmpty) return storeHouses.first.name;
-    return '多仓订阅';
+    return '多仓订阅（尚未启用）';
   }
 
   MultiRepoConfig copyWith({
@@ -353,24 +367,42 @@ class SubscriptionImportResult {
     this.sites = const [],
     this.lives = const [],
     this.skippedJarCount = 0,
+    this.skippedPythonCount = 0,
     this.warnings = const [],
     this.multiRepo,
   });
 
+  SubscriptionImportResult withSelection(MultiRepoConfig? config,
+          {List<String>? messages, int? skippedPython}) =>
+      SubscriptionImportResult(
+          sites: sites,
+          lives: lives,
+          skippedJarCount: skippedJarCount,
+          skippedPythonCount: skippedPython ?? skippedPythonCount,
+          warnings: messages ?? warnings,
+          multiRepo: config);
+
   final List<SiteConfig> sites;
   final List<LiveSourceConfig> lives;
   final int skippedJarCount;
+  final int skippedPythonCount;
+  bool get usable => sites.isNotEmpty || lives.isNotEmpty;
+  String get loadSummary => sites.isEmpty
+      ? '切换 ${lives.length} 个直播源，点播沿用原站源'
+      : '加载 ${sites.length} 个站源，${lives.isEmpty ? '直播沿用原列表' : '同步 ${lives.length} 个直播源'}';
+
   final List<String> warnings;
   final MultiRepoConfig? multiRepo;
 
   /// True when the subscription contained Android-only `.jar` spiders and zero
   /// cross-platform playable sites.
-  bool get isAndroidJarOnly => sites.isEmpty && skippedJarCount > 0;
+  bool get isAndroidJarOnly => !usable && skippedJarCount > 0;
 
   Map<String, dynamic> toJson() => {
         'sites': sites.map((s) => s.toJson()).toList(),
         'lives': lives.map((l) => l.toJson()).toList(),
         'skippedJarCount': skippedJarCount,
+        'skippedPythonCount': skippedPythonCount,
         'warnings': warnings,
         if (multiRepo != null) 'multiRepo': multiRepo!.toJson(),
       };
@@ -407,6 +439,7 @@ class SubscriptionImportResult {
     return SubscriptionImportResult(
       sites: sites,
       lives: lives,
+      skippedPythonCount: (json['skippedPythonCount'] as num?)?.toInt() ?? 0,
       skippedJarCount: json['skippedJarCount'] is num
           ? (json['skippedJarCount'] as num).toInt()
           : 0,

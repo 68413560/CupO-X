@@ -461,6 +461,7 @@ class CatPawBundleHost {
       }
     }
 
+    final inflight = _starting.remove(key);
     final running = _running.remove(key);
     if (running != null) {
       await running.stop();
@@ -468,7 +469,6 @@ class CatPawBundleHost {
       _notifyBundleStopped(key, running.instanceId);
     }
 
-    final inflight = _starting[key];
     if (inflight != null) {
       try {
         final started = await inflight.future;

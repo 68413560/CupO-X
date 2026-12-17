@@ -231,7 +231,7 @@ class LanPushServer {
                   : '默认线路暂不可用，可在设置页或顶栏点击「换仓」切换其他线路';
               return LanPushResult(
                 ok: true,
-                message: '已导入多仓订阅（共 ${multi.totalOptionCount} 条线路），$hint',
+                message: '已保存多仓订阅，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint',
               );
             }
             return LanPushResult(
@@ -242,12 +242,9 @@ class LanPushServer {
               statusCode: HttpStatus.badRequest,
             );
           }
-          if (res.sites.isNotEmpty) {
-            unawaited(manager.loadHome(forceRefresh: true));
-          }
           final msg = (multi != null && multi.isMultiRepo)
-              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.sites.length} 个站源、${res.lives.length} 个直播源'
-              : '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源';
+              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}'
+              : '已导入 ${res.loadSummary}';
           return LanPushResult(
             ok: true,
             message: msg,
@@ -274,7 +271,7 @@ class LanPushServer {
                   : '默认线路暂不可用，可在设置页或顶栏点击「换仓」切换其他线路';
               return LanPushResult(
                 ok: true,
-                message: '已导入多仓订阅（共 ${multi.totalOptionCount} 条线路），$hint',
+                message: '已保存多仓订阅，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint',
               );
             }
             return LanPushResult(
@@ -285,12 +282,9 @@ class LanPushServer {
               statusCode: HttpStatus.badRequest,
             );
           }
-          if (res.sites.isNotEmpty) {
-            unawaited(manager.loadHome(forceRefresh: true));
-          }
           final msg = (multi != null && multi.isMultiRepo)
-              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.sites.length} 个站源、${res.lives.length} 个直播源'
-              : '已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源';
+              ? '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}'
+              : '已导入 ${res.loadSummary}';
           return LanPushResult(
             ok: true,
             message: msg,
