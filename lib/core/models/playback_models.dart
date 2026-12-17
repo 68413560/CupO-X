@@ -286,6 +286,78 @@ class WatchHistoryItem {
         'updatedAt': updatedAt,
       };
 
+  // IDs are opaque, including URL-shaped Pan and CatVod identifiers.
+  static final _inlineHeader = RegExp(
+    r'[?&#]?@(?:Cookie|Referer|User-Agent|Headers|Authorization)=.*',
+    caseSensitive: false,
+    dotAll: true,
+  );
+  static final _credential = RegExp(
+    r'^(?:cookie|authorization|auth|password|pass(?:wd)?|api[-_]?key|'
+    r'(?:access[-_]?|refresh[-_]?|security[-_]?)?token|session(?:id)?|'
+    r'sign(?:ature)?|x-(?:oss|amz)-(?:security-token|signature|credential))=',
+    caseSensitive: false,
+  );
+
+  WatchHistoryItem? forLan(String subscription) {
+    if (siteKey.isEmpty || vodId.isEmpty || vodKey != '$siteKey::$vodId' ||
+        vodId == subscription) {
+      return null;
+    }
+    if (posterUrl.isEmpty) return this;
+    var clean = posterUrl.replaceFirst(_inlineHeader, '').trim();
+    final uri = Uri.tryParse(clean);
+    if (uri == null || clean == subscription) return copyWith(posterUrl: '');
+    if (uri.userInfo.isNotEmpty) clean = uri.replace(userInfo: '').toString();
+    if (uri.hasQuery) {
+      // Keep the raw CDN parameter order, repeated keys and imageView2 paths.
+      final parts = uri.query.split('&');
+      final count = parts.length;
+      parts.removeWhere(_credential.hasMatch);
+      if (parts.length != count) {
+        final start = clean.indexOf('?');
+        final end = clean.indexOf('#', start);
+        clean = clean.replaceRange(start, end < 0 ? clean.length : end,
+            parts.isEmpty ? '' : '?${parts.join('&')}');
+      }
+    }
+    if (clean == posterUrl) return this;
+    return copyWith(posterUrl: clean == subscription ? '' : clean);
+  }
+
+  factory WatchHistoryItem.fromLan(Map<String, dynamic> row) {
+    if (row case {
+      'vodKey': String key,
+      'siteKey': String site,
+      'siteName': String name,
+      'vodId': String id,
+      'title': String title,
+      'posterUrl': String poster,
+      'episodeName': String episode,
+      'episodeIndex': int index && >= 0,
+      'routeIndex': int route && >= 0,
+      'positionMs': int position && >= 0,
+      'durationMs': int duration && >= 0,
+      'updatedAt': int updated && >= 0,
+    } when site.isNotEmpty && id.isNotEmpty && key == '$site::$id') {
+      return WatchHistoryItem(
+        vodKey: key,
+        siteKey: site,
+        siteName: name,
+        vodId: id,
+        title: title,
+        posterUrl: poster,
+        episodeName: episode,
+        episodeIndex: index,
+        routeIndex: route,
+        positionMs: position,
+        durationMs: duration,
+        updatedAt: updated,
+      );
+    }
+    throw const FormatException();
+  }
+
   factory WatchHistoryItem.fromJson(Map<String, dynamic> json) {
     final siteKey = (json['siteKey'] ?? '').toString();
     final vodId = (json['vodId'] ?? '').toString();
@@ -308,7 +380,7 @@ class WatchHistoryItem {
           json['durationMs'] is num ? (json['durationMs'] as num).toInt() : 0,
       updatedAt: json['updatedAt'] is num
           ? (json['updatedAt'] as num).toInt()
-          : DateTime.now().millisecondsSinceEpoch,
+          : 0,
     );
   }
 }

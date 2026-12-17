@@ -71,6 +71,9 @@ Future<void> main() async {
   }
 
   runApp(CupoXApp(sourceManager: sourceManager));
+  if (storage.lanHistorySyncEnabled) {
+    unawaited(sourceManager.lanHistorySync.start());
+  }
 
   if (!kIsWeb && (Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
     WidgetsBinding.instance.addPostFrameCallback((_) {

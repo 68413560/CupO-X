@@ -185,6 +185,20 @@ class _Fixture {
       }
       if (req.headers.value('user-agent') != 'okhttp/3.15' || name == 'fake') {
         res.write('<!DOCTYPE html><title>ordinary</title>');
+      } else if (const ['jarLive', 'placeholder', 'jarOnly'].contains(name)) {
+        res.write(jsonEncode({
+          'sites': [
+            if (name == 'placeholder')
+              {'key': 'douban_discovery', 'type': 1, 'api': '$base/api'}
+            else
+              for (var i = 0; i < 2; i++)
+                {'key': 'jar$i', 'type': 3, 'api': 'csp_demo$i', 'jar': './a.jar'},
+          ],
+          if (name != 'jarOnly')
+            'lives': [
+              {'name': name, 'url': '$base/$name.m3u'},
+            ],
+        }));
       } else if (name == 'list') {
         res.write(routes(List.generate(count, (i) => 'Channel$i')));
       } else if (name.startsWith('bad') || fail) {
@@ -632,6 +646,41 @@ void main() {
     expect(m.storage.subscriptionUrl, isEmpty);
     expect(await m.refreshSubscription(), isNull);
     await f.waitHome();
+  });
+
+  test('live-only and Android-only warehouses retain the active VOD home', () async {
+    final f = await create();
+    final m = f.manager;
+    await m.importSubscriptionText(jsonEncode({
+      'storeHouse': [
+        for (final name in ['A', 'jarLive', 'placeholder', 'jarOnly'])
+          {'name': name, 'url': '${f.base}/$name'},
+      ],
+    }));
+    await f.waitHome();
+    final sites = m.sites;
+    final original = m.homeData;
+    expect(original.items.single.title, 'HomeA');
+    for (final (index, name) in [(1, 'jarLive'), (2, 'placeholder'), (3, 'jarOnly')]) {
+      final result = await m.switchStoreHouse(index);
+      expect(result.sites, isEmpty);
+      expect(result.loadSummary, contains('已保留原有点播列表'));
+      if (index != 2) expect(result.loadSummary, contains('跳过 2 个安卓 .jar 源'));
+      if (index == 3) {
+        expect(result.isAndroidJarOnly, isTrue);
+        expect(m.liveSources.single.name, 'placeholder');
+      } else {
+        expect(result.loadSummary, contains('已切换 1 个直播源'));
+        expect(m.liveSources.single.name, name);
+        expect(m.storage.getLiveSources().single.name, name);
+      }
+      expect(m.sites, same(sites));
+      expect(m.activeSiteKey, 'same');
+      expect(m.storage.activeSiteKey, 'same');
+      expect(m.storage.getSites().single.name, 'A');
+      expect(m.homeData, same(original));
+      expect(f.cms.calls, ['A']);
+    }
   });
 
   test('builtin background update cannot replace newer choice, live-only stays independent', () async {

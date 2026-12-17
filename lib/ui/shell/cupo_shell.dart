@@ -53,7 +53,7 @@ class CupoShell extends StatefulWidget {
   State<CupoShell> createState() => _CupoShellState();
 }
 
-class _CupoShellState extends State<CupoShell> {
+class _CupoShellState extends State<CupoShell> with WidgetsBindingObserver {
   static const List<_NavDestination> _destinations = [
     _NavDestination(
       label: '首页',
@@ -147,6 +147,7 @@ class _CupoShellState extends State<CupoShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     CupoFocusNavigationTracker.ensureInitialized();
     _syncRailFocusLock();
     widget.sourceManager.addListener(_onManagerChanged);
@@ -175,7 +176,20 @@ class _CupoShellState extends State<CupoShell> {
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final sync = widget.sourceManager.lanHistorySync;
+    if (state == AppLifecycleState.resumed) {
+      unawaited(sync.start());
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached || state == AppLifecycleState.hidden) {
+      unawaited(sync.stop());
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(widget.sourceManager.lanHistorySync.stop());
     _tabFocusTimer?.cancel();
     _exitPromptTimer?.cancel();
     widget.sourceManager.removeListener(_onManagerChanged);

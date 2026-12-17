@@ -128,9 +128,6 @@ class _HomePageState extends State<HomePage> {
     final manager = widget.sourceManager;
     final sites = manager.sites;
     final items = manager.homeData.items;
-    final history = manager.storage.isInitialized
-        ? manager.storage.getWatchHistory()
-        : const <WatchHistoryItem>[];
     final isWide = CupoBreakpoints.isWide(context);
     final viewPadding = MediaQuery.paddingOf(context);
     final rightInset = viewPadding.right;
@@ -272,52 +269,62 @@ class _HomePageState extends State<HomePage> {
             ),
 
           // Continue Watching rail
-          if (history.isNotEmpty) ...[
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: EdgeInsets.fromLTRB(
-                  leftPad,
-                  18,
-                  rightPad,
-                  12,
-                ),
-                child: const Text(
-                  '继续观看',
-                  style: TextStyle(
-                    color: CupoColors.textPrimary,
-                    fontSize: 18,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
+          SliverToBoxAdapter(
+            child: ValueListenableBuilder(
+              valueListenable: manager.storage.watchHistoryRevision,
+              builder: (_, _, _) {
+                final history = manager.storage.isInitialized
+                    ? manager.storage.getWatchHistory()
+                    : const <WatchHistoryItem>[];
+                if (history.isEmpty) return const SizedBox.shrink();
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: EdgeInsets.fromLTRB(
+                        leftPad,
+                        18,
+                        rightPad,
+                        12,
+                      ),
+                      child: const Text(
+                        '继续观看',
+                        style: TextStyle(
+                          color: CupoColors.textPrimary,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                    SizedBox(
+                      height: 248,
+                      child: ListView.separated(
+                        scrollDirection: Axis.horizontal,
+                        padding: EdgeInsets.only(left: leftPad, right: rightPad),
+                        itemCount: history.length.clamp(0, 16),
+                        separatorBuilder: (_, _) => const SizedBox(width: 14),
+                        itemBuilder: (_, idx) {
+                          final h = history[idx];
+                          return PosterCard(
+                            width: 122,
+                            title: h.title,
+                            posterUrl: h.posterUrl,
+                            remarks: h.episodeName,
+                            subtitle: h.positionMs > 0
+                                ? '已看 ${formatPlaybackTime(h.positionMs)}'
+                                : h.siteName,
+                            progress: h.progress > 0 ? h.progress : 0.05,
+                            isPanSource: widget.sourceManager.isPanSiteKey(h.siteKey),
+                            onTap: () => widget.onResumeHistory(h),
+                          );
+                        },
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
-            SliverToBoxAdapter(
-              child: SizedBox(
-                height: 248,
-                child: ListView.separated(
-                  scrollDirection: Axis.horizontal,
-                  padding: EdgeInsets.only(left: leftPad, right: rightPad),
-                  itemCount: history.length.clamp(0, 16),
-                  separatorBuilder: (_, _) => const SizedBox(width: 14),
-                  itemBuilder: (_, idx) {
-                    final h = history[idx];
-                    return PosterCard(
-                      width: 122,
-                      title: h.title,
-                      posterUrl: h.posterUrl,
-                      remarks: h.episodeName,
-                      subtitle: h.positionMs > 0
-                          ? '已看 ${formatPlaybackTime(h.positionMs)}'
-                          : h.siteName,
-                      progress: h.progress > 0 ? h.progress : 0.05,
-                      isPanSource: widget.sourceManager.isPanSiteKey(h.siteKey),
-                      onTap: () => widget.onResumeHistory(h),
-                    );
-                  },
-                ),
-              ),
-            ),
-          ],
+          ),
 
           // Trending / Recommended wall
           SliverToBoxAdapter(

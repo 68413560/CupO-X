@@ -11,6 +11,7 @@ import '../models/playback_models.dart';
 import '../models/site_config.dart';
 import '../models/vod_item.dart';
 import '../storage/storage_service.dart';
+import '../sync/lan_history_sync.dart';
 import '../update/update_service.dart';
 import '../utils/http_client.dart';
 import '../utils/poster_url_sanitizer.dart';
@@ -39,6 +40,7 @@ typedef _CatalogSnapshot = ({
 class SourceManager extends ChangeNotifier {
   SourceManager({
     required this.storage,
+    LanHistorySync? lanHistorySync,
     HttpClient? httpClient,
     CmsSourceEngine? cmsEngine,
     CatVodJsEngine? catvodJsEngine,
@@ -50,7 +52,8 @@ class SourceManager extends ChangeNotifier {
     DoubanDiscoveryEngine? doubanDiscoveryEngine,
     PinyinSuggestService? pinyinSuggestService,
     UpdateService? updateService,
-  }) : _http = httpClient ?? HttpClient() {
+  }) : lanHistorySync = lanHistorySync ?? LanHistorySync(storage),
+       _http = httpClient ?? HttpClient() {
     _cmsEngine = cmsEngine ?? CmsSourceEngine(httpClient: _http);
     _catvodJsEngine = catvodJsEngine ?? CatVodJsEngine(httpClient: _http);
     _panResolver = panResolver ??
@@ -77,6 +80,7 @@ class SourceManager extends ChangeNotifier {
   }
 
   final StorageService storage;
+  final LanHistorySync lanHistorySync;
   final HttpClient _http;
   late final CmsSourceEngine _cmsEngine;
   late final CatVodJsEngine _catvodJsEngine;
@@ -200,6 +204,7 @@ class SourceManager extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    lanHistorySync.dispose();
     _cancelSearches();
     _operation++;
     _homeRequest++;
@@ -276,12 +281,12 @@ class SourceManager extends ChangeNotifier {
       }
       final keep = refresh && result.sites.any((s) => s.key == _activeSiteKey);
       _isSwitchingRepo = false;
-      await _applyImportResult(result,
+      final applied = await _applyImportResult(result,
           subscriptionUrl: url,
           activateFirstSite: !keep,
           updateMultiRepo: true,
           scheduleHome: true);
-      return id == _operation ? result : _obsolete;
+      return id == _operation ? applied : _obsolete;
     } catch (_) {
       if (id != _operation) return _obsolete;
       rethrow;
@@ -1476,7 +1481,7 @@ class SourceManager extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _applyImportResult(
+  Future<SubscriptionImportResult> _applyImportResult(
     SubscriptionImportResult result, {
     String? subscriptionUrl,
     bool activateFirstSite = false,
@@ -1494,21 +1499,21 @@ class SourceManager extends ChangeNotifier {
       _multiRepoConfig = _freezeManifest(selection);
     }
     Future<void>? cleanup;
-    if (result.sites.isNotEmpty) {
-      final next = _sortSitesByOrder([
-        for (final site in result.sites)
-          if (!DoubanDiscoveryEngine.isDoubanSiteKey(site.key))
-            if (builtin || !updateMultiRepo)
-              site
-            else
-              site.copyWith(
-                  warehouseUrl: selection == null
-                      ? ''
-                      : selection.hasStoreHouses
-                          ? selection.activeStoreHouseUrl
-                          : selection.rootUrl,
-                  routeUrl: selection?.activeRouteUrl ?? _subscriptionUrl),
-      ]);
+    final next = _sortSitesByOrder([
+      for (final site in result.sites)
+        if (!DoubanDiscoveryEngine.isDoubanSiteKey(site.key))
+          if (builtin || !updateMultiRepo)
+            site
+          else
+            site.copyWith(
+                warehouseUrl: selection == null
+                    ? ''
+                    : selection.hasStoreHouses
+                        ? selection.activeStoreHouseUrl
+                        : selection.rootUrl,
+                routeUrl: selection?.activeRouteUrl ?? _subscriptionUrl),
+    ]);
+    if (next.isNotEmpty) {
       if (next.length != _sites.length ||
           next.asMap().entries.any(
               (e) => !mapEquals(e.value.toJson(), _sites[e.key].toJson()))) {
@@ -1519,7 +1524,7 @@ class SourceManager extends ChangeNotifier {
       cleanup = builtin
           ? _catvodJsEngine.stopUnusedCatPawBundles(keepBundleUrls: keep)
           : _catvodJsEngine.clearCache(keepBundleUrls: keep);
-      if (activateFirstSite && _sites.isNotEmpty) {
+      if (activateFirstSite) {
         _activeSiteKey = _pickInitialActiveSite(_sites).key;
       } else if (!_sites.any((s) => s.key == _activeSiteKey)) {
         _activeSiteKey = DoubanDiscoveryEngine.siteKey;
@@ -1530,7 +1535,7 @@ class SourceManager extends ChangeNotifier {
     final changed = result.lives.isNotEmpty && _replaceLives(result.lives);
     await _publish(
         cleanup: cleanup,
-        scheduleHome: scheduleHome && result.sites.isNotEmpty);
+        scheduleHome: scheduleHome && next.isNotEmpty);
     if (changed) {
       final retained = _liveSources.map((l) => l.url).toSet();
       for (final live in previous) {
@@ -1540,6 +1545,9 @@ class SourceManager extends ChangeNotifier {
         }
       }
     }
+    return next.length == result.sites.length
+        ? result
+        : result.withSelection(selection, effectiveSites: next);
   }
 
   SiteConfig? _findSiteByKey(String key) {

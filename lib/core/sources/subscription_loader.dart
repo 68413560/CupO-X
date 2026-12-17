@@ -49,7 +49,7 @@ class SubscriptionLoader {
   /// Friendly cross-platform hint shown whenever a selected route contains
   /// exclusively Android-only `.jar` spiders and zero cross-platform sites.
   static const String kAndroidJarOnlyMessage =
-      '当前线路仅含安卓 .jar 源，跨平台暂不支持，可切换其他线路或使用原生安卓版 CupO';
+      '当前线路仅含安卓 .jar 源，跨平台暂不支持，已保留原有点播列表，可切换其他线路或使用原生安卓版 CupO';
 
   /// Threshold above which an unknown `*.js.md5` / `index.js` target on a
   /// mobile device without local Node runtime is assumed to be a multi-MB
@@ -1051,7 +1051,9 @@ class SubscriptionLoader {
       warnings.add('已跳过 $skippedPythonCount 个不支持的 Python 爬虫');
     }
     if (skippedJarCount > 0) {
-      if (sites.isEmpty) {
+      if (sites.isEmpty && lives.isNotEmpty) {
+        warnings.add('已跳过 $skippedJarCount 个安卓 .jar 源，当前线路仅提供直播');
+      } else if (sites.isEmpty) {
         warnings.add(kAndroidJarOnlyMessage);
       } else {
         warnings.add(

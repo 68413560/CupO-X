@@ -373,9 +373,9 @@ class SubscriptionImportResult {
   });
 
   SubscriptionImportResult withSelection(MultiRepoConfig? config,
-          {List<String>? messages, int? skippedPython}) =>
+          {List<String>? messages, int? skippedPython, List<SiteConfig>? effectiveSites}) =>
       SubscriptionImportResult(
-          sites: sites,
+          sites: effectiveSites ?? sites,
           lives: lives,
           skippedJarCount: skippedJarCount,
           skippedPythonCount: skippedPython ?? skippedPythonCount,
@@ -387,9 +387,14 @@ class SubscriptionImportResult {
   final int skippedJarCount;
   final int skippedPythonCount;
   bool get usable => sites.isNotEmpty || lives.isNotEmpty;
-  String get loadSummary => sites.isEmpty
-      ? '切换 ${lives.length} 个直播源，点播沿用原站源'
-      : '加载 ${sites.length} 个站源，${lives.isEmpty ? '直播沿用原列表' : '同步 ${lives.length} 个直播源'}';
+  String get loadSummary {
+    final skipped = skippedJarCount > 0 ? '（跳过 $skippedJarCount 个安卓 .jar 源）' : '';
+    if (sites.isEmpty) {
+      final live = lives.isEmpty ? '' : '已切换 ${lives.length} 个直播源，';
+      return '$live当前线路无可用跨平台点播站$skipped，已保留原有点播列表';
+    }
+    return '加载 ${sites.length} 个站源，${lives.isEmpty ? '直播沿用原列表' : '同步 ${lives.length} 个直播源'}$skipped';
+  }
 
   final List<String> warnings;
   final MultiRepoConfig? multiRepo;

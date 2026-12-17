@@ -218,10 +218,8 @@ class _SettingsPageState extends State<SettingsPage> {
               : '默认线路暂不可用，请点击「切换线路 / 仓库」选择其他线路';
           _toast('已保存多仓列表，未启用新站（共 ${multi.totalOptionCount} 条线路），$hint');
         } else {
-          final skipText =
-              res.skippedJarCount > 0 ? '，跳过 ${res.skippedJarCount} 个安卓 .jar 源' : '';
           _toast(
-            '已加载多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}$skipText',
+            '已加载多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}',
           );
         }
       } else if (res.isAndroidJarOnly) {
@@ -385,15 +383,12 @@ class _SettingsPageState extends State<SettingsPage> {
         }
         return;
       }
-      final skipNote = res.skippedJarCount > 0
-          ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）'
-          : '';
       if (multi != null && multi.isMultiRepo) {
         _toast(
-          '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}$skipNote',
+          '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.loadSummary}',
         );
       } else {
-        _toast('已导入 ${res.loadSummary}$skipNote');
+        _toast(res.loadSummary);
       }
     } catch (e) {
       if (mounted) _toast('JSON 导入失败：${HttpClient.redactCredentialsInText('$e')}');
@@ -595,6 +590,7 @@ class _SettingsPageState extends State<SettingsPage> {
     final isWide = CupoBreakpoints.isWide(context);
     final storage = widget.sourceManager.storage;
     final initialized = storage.isInitialized;
+    final sync = widget.sourceManager.lanHistorySync;
     final sites = widget.sourceManager.sites;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
     final lives = widget.sourceManager.liveSources;
@@ -1080,6 +1076,43 @@ class _SettingsPageState extends State<SettingsPage> {
                       onChanged: (v) async {
                         await storage.setLiveAutoPlayOnEnter(v);
                         if (mounted) setState(() {});
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    ListenableBuilder(
+                      listenable: sync,
+                      builder: (context, _) {
+                        final enabled = initialized && storage.lanHistorySyncEnabled;
+                        final count = sync.onlinePeerCount;
+                        return Row(children: [
+                          Expanded(
+                            child: _TvSwitchTile(
+                              title: '局域网自动同步观看进度',
+                              subtitle: !enabled
+                                  ? '同 Wi-Fi 下自动双向同步观影历史与续播进度'
+                                  : count == 0
+                                      ? '等待发现同 Wi-Fi 设备'
+                                      : '已发现 $count 台局域网设备',
+                              value: enabled,
+                              onChanged: sync.setEnabled,
+                            ),
+                          ),
+                          TextButton(
+                            onPressed: !enabled || sync.isSyncing
+                                ? null
+                                : () async {
+                                    await sync.start();
+                                    final synced = await sync.syncNow();
+                                    if (!mounted) return;
+                                    _toast(synced > 0
+                                        ? '已同步 $synced 台设备'
+                                        : sync.onlinePeerCount == 0
+                                            ? '等待发现同 Wi-Fi 设备'
+                                            : '同步未成功，请检查网络');
+                                  },
+                            child: Text(sync.isSyncing ? '同步中' : '立即同步'),
+                          ),
+                        ]);
                       },
                     ),
                     const SizedBox(height: 10),

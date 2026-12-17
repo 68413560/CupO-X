@@ -292,8 +292,7 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
       _loadingStoreHouse = false;
       if (switched.sites.isNotEmpty || switched.lives.isNotEmpty) {
         final msg =
-            '已切换至「${switched.multiRepo?.displayLabel ?? sh.name}」，${switched.loadSummary}'
-            '${switched.skippedJarCount > 0 ? '（跳过 ${switched.skippedJarCount} 个安卓 .jar 源）' : ''}';
+            '已切换至「${switched.multiRepo?.displayLabel ?? sh.name}」，${switched.loadSummary}';
         Navigator.of(context).pop(msg);
         return;
       }
@@ -357,11 +356,8 @@ class _MultiRepoSwitcherDialogState extends State<MultiRepoSwitcherDialog> {
 
       if (res.sites.isNotEmpty || res.lives.isNotEmpty) {
         final label = res.multiRepo?.displayLabel ?? route.name;
-        final skipSuffix = res.skippedJarCount > 0
-            ? '（跳过 ${res.skippedJarCount} 个安卓 .jar 源）'
-            : '';
         Navigator.of(context).pop(
-          '已切换至「$label」，${res.loadSummary}$skipSuffix',
+          '已切换至「$label」，${res.loadSummary}',
         );
         return;
       }

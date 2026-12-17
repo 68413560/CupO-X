@@ -1,5 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
 
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -32,6 +35,9 @@ class StorageService {
   static const String _kActiveSiteKey = 'cupox.active_site_key';
   static const String _kLiveSourcesJson = 'cupox.live_sources_json';
   static const String _kWatchHistoryJson = 'cupox.watch_history_json';
+  static const _kWatchHistoryTombstonesJson = 'cupox.watch_history_tombstones_json';
+  static const _kLanHistorySyncEnabled = 'cupox.lan_history_sync_enabled';
+  static const _kLanSyncDeviceId = 'cupox.lan_sync_device_id';
   static const String _kFavoritesJson = 'cupox.favorites_json';
   static const String _kSearchHistory = 'cupox.search_history';
   static const String _kQuarkCookie = 'cupox.quark_cookie';
@@ -260,7 +266,7 @@ class StorageService {
           .whereType<Map>()
           .map((e) => WatchHistoryItem.fromJson(Map<String, dynamic>.from(e)))
           .toList();
-      items.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+      items.sort(_newestFirst);
       return items;
     } catch (_) {
       return const [];
@@ -278,30 +284,123 @@ class StorageService {
     return null;
   }
 
-  Future<void> upsertWatchHistory(WatchHistoryItem item) async {
-    final normalizedKey =
-        item.vodKey.isNotEmpty ? item.vodKey : '${item.siteKey}::${item.vodId}';
-    final normalized = item.copyWith(
-      vodKey: normalizedKey,
-      updatedAt: item.updatedAt > 0
-          ? item.updatedAt
-          : DateTime.now().millisecondsSinceEpoch,
-    );
+  final watchHistoryRevision = ValueNotifier<int>(0);
+  final localWatchHistoryRevision = ValueNotifier<int>(0);
 
-    final list = getWatchHistory().toList()
-      ..removeWhere(
-        (e) =>
-            e.vodKey == normalized.vodKey ||
-            (e.siteKey == normalized.siteKey && e.vodId == normalized.vodId),
-      );
-    list.insert(0, normalized);
-    if (list.length > maxWatchHistory) {
-      list.removeRange(maxWatchHistory, list.length);
+  bool get lanHistorySyncEnabled =>
+      _requirePrefs.getBool(_kLanHistorySyncEnabled) ?? true;
+
+  Future<void> setLanHistorySyncEnabled(bool value) async {
+    await _requirePrefs.setBool(_kLanHistorySyncEnabled, value);
+  }
+
+  Future<String> getOrCreateLanSyncDeviceId() async {
+    final existing = _requirePrefs.getString(_kLanSyncDeviceId);
+    if (existing != null) return existing;
+    final random = Random.secure();
+    final id = List.generate(16, (_) =>
+        random.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    await _requirePrefs.setString(_kLanSyncDeviceId, id);
+    return id;
+  }
+
+  static const _retentionMs = 30 * Duration.millisecondsPerDay;
+
+  Map<String, int> _readTombstones() {
+    final raw = _requirePrefs.getString(_kWatchHistoryTombstonesJson);
+    if (raw == null) return {};
+    final data = jsonDecode(raw) as Map<String, dynamic>;
+    return data.cast<String, int>();
+  }
+
+  Map<String, int> getWatchHistoryTombstones({int? nowMs}) {
+    final cutoff = (nowMs ?? DateTime.now().millisecondsSinceEpoch) - _retentionMs;
+    return _readTombstones()..removeWhere((_, time) => time < cutoff);
+  }
+
+  static int _newestFirst(WatchHistoryItem a, WatchHistoryItem b) {
+    final order = b.updatedAt.compareTo(a.updatedAt);
+    return order != 0 ? order : a.vodKey.compareTo(b.vodKey);
+  }
+
+  static int _compareProgress(WatchHistoryItem a, WatchHistoryItem b) {
+    final order = a.updatedAt.compareTo(b.updatedAt);
+    if (order != 0) return order;
+    final progress = a.positionMs.compareTo(b.positionMs);
+    if (progress != 0) return progress;
+    // Equal time and position can still refer to different episodes.
+    final left = a.toJson(), right = b.toJson();
+    return mapEquals(left, right) ? 0 : jsonEncode(left).compareTo(jsonEncode(right));
+  }
+
+  static ({List<WatchHistoryItem> history, Map<String, int> tombstones})
+      reconcileWatchHistory(
+    Iterable<WatchHistoryItem> items,
+    Map<String, int> localDeletes,
+    Map<String, int> remoteDeletes,
+    int nowMs,
+  ) {
+    final deleted = <String, int>{};
+    for (final entry in localDeletes.entries.followedBy(remoteDeletes.entries)) {
+      if (entry.value >= nowMs - _retentionMs &&
+          entry.value > (deleted[entry.key] ?? 0)) {
+        deleted[entry.key] = entry.value;
+      }
     }
-    await _requirePrefs.setString(
-      _kWatchHistoryJson,
-      jsonEncode(list.map((e) => e.toJson()).toList()),
-    );
+    final winners = <String, WatchHistoryItem>{};
+    for (final item in items) {
+      final key = item.vodKey.isEmpty ? '${item.siteKey}::${item.vodId}' : item.vodKey;
+      final removed = deleted[key];
+      if (removed != null && removed >= item.updatedAt) continue;
+      final previous = winners[key];
+      if (previous == null || _compareProgress(item, previous) > 0) {
+        winners[key] = item.vodKey == key ? item : item.copyWith(vodKey: key);
+      }
+    }
+    for (final key in winners.keys) {
+      deleted.remove(key);
+    }
+    final sorted = winners.values.toList()..sort(_newestFirst);
+    return (history: sorted.take(maxWatchHistory).toList(), tombstones: deleted);
+  }
+
+  Future<bool> mergeWatchHistory(
+    List<WatchHistoryItem> remote, {
+    Map<String, int> remoteTombstones = const {},
+    int? nowMs,
+  }) =>
+      _saveHistory(getWatchHistory(), remote, remoteTombstones,
+          nowMs ?? DateTime.now().millisecondsSinceEpoch, fromRemote: true);
+
+  Future<bool> _saveHistory(
+    List<WatchHistoryItem> local,
+    List<WatchHistoryItem> incoming,
+    Map<String, int> removals,
+    int now, {
+    bool fromRemote = false,
+  }) async {
+    final deleted = _readTombstones();
+    final merged = reconcileWatchHistory(
+        local.followedBy(incoming), deleted, removals, now);
+    // Reconciliation keeps the original objects on ties. SharedPreferences
+    // updates its memory cache synchronously, before either write is awaited.
+    final writes = [
+      if (!listEquals(local, merged.history))
+        _requirePrefs.setString(_kWatchHistoryJson, jsonEncode(merged.history)),
+      if (!mapEquals(deleted, merged.tombstones))
+        _requirePrefs.setString(_kWatchHistoryTombstonesJson, jsonEncode(merged.tombstones)),
+    ];
+    if (writes.isEmpty) return false;
+    await Future.wait(writes);
+    watchHistoryRevision.value++;
+    if (!fromRemote) localWatchHistoryRevision.value++;
+    return true;
+  }
+
+  Future<void> upsertWatchHistory(WatchHistoryItem item) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final current = item.updatedAt > 0 ? item : item.copyWith(updatedAt: now);
+    await _saveHistory(getWatchHistory(), [current], const {}, now);
   }
 
   Future<void> updateWatchProgress({
@@ -327,17 +426,21 @@ class StorageService {
     );
   }
 
-  Future<void> removeWatchHistory(String vodKey) async {
-    final list = getWatchHistory().toList()
-      ..removeWhere((e) => e.vodKey == vodKey);
-    await _requirePrefs.setString(
-      _kWatchHistoryJson,
-      jsonEncode(list.map((e) => e.toJson()).toList()),
-    );
-  }
+  Future<void> removeWatchHistory(String vodKey) => _deleteHistory(vodKey);
 
-  Future<void> clearWatchHistory() async {
-    await _requirePrefs.remove(_kWatchHistoryJson);
+  Future<void> clearWatchHistory() => _deleteHistory(null);
+
+  Future<void> _deleteHistory(String? key) async {
+    final local = getWatchHistory();
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final removals = {?key: now};
+    for (final item in local) {
+      if (key == null || item.vodKey == key) {
+        // A peer's clock may be ahead. Explicit deletion wins even then.
+        removals[item.vodKey] = max(now, item.updatedAt);
+      }
+    }
+    await _saveHistory(local, const [], removals, now);
   }
 
   // ---------------------------------------------------------------------------
