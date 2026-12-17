@@ -98,3 +98,13 @@ flutter build apk --release --split-per-abi
 感谢 [Flutter](https://flutter.dev)、[media_kit / libmpv](https://github.com/media-kit/media-kit)、[FongMi/TV](https://github.com/FongMi/TV) 及相关开源社区的优秀基础设施，感谢 [LINUX DO](https://linux.do) 社区的交流与支持。
 
 本项目遵循 [MIT License](LICENSE) 开源协议发布。
+
+## Star History
+
+<a href="https://www.star-history.com/#kbykb/CupO-X&Date">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=kbykb/CupO-X&type=Date&theme=dark" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=kbykb/CupO-X&type=Date" />
+   <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=kbykb/CupO-X&type=Date" />
+ </picture>
+</a>
