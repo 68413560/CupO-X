@@ -57,8 +57,23 @@ class _LivePageState extends State<LivePage> {
   void initState() {
     super.initState();
     _autoPlayArmedForVisit = widget.isActiveTab;
-    widget.sourceManager.addListener(_onManagerChanged);
-    _syncAndLoad();
+  }
+
+  bool _visible = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final visible = TickerMode.valuesOf(context).enabled;
+    if (_visible == visible) return;
+    _visible = visible;
+    if (visible) {
+      widget.sourceManager.addListener(_syncAndLoad);
+      _syncAndLoad();
+      _maybeAutoPlayOnEnter();
+    } else {
+      widget.sourceManager.removeListener(_syncAndLoad);
+    }
   }
 
   @override
@@ -68,7 +83,7 @@ class _LivePageState extends State<LivePage> {
       // User just navigated into the Live tab from another tab: arm one-shot
       // auto-play for this visit.
       _autoPlayArmedForVisit = true;
-      _maybeAutoPlayOnEnter();
+      if (_visible) _maybeAutoPlayOnEnter();
     } else if (oldWidget.isActiveTab && !widget.isActiveTab) {
       // Leaving Live tab disarms pending auto-play until next entry.
       _autoPlayArmedForVisit = false;
@@ -78,20 +93,17 @@ class _LivePageState extends State<LivePage> {
   @override
   void dispose() {
     _errorRetryFocusNode.dispose();
-    widget.sourceManager.removeListener(_onManagerChanged);
+    if (_visible) widget.sourceManager.removeListener(_syncAndLoad);
     super.dispose();
-  }
-
-  void _onManagerChanged() {
-    if (!mounted) return;
-    _syncAndLoad();
   }
 
   void _syncAndLoad() {
     final sources = widget.sourceManager.liveSources;
     final rev = widget.sourceManager.liveSourcesRevision;
     if (sources.isEmpty) {
+      _requestSeq++;
       setState(() {
+        _isLoading = false;
         _groups = const [];
         _loadedUrl = '';
         _loadedRevision = rev;
@@ -260,6 +272,8 @@ class _LivePageState extends State<LivePage> {
 
   @override
   Widget build(BuildContext context) {
+    // A rail preview is inactive until the user enters this slot.
+    if (_loadedRevision < 0) return const SizedBox.shrink();
     final isWide = CupoBreakpoints.isWide(context);
     final sources = widget.sourceManager.liveSources;
 

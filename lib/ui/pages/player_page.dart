@@ -80,6 +80,31 @@ class PlayerPage extends StatefulWidget {
 
   bool get isLiveMode => vod == null;
 
+  @visibleForTesting
+  static void debugPlayback(
+    State<PlayerPage> state, {
+    Duration? position,
+    Duration? duration,
+    Duration? buffered,
+  }) {
+    final session = state as _PlayerPageState;
+    if (duration != null) {
+      session._duration = duration;
+      session._publishProgress();
+    }
+    if (buffered != null) session._onBuffer(buffered);
+    if (position != null) session._onPosition(position);
+  }
+
+  @visibleForTesting
+  static void debugProxyBuffering(State<PlayerPage> state, double speedBps) {
+    final session = state as _PlayerPageState;
+    session._isBuffering = true;
+    session._isProxyAccelerated = true;
+    session._proxySpeedBps = speedBps;
+    session._publishBufferStatus();
+  }
+
   @override
   State<PlayerPage> createState() => _PlayerPageState();
 }
@@ -128,7 +153,18 @@ class _PlayerPageState extends State<PlayerPage> {
   final Set<int> _liveTriedLines = {};
 
   // Playback telemetry
-  bool _isPlaying = false;
+  final _playing = ValueNotifier(false);
+  bool get _isPlaying => _playing.value;
+  final _timeline = ValueNotifier((
+    position: Duration.zero,
+    duration: Duration.zero,
+    buffered: Duration.zero,
+    preview: null as double?,
+  ));
+  final _bufferStatus = ValueNotifier((false, ''));
+  final _telemetry = ValueNotifier((false, ''));
+  (String, int, int, int, int)? _lastSaved;
+
   bool _isBuffering = false;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
@@ -159,7 +195,16 @@ class _PlayerPageState extends State<PlayerPage> {
   final MpvStreamErrorSelfHealState _streamErrorSelfHeal =
       MpvStreamErrorSelfHealState();
   bool _needsCloudAuth = false;
-  bool _showOsd = true;
+  bool _osdVisible = true;
+  bool get _showOsd => _osdVisible;
+  set _showOsd(bool visible) {
+    _osdVisible = visible;
+    if (visible) {
+      _publishProgress();
+      _publishBufferStatus();
+    }
+  }
+
   bool _osdChildFocused = false;
   String _centerHudHint = '';
 
@@ -232,15 +277,10 @@ class _PlayerPageState extends State<PlayerPage> {
     _enterImmersiveIfMobile();
     _syncDesktopFullscreenState();
 
-    _statsTimer = Timer.periodic(
-      const Duration(milliseconds: 500),
-      (_) => _pollProxyTelemetry(),
-    );
-
     if (!widget.isLiveMode) {
       _progressSaveTimer = Timer.periodic(
         const Duration(seconds: 10),
-        (_) => _persistWatchProgress(),
+        (_) => _persistWatchProgress(periodic: true),
       );
     }
 
@@ -287,20 +327,7 @@ class _PlayerPageState extends State<PlayerPage> {
   void _pollProxyTelemetry() {
     if (!mounted) return;
     final token = _activeProxyToken;
-    if (token == null || token.isEmpty) {
-      if (_proxySpeedBps != 0 ||
-          _proxyActiveWorkers != 0 ||
-          _proxyEffectiveWorkers != 0 ||
-          _proxyMaxWorkers != 0) {
-        setState(() {
-          _proxySpeedBps = 0;
-          _proxyActiveWorkers = 0;
-          _proxyEffectiveWorkers = 0;
-          _proxyMaxWorkers = 0;
-        });
-      }
-      return;
-    }
+    if (token == null || token.isEmpty) return;
     final stats = widget.sourceManager.panResolver.getProxyStats(token);
     var metadataChanged = false;
     if (stats.doviProfile != null && stats.doviProfile != _doviContainerProfile) {
@@ -322,21 +349,14 @@ class _PlayerPageState extends State<PlayerPage> {
         nextEffective != _proxyEffectiveWorkers ||
         nextMax != _proxyMaxWorkers;
     final shouldRefreshUi = _isBuffering || _showOsd;
-    if (shouldRefreshUi &&
-        ((nextSpeed - _proxySpeedBps).abs() >= 1024 || workersChanged)) {
-      setState(() {
-        _proxySpeedBps = nextSpeed;
-        _proxyActiveWorkers = nextActive;
-        _proxyEffectiveWorkers = nextEffective;
-        _proxyMaxWorkers = nextMax;
-      });
-    } else if (nextSpeed == 0 && _proxySpeedBps != 0) {
-      setState(() {
-        _proxySpeedBps = 0;
-        _proxyActiveWorkers = nextActive;
-        _proxyEffectiveWorkers = nextEffective;
-        _proxyMaxWorkers = nextMax;
-      });
+    if ((shouldRefreshUi &&
+            ((nextSpeed - _proxySpeedBps).abs() >= 1024 || workersChanged)) ||
+        (nextSpeed == 0 && _proxySpeedBps != 0)) {
+      _proxySpeedBps = nextSpeed;
+      _proxyActiveWorkers = nextActive;
+      _proxyEffectiveWorkers = nextEffective;
+      _proxyMaxWorkers = nextMax;
+      _publishBufferStatus();
     }
 
     // Account-level UID global bucket hard-throttle guard:
@@ -414,7 +434,9 @@ class _PlayerPageState extends State<PlayerPage> {
     );
   }
 
-  Future<void> _releaseActiveProxy() async {
+  Future<void> _releaseActiveProxy({bool notify = true}) async {
+    _statsTimer?.cancel();
+    _statsTimer = null;
     final token = _activeProxyToken;
     _activeProxyToken = null;
     _isProxyAccelerated = false;
@@ -423,11 +445,60 @@ class _PlayerPageState extends State<PlayerPage> {
     _proxyEffectiveWorkers = 0;
     _proxyMaxWorkers = 0;
     _throttleGuard.reset();
+    if (notify) _publishBufferStatus();
     _doviContainer = null;
     _doviContainerProfile = null;
     if (token != null && token.isNotEmpty) {
       await widget.sourceManager.panResolver.releaseProxyStream(token);
     }
+  }
+
+  void _publishProgress() {
+    if (!_showOsd || widget.isLiveMode) return;
+    _timeline.value = (
+      position: _position,
+      duration: _duration,
+      buffered: _bufferedPosition,
+      preview: _isDraggingSlider ? _dragSliderMs : null,
+    );
+    _publishTelemetry();
+  }
+
+  void _publishTelemetry() {
+    if (_showOsd) _telemetry.value = (_isBuffering, _topTelemetryLabel);
+  }
+
+  void _publishBufferStatus() {
+    _bufferStatus.value =
+        (_isBuffering, _isBuffering ? _bufferingStatusLabel : '');
+    _publishTelemetry();
+  }
+
+  void _onBuffer(Duration buffered) {
+    _bufferedPosition = buffered;
+    _publishProgress();
+  }
+
+  void _onPosition(Duration pos) {
+    _position = pos;
+    if (pos.inMilliseconds > 500) {
+      _hasReceivedValidPlayback = true;
+      _liveConnectWatchdog?.cancel();
+    }
+    final shouldAutoClearError = _streamErrorSelfHeal.onPlaybackPosition(
+      errorMessage: _errorMessage,
+      isPlaying: _isPlaying,
+      isBuffering: _isBuffering,
+      position: pos,
+    );
+    if (shouldAutoClearError) {
+      debugPrint(
+        '[PlayerPage] Auto-cleared mpv stream error after playback '
+        'advanced to ${pos.inMilliseconds}ms: $_errorMessage',
+      );
+      setState(() => _errorMessage = '');
+    }
+    _publishProgress();
   }
 
   void _bindPlayerStreams() {
@@ -436,61 +507,35 @@ class _PlayerPageState extends State<PlayerPage> {
     _subs.add(
       player.stream.playing.listen((playing) {
         if (!mounted || _isNativeEdrActive) return;
-        setState(() => _isPlaying = playing);
+        _playing.value = playing;
       }),
     );
     _subs.add(
       player.stream.buffering.listen((buffering) {
         if (!mounted || _isNativeEdrActive) return;
-        setState(() => _isBuffering = buffering);
+        _isBuffering = buffering;
+        _publishBufferStatus();
       }),
     );
     _subs.add(
       player.stream.buffer.listen((buf) {
         if (!mounted || _isNativeEdrActive) return;
-        if ((buf.inSeconds - _bufferedPosition.inSeconds).abs() >= 1 ||
-            buf == Duration.zero) {
-          setState(() => _bufferedPosition = buf);
-        }
+        _onBuffer(buf);
       }),
     );
     _subs.add(
       player.stream.bufferingPercentage.listen((pct) {
         if (!mounted || _isNativeEdrActive) return;
         if ((pct - _bufferingPercent).abs() >= 2 || pct >= 99) {
-          setState(() => _bufferingPercent = pct);
+          _bufferingPercent = pct;
+          _publishBufferStatus();
         }
       }),
     );
     _subs.add(
       player.stream.position.listen((pos) {
         if (!mounted || _isNativeEdrActive) return;
-        if (pos.inMilliseconds > 500) {
-          _hasReceivedValidPlayback = true;
-          _liveConnectWatchdog?.cancel();
-        }
-        final shouldAutoClearError = _streamErrorSelfHeal.onPlaybackPosition(
-          errorMessage: _errorMessage,
-          isPlaying: _isPlaying,
-          isBuffering: _isBuffering,
-          position: pos,
-        );
-        if (shouldAutoClearError) {
-          debugPrint(
-            '[PlayerPage] Auto-cleared mpv stream error after playback '
-            'advanced to ${pos.inMilliseconds}ms: $_errorMessage',
-          );
-        }
-        if (!_isDraggingSlider || shouldAutoClearError) {
-          setState(() {
-            if (!_isDraggingSlider) {
-              _position = pos;
-            }
-            if (shouldAutoClearError) {
-              _errorMessage = '';
-            }
-          });
-        }
+        _onPosition(pos);
       }),
     );
     _subs.add(
@@ -499,7 +544,8 @@ class _PlayerPageState extends State<PlayerPage> {
         if (dur.inMilliseconds > 0) {
           _hasReceivedValidPlayback = true;
         }
-        setState(() => _duration = dur);
+        _duration = dur;
+        _publishProgress();
         if (_pendingSeekMs > 0 && dur.inMilliseconds > 0) {
           final seekMs = _pendingSeekMs;
           _pendingSeekMs = 0;
@@ -615,16 +661,12 @@ class _PlayerPageState extends State<PlayerPage> {
       _nativeEdrTimeoutTimer?.cancel();
     }
 
-    setState(() {
-      _isPlaying = playing;
-      _isBuffering = buffering;
-      if (!_isDraggingSlider && posMs >= 0) {
-        _position = Duration(milliseconds: posMs);
-      }
-      if (durMs > 0) {
-        _duration = Duration(milliseconds: durMs);
-      }
-    });
+    _playing.value = playing;
+    _isBuffering = buffering;
+    if (posMs >= 0) _position = Duration(milliseconds: posMs);
+    if (durMs > 0) _duration = Duration(milliseconds: durMs);
+    _publishProgress();
+    _publishBufferStatus();
 
     if (completed && !widget.isLiveMode && _hasNextEpisode) {
       _playEpisode(_episodeIndex + 1, seekMs: 0);
@@ -671,6 +713,7 @@ class _PlayerPageState extends State<PlayerPage> {
       _isNativeEdrActive = true;
       _activeDoviEngine = ActiveDoviEngine.nativeAppleEdr;
       _isBuffering = true;
+      _publishBufferStatus();
     });
 
     final token = _activeProxyToken;
@@ -1135,7 +1178,6 @@ class _PlayerPageState extends State<PlayerPage> {
     _osdTimer?.cancel();
     _progressSaveTimer?.cancel();
     _hudHintTimer?.cancel();
-    _statsTimer?.cancel();
     _liveConnectWatchdog?.cancel();
     _liveZapDebouncer.cancel();
     _nativeEdrTimeoutTimer?.cancel();
@@ -1144,11 +1186,15 @@ class _PlayerPageState extends State<PlayerPage> {
       _nativeEdrChannel.setMethodCallHandler(null);
       unawaited(_nativeEdrChannel.invokeMethod<void>('dispose').catchError((_) {}));
     }
-    unawaited(_releaseActiveProxy());
+    unawaited(_releaseActiveProxy(notify: false));
     for (final sub in _subs) {
       sub.cancel();
     }
     _subs.clear();
+    _timeline.dispose();
+    _bufferStatus.dispose();
+    _telemetry.dispose();
+    _playing.dispose();
     _errorPrimaryFocusNode.dispose();
     _errorScopeNode.dispose();
     _osdAspectFocusNode.dispose();
@@ -1247,6 +1293,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _autoFallbackStep = 0;
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
+      _publishProgress();
+      _publishBufferStatus();
       _resolvingHint = ep.panProvider == 'baidu'
           ? '正在解析百度网盘 (会员原画 / 1080P 免限速)...'
           : (ep.isPanLink ? '正在解析 4K 原画直链...' : '正在加载视频流...');
@@ -1330,6 +1378,7 @@ class _PlayerPageState extends State<PlayerPage> {
   }) async {
     if (index < 0 || index >= _variants.length) return;
     final activeSeq = seq ?? ++_loadSeq;
+    _statsTimer?.cancel();
     final variant = _variants[index];
 
     if (!isAutoFallback) {
@@ -1348,6 +1397,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _mpvHwPixelFormat = null;
     _appliedDoviShaderKey = null;
     await _disposeNativeEdrPlayer();
+    if (!mounted || activeSeq != _loadSeq) return;
 
     if (preservePosition && _position.inMilliseconds > 2000) {
       _pendingSeekMs = _position.inMilliseconds;
@@ -1363,6 +1413,8 @@ class _PlayerPageState extends State<PlayerPage> {
       _errorMessage = '';
       _bufferedPosition = Duration.zero;
       _bufferingPercent = 0;
+      _publishProgress();
+      _publishBufferStatus();
       _activeDoviEngine = ActiveDoviEngine.none;
       _resolvingHint = shouldUseProxy
           ? (LocalStreamProxy.isPlaylistUrl(variant.url)
@@ -1403,6 +1455,12 @@ class _PlayerPageState extends State<PlayerPage> {
     }
 
     _activeProxyToken = prepared.proxyToken;
+    if (_activeProxyToken?.isNotEmpty == true) {
+      _statsTimer = Timer.periodic(
+        const Duration(milliseconds: 500),
+        (_) => _pollProxyTelemetry(),
+      );
+    }
     _isProxyAccelerated = prepared.isProxied;
     _activeStreamUrl = prepared.url;
     _activeStreamHeaders = prepared.headers;
@@ -1421,6 +1479,7 @@ class _PlayerPageState extends State<PlayerPage> {
 
     setState(() {
       _isResolving = false;
+      _publishBufferStatus();
       _qualityLabel =
           prepared.qualityLabel.isNotEmpty ? prepared.qualityLabel : '直链';
     });
@@ -1548,6 +1607,7 @@ class _PlayerPageState extends State<PlayerPage> {
       }
       if (!mounted || seq != _loadSeq) return;
       setState(() => _isResolving = false);
+      _publishBufferStatus();
       _scheduleOsdAutoHide();
 
       // Multi-line startup timeout watchdog: if a dead backup URL hangs without
@@ -1623,7 +1683,7 @@ class _PlayerPageState extends State<PlayerPage> {
     _loadCurrentMedia();
   }
 
-  void _persistWatchProgress() {
+  Future<void> _persistWatchProgress({bool periodic = false}) async {
     final vod = widget.vod;
     final ep = _currentEpisode;
     if (vod == null || ep == null) return;
@@ -1637,7 +1697,9 @@ class _PlayerPageState extends State<PlayerPage> {
     }
     final posMs = _position.inMilliseconds;
     final durMs = _duration.inMilliseconds;
-    widget.sourceManager.storage.upsertWatchHistory(
+    final progress = (vod.vodKey, _routeIndex, _episodeIndex, posMs, durMs);
+    if (periodic && !_isPlaying && progress == _lastSaved) return;
+    await widget.sourceManager.storage.upsertWatchHistory(
       WatchHistoryItem(
         vodKey: vod.vodKey,
         siteKey: vod.siteKey,
@@ -1653,6 +1715,7 @@ class _PlayerPageState extends State<PlayerPage> {
         updatedAt: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+    _lastSaved = progress;
   }
 
   // ---------------------------------------------------------------------------
@@ -2742,7 +2805,7 @@ class _PlayerPageState extends State<PlayerPage> {
                 // Gesture layer (tap to toggle OSD; double-tap left/center/right;
                 // mobile/tablet left-half brightness & right-half volume swipe)
                 Positioned.fill(
-                  child: PlayerTouchGestureLayer(
+                  child: PlayerTouchGestureLayer.realtime(
                     onTap: _toggleOsd,
                     onDoubleTapDown: (details) {
                       final dx = details.localPosition.dx;
@@ -2755,10 +2818,8 @@ class _PlayerPageState extends State<PlayerPage> {
                         _showHudHint(_isPlaying ? '暂停' : '播放');
                       }
                     },
-                    allowHorizontalSeek:
-                        !widget.isLiveMode && _duration.inMilliseconds > 0,
-                    currentPosition: _position,
-                    totalDuration: _duration,
+                    allowHorizontalSeek: !widget.isLiveMode,
+                    readProgress: () => (_position, _duration),
                     onHorizontalSeekCommit: (target) {
                       unawaited(_seekToPosition(target));
                     },
@@ -2766,46 +2827,51 @@ class _PlayerPageState extends State<PlayerPage> {
                 ),
 
                 // Buffering / Resolving indicator
-                if (_isResolving || (_isBuffering && !errorVisible))
-                  IgnorePointer(
-                    child: Center(
-                      child: Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 20,
-                          vertical: 14,
-                        ),
-                        decoration: BoxDecoration(
-                          color: const Color(0xCC0A0B0E),
-                          borderRadius: BorderRadius.circular(14),
-                          border: Border.all(color: CupoColors.hairline),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2.2,
-                                color: CupoColors.red,
+                ValueListenableBuilder(
+                  valueListenable: _bufferStatus,
+                  builder: (_, status, _) {
+                    if (!_isResolving && (!status.$1 || errorVisible)) {
+                      return const SizedBox.shrink();
+                    }
+                    return IgnorePointer(
+                      child: Center(
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 20,
+                            vertical: 14,
+                          ),
+                          decoration: BoxDecoration(
+                            color: const Color(0xCC0A0B0E),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(color: CupoColors.hairline),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2.2,
+                                  color: CupoColors.red,
+                                ),
                               ),
-                            ),
-                            const SizedBox(width: 12),
-                            Text(
-                              _isResolving
-                                  ? _resolvingHint
-                                  : _bufferingStatusLabel,
-                              style: const TextStyle(
-                                color: CupoColors.textPrimary,
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w500,
+                              const SizedBox(width: 12),
+                              Text(
+                                _isResolving ? _resolvingHint : status.$2,
+                                style: const TextStyle(
+                                  color: CupoColors.textPrimary,
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w500,
+                                ),
                               ),
-                            ),
-                          ],
+                            ],
+                          ),
                         ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
+                ),
 
                 // Center transient HUD hint (+10s, Volume, Speed, Pause)
                 if (_centerHudHint.isNotEmpty)
@@ -3146,37 +3212,43 @@ class _PlayerPageState extends State<PlayerPage> {
                   ),
                 ),
               ),
-              if (_topTelemetryLabel.isNotEmpty) ...[
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 9,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _isBuffering
-                        ? CupoColors.gold.withValues(alpha: 0.22)
-                        : Colors.white.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(
-                      color: _isBuffering
-                          ? CupoColors.gold.withValues(alpha: 0.5)
-                          : CupoColors.hairline,
+              ValueListenableBuilder(
+                valueListenable: _telemetry,
+                builder: (_, badge, _) {
+                  if (badge.$2.isEmpty) return const SizedBox.shrink();
+                  return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 9,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: badge.$1
+                            ? CupoColors.gold.withValues(alpha: 0.22)
+                            : Colors.white.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(
+                          color: badge.$1
+                              ? CupoColors.gold.withValues(alpha: 0.5)
+                              : CupoColors.hairline,
+                        ),
+                      ),
+                      child: Text(
+                        badge.$2,
+                        style: TextStyle(
+                          color: badge.$1
+                              ? CupoColors.gold
+                              : CupoColors.textPrimary,
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
                     ),
-                  ),
-                  child: Text(
-                    _topTelemetryLabel,
-                    style: TextStyle(
-                      color: _isBuffering
-                          ? CupoColors.gold
-                          : CupoColors.textPrimary,
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      fontFeatures: const [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-              ],
+                  );
+                },
+              ),
               if (_qualityLabel.isNotEmpty)
                 InkWell(
                   onTap: _canSwitchQualityOrRoute
@@ -3225,11 +3297,6 @@ class _PlayerPageState extends State<PlayerPage> {
   }
 
   Widget _buildBottomBar() {
-    final totalMs = _duration.inMilliseconds.toDouble();
-    final currentMs = _isDraggingSlider
-        ? _dragSliderMs
-        : _position.inMilliseconds.toDouble().clamp(0.0, totalMs > 0 ? totalMs : 1.0);
-
     return Container(
       decoration: const BoxDecoration(
         gradient: LinearGradient(
@@ -3246,65 +3313,86 @@ class _PlayerPageState extends State<PlayerPage> {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (!widget.isLiveMode)
-                Row(
-                  children: [
-                    Text(
-                      formatPlaybackTime(currentMs.round()),
-                      style: const TextStyle(
-                        color: CupoColors.textPrimary,
-                        fontSize: 12,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                    Expanded(
-                      child: Slider(
-                        value: totalMs > 0 ? currentMs.clamp(0.0, totalMs) : 0.0,
-                        max: totalMs > 0 ? totalMs : 1.0,
-                        onChangeStart: (v) {
-                          setState(() {
-                            _isDraggingSlider = true;
-                            _dragSliderMs = v;
-                          });
-                          _osdTimer?.cancel();
-                        },
-                        onChanged: (v) {
-                          setState(() => _dragSliderMs = v);
-                        },
-                        onChangeEnd: (v) {
-                          setState(() => _isDraggingSlider = false);
-                          unawaited(
-                            _seekToPosition(Duration(milliseconds: v.round())),
-                          );
-                          _scheduleOsdAutoHide();
-                        },
-                      ),
-                    ),
-                    Text(
-                      formatPlaybackTime(_duration.inMilliseconds),
-                      style: const TextStyle(
-                        color: CupoColors.textSecondary,
-                        fontSize: 12,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ],
+                ValueListenableBuilder(
+                  valueListenable: _timeline,
+                  builder: (_, progress, _) {
+                    final totalMs = progress.duration.inMilliseconds.toDouble();
+                    final currentMs = progress.preview ??
+                        progress.position.inMilliseconds
+                            .toDouble()
+                            .clamp(0.0, totalMs);
+                    return Row(
+                      children: [
+                        Text(
+                          formatPlaybackTime(currentMs.round()),
+                          style: const TextStyle(
+                            color: CupoColors.textPrimary,
+                            fontSize: 12,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: totalMs > 0
+                                ? currentMs.clamp(0.0, totalMs)
+                                : 0.0,
+                            max: totalMs > 0 ? totalMs : 1.0,
+                            secondaryTrackValue: progress
+                                .buffered.inMilliseconds
+                                .toDouble()
+                                .clamp(0.0, totalMs),
+                            onChangeStart: (v) {
+                              _isDraggingSlider = true;
+                              _dragSliderMs = v;
+                              _publishProgress();
+                              _osdTimer?.cancel();
+                            },
+                            onChanged: (v) {
+                              _dragSliderMs = v;
+                              _publishProgress();
+                            },
+                            onChangeEnd: (v) {
+                              _isDraggingSlider = false;
+                              _publishProgress();
+                              unawaited(
+                                _seekToPosition(
+                                    Duration(milliseconds: v.round())),
+                              );
+                              _scheduleOsdAutoHide();
+                            },
+                          ),
+                        ),
+                        Text(
+                          formatPlaybackTime(progress.duration.inMilliseconds),
+                          style: const TextStyle(
+                            color: CupoColors.textSecondary,
+                            fontSize: 12,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ],
+                    );
+                  },
                 ),
               const SizedBox(height: 4),
               Row(
                 children: [
-                  IconButton(
-                    onPressed: () {
-                      unawaited(_togglePlayOrPause());
-                      _wakeOsd();
-                    },
-                    icon: Icon(
-                      _isPlaying
-                          ? Icons.pause_rounded
-                          : Icons.play_arrow_rounded,
-                      size: 28,
-                      color: Colors.white,
+                  ValueListenableBuilder(
+                    valueListenable: _playing,
+                    builder: (_, playing, _) => IconButton(
+                      onPressed: () {
+                        unawaited(_togglePlayOrPause());
+                        _wakeOsd();
+                      },
+                      icon: Icon(
+                        playing
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        size: 28,
+                        color: Colors.white,
+                      ),
+                      tooltip: playing ? '暂停' : '播放',
                     ),
-                    tooltip: _isPlaying ? '暂停' : '播放',
                   ),
                   if (!widget.isLiveMode && _hasNextEpisode)
                     IconButton(

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 
@@ -95,6 +96,19 @@ class SourceManager extends ChangeNotifier {
   int _operation = 0;
   int _homeRequest = 0;
   int _catalogRevision = 0;
+  final _searches = <void Function()>{};
+
+  void _cancelSearches() {
+    for (final stop in _searches.toList()) {
+      stop();
+    }
+  }
+
+  void _catalogChanged() {
+    _catalogRevision++;
+    _cancelSearches();
+  }
+
   int get catalogRevision => _catalogRevision;
   int get selectionRevision => _operation;
   String get activeSourceId => activeSite?.sourceId ?? '';
@@ -186,6 +200,7 @@ class SourceManager extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _cancelSearches();
     _operation++;
     _homeRequest++;
     unawaited(_catvodJsEngine.dispose());
@@ -234,6 +249,7 @@ class SourceManager extends ChangeNotifier {
   }
 
   int _beginSelection({bool busy = false}) {
+    if (busy) _cancelSearches();
     final id = ++_operation;
     if (_isSwitchingRepo != busy) {
       _isSwitchingRepo = busy;
@@ -495,7 +511,7 @@ class SourceManager extends ChangeNotifier {
     _beginSelection();
     final old = activeSourceId;
     _sites = List.unmodifiable(updated);
-    _catalogRevision++;
+    _catalogChanged();
     if (DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) ||
         _activeSiteKey.isEmpty) {
       _activeSiteKey = site.key;
@@ -643,7 +659,7 @@ class SourceManager extends ChangeNotifier {
     if (updated.length == _sites.length) return;
     _beginSelection();
     _sites = List.unmodifiable(updated);
-    _catalogRevision++;
+    _catalogChanged();
     if (_activeSiteKey == siteKey) {
       _activeSiteKey =
           _sites.isNotEmpty ? _sites.first.key : DoubanDiscoveryEngine.siteKey;
@@ -1037,8 +1053,14 @@ class SourceManager extends ChangeNotifier {
     int concurrency = 4,
     List<SiteConfig>? sitesOverride,
   }) {
+    return SearchPosterIndex().search(this, keyword,
+        concurrency: concurrency, sitesOverride: sitesOverride);
+  }
+
+  Stream<SearchChunk> _search(String keyword, SearchPosterIndex posters,
+      int concurrency, List<SiteConfig>? sitesOverride) {
     final kw = keyword.trim();
-    if (kw.isEmpty) {
+    if (kw.isEmpty || concurrency < 1) {
       return const Stream<SearchChunk>.empty();
     }
 
@@ -1059,126 +1081,100 @@ class SourceManager extends ChangeNotifier {
       return const Stream<SearchChunk>.empty();
     }
 
+    final wogg = Queue<SiteConfig>();
+    final pan = Queue<SiteConfig>();
+    final normal = Queue<SiteConfig>();
+    for (final site in candidates) {
+      if (isWoggPrioritySite(siteName: site.name, siteKey: site.key)) {
+        wogg.add(site);
+      } else {
+        (isPanPrioritySite(site) ? pan : normal).add(site);
+      }
+    }
+    // With two slots, keep one open for an instant-play site even when
+    // cloud sources are pinned first in the results.
+    final groups = preferPanFirst && concurrency != 2
+        ? [wogg, pan, normal]
+        : [wogg, normal, pan];
+    var turn = 0;
+    SiteConfig? nextSite() {
+      for (var i = 0; i < groups.length; i++) {
+        final group = groups[turn++ % groups.length];
+        if (group.isNotEmpty) return group.removeFirst();
+      }
+      return null;
+    }
+
     final controller = StreamController<SearchChunk>();
-    var cancelled = false;
-    controller.onCancel = () {
-      cancelled = true;
-    };
+    final active = <SearchRequest>{};
+    void stop() {
+      _searches.remove(stop);
+      for (final request in active) {
+        request.cancel();
+      }
+      controller.close();
+    }
 
-    () async {
-      // Smart search priority:
-      // - Top-priority pan directory sites (e.g. wogg/玩偶) ALWAYS run at t=0
-      //   regardless of whether cloud-drive Cookie is bound.
-      // - Bound Quark/UC -> remaining 4K cloud-drive sites before CMS
-      // - Unbound -> instant-play CMS sites alongside wogg, then remaining pan
-      final woggSites = candidates
-          .where((s) => isWoggPrioritySite(siteName: s.name, siteKey: s.key))
-          .toList();
-      final otherPanSites = candidates
-          .where(
-            (s) =>
-                isPanPrioritySite(s) &&
-                !isWoggPrioritySite(siteName: s.name, siteKey: s.key),
-          )
-          .toList();
-      final normalSites = candidates.where((s) => !isPanPrioritySite(s)).toList();
-
-      final sharedPostersByTitle = <String, String>{};
-
-      Future<void> runBatch(
-        List<SiteConfig> batch,
-        bool isPan, {
-        int? batchConcurrency,
-      }) async {
-        if (batch.isEmpty || cancelled) return;
-        final cap = batchConcurrency ?? concurrency;
-        var nextIndex = 0;
-        final workerCount = cap < batch.length ? cap : batch.length;
-
-        Future<void> worker() async {
-          while (!cancelled) {
-            if (nextIndex >= batch.length) return;
-            final site = batch[nextIndex++];
-            try {
-              final rawItems = await (switch (site.type) {
-                SiteType.catvodJs => _catvodJsEngine.search(site, kw),
-                SiteType.panHtml => _panSiteEngine.search(site, kw),
-                SiteType.cmsJson || SiteType.cmsXml =>
-                  _cmsEngine.search(site, kw),
-              }).timeout(const Duration(seconds: 10));
-              final items = backfillMissingPostersInItems(
-                rawItems,
-                externalPosters: sharedPostersByTitle,
-              );
-              for (final item in items) {
-                final key = posterLookupKey(item.title);
-                final sanitized = PosterUrlSanitizer.sanitize(item.posterUrl);
-                if (key.isEmpty || sanitized.isEmpty) continue;
-                final existing = sharedPostersByTitle[key];
-                if (existing == null ||
-                    _posterQualityScore(sanitized) >
-                        _posterQualityScore(existing)) {
-                  sharedPostersByTitle[key] = sanitized;
-                }
-              }
-              if (!cancelled && !controller.isClosed) {
-                controller.add(
-                  SearchChunk(
-                    siteKey: site.key,
-                    siteName: site.name,
-                    isPanSite: isPan,
-                    items: items,
-                    completed: false,
-                  ),
-                );
-              }
-            } catch (e) {
-              if (!cancelled && !controller.isClosed) {
-                controller.add(
-                  SearchChunk(
-                    siteKey: site.key,
-                    siteName: site.name,
-                    isPanSite: isPan,
-                    items: const [],
-                    completed: false,
-                    error: e.toString(),
-                  ),
-                );
-              }
-            }
-          }
+    Future<void> worker() async {
+      while (!controller.isClosed) {
+        final site = nextSite();
+        if (site == null) return;
+        final request = SearchRequest();
+        active.add(request);
+        final isPan = isPanPrioritySite(site) ||
+            isWoggPrioritySite(siteName: site.name, siteKey: site.key);
+        try {
+          final raw = await request.run(
+              () => switch (site.type) {
+                    SiteType.catvodJs => _catvodJsEngine.search(site, kw),
+                    SiteType.panHtml => _panSiteEngine.search(site, kw),
+                    SiteType.cmsJson ||
+                    SiteType.cmsXml =>
+                      _cmsEngine.search(site, kw),
+                  },
+              shared: site.type == SiteType.catvodJs);
+          if (controller.isClosed) return;
+          controller.add(SearchChunk(
+            siteKey: site.key,
+            siteName: site.name,
+            isPanSite: isPan,
+            items: posters.add(raw),
+          ));
+        } catch (e) {
+          if (controller.isClosed) return;
+          controller.add(SearchChunk(
+            siteKey: site.key,
+            siteName: site.name,
+            isPanSite: isPan,
+            error: e.toString(),
+          ));
+        } finally {
+          active.remove(request);
         }
-
-        await Future.wait(List.generate(workerCount, (_) => worker()));
       }
+    }
 
-      // Run woggSites, otherPanSites, and normalSites concurrently so slow/dead
-      // pan mirrors NEVER starve fast CMS sites at "已聚合 0 条 · 0 站". The UI
-      // sorts emitted chunks via sortSearchChunks() to keep 玩偶哥哥 4K pinned #1.
-      await Future.wait([
-        runBatch(woggSites, true, batchConcurrency: woggSites.length),
-        runBatch(
-          otherPanSites,
-          true,
-          batchConcurrency: preferPanFirst ? 3 : 2,
-        ),
-        runBatch(normalSites, false, batchConcurrency: concurrency),
-      ]);
-
-      if (!cancelled && !controller.isClosed) {
-        controller.add(
-          const SearchChunk(
-            siteKey: '',
-            siteName: '',
-            isPanSite: false,
-            items: [],
-            completed: true,
-          ),
-        );
-        await controller.close();
-      }
-    }();
-
+    final revision = _catalogRevision;
+    controller.onListen = () async {
+      if (_disposed || revision != _catalogRevision) return stop();
+      _searches.add(stop);
+      await Future.wait(List.generate(
+        concurrency.clamp(1, candidates.length),
+        (_) => worker(),
+      ));
+      if (controller.isClosed) return;
+      _searches.remove(stop);
+      controller.add(const SearchChunk(
+        siteKey: '',
+        siteName: '',
+        isPanSite: false,
+        completed: true,
+      ));
+      await controller.close();
+    };
+    controller.onCancel = () {
+      if (!controller.isClosed) stop();
+    };
     return controller.stream;
   }
 
@@ -1398,7 +1394,7 @@ class SourceManager extends ChangeNotifier {
 
   Future<void> clearSubscription() async {
     _beginSelection();
-    if (_sites.isNotEmpty) _catalogRevision++;
+    if (_sites.isNotEmpty) _catalogChanged();
     _sites = const [];
     _multiRepoConfig = null;
     _inspections.clear();
@@ -1517,7 +1513,7 @@ class SourceManager extends ChangeNotifier {
           next.asMap().entries.any(
               (e) => !mapEquals(e.value.toJson(), _sites[e.key].toJson()))) {
         _sites = List.unmodifiable(next);
-        _catalogRevision++;
+        _catalogChanged();
       }
       final keep = _extractCatPawBundleUrls(_sites);
       cleanup = builtin
@@ -1577,5 +1573,121 @@ class SourceManager extends ChangeNotifier {
       return a.order.compareTo(b.order);
     });
     return copy;
+  }
+}
+
+/// Positions are stable within a site even when another group takes priority.
+typedef _PosterSlot = ({List<VodItem> items, int index, String key});
+
+class SearchPosterIndex {
+  final _keys = <String, String>{};
+  final _best = <String, String>{};
+  final _choices = <String, Set<String>>{};
+  final _pending = <String, List<_PosterSlot>>{};
+  final _byUrl = <String, List<_PosterSlot>>{};
+  final _blocked = <String>{};
+
+  Stream<SearchChunk> search(SourceManager manager, String keyword,
+          {int concurrency = 4, List<SiteConfig>? sitesOverride}) =>
+      manager._search(keyword, this, concurrency, sitesOverride);
+
+  bool needsPoster(String key) => _pending.containsKey(key);
+
+  Iterable<MapEntry<String, VodItem>> get missing sync* {
+    for (final entry in _pending.entries) {
+      final slot = entry.value.first;
+      yield MapEntry(entry.key, slot.items[slot.index]);
+    }
+  }
+
+  List<VodItem> add(List<VodItem> raw) {
+    final items = raw.toList(growable: false);
+    final touched = <String>{};
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
+      final key = _keys.putIfAbsent(
+          item.title, () => SourceManager.posterLookupKey(item.title));
+      final url = PosterUrlSanitizer.sanitize(item.posterUrl);
+      final slot = (items: items, index: i, key: key);
+      if (url.isNotEmpty && !_blocked.contains(url)) {
+        _register(key, url);
+        _assign(slot, url);
+      } else {
+        _assign(slot, '');
+      }
+      touched.add(key);
+    }
+    for (final key in touched) {
+      _fill(key);
+    }
+    return items;
+  }
+
+  void _assign(_PosterSlot slot, String url) {
+    final item = slot.items[slot.index];
+    if (url != item.posterUrl) {
+      slot.items[slot.index] = item.copyWith(posterUrl: url);
+    }
+    if (url.isNotEmpty) {
+      (_byUrl[url] ??= []).add(slot);
+    } else if (slot.key.isNotEmpty) {
+      (_pending[slot.key] ??= []).add(slot);
+    }
+  }
+
+  void _register(String key, String url) {
+    if (key.isEmpty) return;
+    (_choices[key] ??= {}).add(url);
+    _consider(key, url);
+  }
+
+  void _consider(String key, String url) {
+    final best = _best[key];
+    if (best == null ||
+        SourceManager._posterQualityScore(url) >
+            SourceManager._posterQualityScore(best)) {
+      _best[key] = url;
+    }
+  }
+
+  bool _fill(String key) {
+    final url = _best[key];
+    if (url == null) return false;
+    final waiting = _pending.remove(key);
+    if (waiting == null) return false;
+    for (final slot in waiting) {
+      _assign(slot, url);
+    }
+    return true;
+  }
+
+  bool supply(String key, String raw) {
+    final url = PosterUrlSanitizer.sanitize(raw);
+    if (url.isEmpty || _blocked.contains(url)) return false;
+    _register(key, url);
+    return _fill(key);
+  }
+
+  bool reject(String url) {
+    final affected = _byUrl.remove(url);
+    if (affected == null) return false;
+    _blocked.add(url);
+    final keys = <String>{};
+    for (final slot in affected) {
+      keys.add(slot.key);
+      _assign(slot, '');
+    }
+    for (final key in keys) {
+      final choices = _choices[key];
+      choices?.remove(url);
+      if (_best[key] == url) {
+        _best.remove(key);
+        for (final other in choices!) {
+          _consider(key, other);
+        }
+      }
+      _fill(key);
+    }
+    return true;
   }
 }

@@ -1214,6 +1214,43 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Widget _downloadLabel(UpdateService updater, bool isAndroid) =>
+      ValueListenableBuilder<double>(
+        valueListenable: updater.progress,
+        builder: (_, _, _) =>
+            Text(_installUpdateButtonLabel(updater, isAndroid)),
+      );
+
+  Widget _downloadStatus(UpdateService updater, {required bool banner}) =>
+      ValueListenableBuilder<double>(
+        valueListenable: updater.progress,
+        builder: (_, progress, _) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            LinearProgressIndicator(
+              value: updater.status == UpdateActionStatus.verifying
+                  ? null
+                  : progress.clamp(0.0, 1.0),
+              color: CupoColors.red,
+              backgroundColor:
+                  Colors.white.withValues(alpha: banner ? 0.14 : 0.12),
+            ),
+            SizedBox(height: banner ? 5 : 6),
+            Text(
+              updater.status == UpdateActionStatus.verifying
+                  ? '正在校验安装包 SHA-256 完整性...'
+                  : '下载进度 ${(progress * 100).round()}%'
+                      '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
+              style: TextStyle(
+                color: banner ? CupoColors.textPrimary : CupoColors.textMuted,
+                fontSize: 11.5,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ],
+        ),
+      );
+
   String _installUpdateButtonLabel(UpdateService updater, bool isAndroid) {
     if (updater.status == UpdateActionStatus.downloading) {
       return '下载中 ${(updater.downloadProgress * 100).round()}%';
@@ -1435,25 +1472,7 @@ class _SettingsPageState extends State<SettingsPage> {
           ],
           if (showProgress) ...[
             const SizedBox(height: 10),
-            LinearProgressIndicator(
-              value: updater.status == UpdateActionStatus.verifying
-                  ? null
-                  : updater.downloadProgress.clamp(0.0, 1.0),
-              color: CupoColors.red,
-              backgroundColor: Colors.white.withValues(alpha: 0.14),
-            ),
-            const SizedBox(height: 5),
-            Text(
-              updater.status == UpdateActionStatus.verifying
-                  ? '正在校验安装包 SHA-256 完整性...'
-                  : '下载进度 ${(updater.downloadProgress * 100).round()}%'
-                      '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
-              style: const TextStyle(
-                color: CupoColors.textPrimary,
-                fontSize: 11.5,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
+            _downloadStatus(updater, banner: true),
           ],
           const SizedBox(height: 12),
           Wrap(
@@ -1480,7 +1499,7 @@ class _SettingsPageState extends State<SettingsPage> {
                             : Icons.open_in_new_rounded,
                         size: 17,
                       ),
-                label: Text(_installUpdateButtonLabel(updater, isAndroid)),
+                label: _downloadLabel(updater, isAndroid),
               ),
             ],
           ),
@@ -1632,25 +1651,7 @@ class _SettingsPageState extends State<SettingsPage> {
               ],
               if (showProgress) ...[
                 const SizedBox(height: 10),
-                LinearProgressIndicator(
-                  value: updater.status == UpdateActionStatus.verifying
-                      ? null
-                      : updater.downloadProgress.clamp(0.0, 1.0),
-                  color: CupoColors.red,
-                  backgroundColor: Colors.white.withValues(alpha: 0.12),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  updater.status == UpdateActionStatus.verifying
-                      ? '正在校验安装包 SHA-256 完整性...'
-                      : '下载进度 ${(updater.downloadProgress * 100).round()}%'
-                          '${updater.totalBytes > 0 ? ' (${(updater.downloadedBytes / (1024 * 1024)).toStringAsFixed(1)} / ${(updater.totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB)' : ''}',
-                  style: const TextStyle(
-                    color: CupoColors.textMuted,
-                    fontSize: 11.5,
-                    fontFeatures: [FontFeature.tabularFigures()],
-                  ),
-                ),
+                _downloadStatus(updater, banner: false),
               ],
               const SizedBox(height: 12),
               Wrap(
@@ -1698,7 +1699,7 @@ class _SettingsPageState extends State<SettingsPage> {
                                   : Icons.open_in_new_rounded,
                               size: 17,
                             ),
-                      label: Text(_installUpdateButtonLabel(updater, isAndroid)),
+                      label: _downloadLabel(updater, isAndroid),
                     ),
                 ],
               ),

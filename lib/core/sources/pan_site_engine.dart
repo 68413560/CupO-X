@@ -48,6 +48,7 @@ class PanSiteEngine {
       'User-Agent': DohResolver.compatUserAgent,
     };
     final html = await _http.getTextWithDohBypass(url, headers: headers);
+    SearchRequest.current?.check();
     if (html.trim().length < 200) {
       return _http.getTextWithDohBypass(
         url,
@@ -522,11 +523,13 @@ class PanSiteEngine {
     final candidates = _buildSearchRouteCandidates(site, base, encoded, page);
 
     for (final candidate in candidates) {
+      SearchRequest.current?.check();
       if (onlyRouteIndex != null && candidate.routeIndex != onlyRouteIndex) {
         continue;
       }
       try {
         final html = await _fetchHtml(candidate.url, site);
+        SearchRequest.current?.check();
         final items = parseSearchHtml(html, site);
         final lower = html.toLowerCase();
         final looksValidHtml = lower.contains('<html') ||
@@ -549,6 +552,7 @@ class PanSiteEngine {
       } on DohRouteNotFoundException {
         // Explicit 404/410 route miss — try next MacCMS search route.
       } on DioException catch (e) {
+        if (CancelToken.isCancel(e)) rethrow;
         final status = e.response?.statusCode ?? 0;
         if (status == 404 || status == 410) {
           // Route not found — try next MacCMS search route.
@@ -1123,6 +1127,7 @@ class PanSiteEngine {
     if (proxy == null || items.isEmpty) return items;
     final out = <VodItem>[];
     for (final item in items) {
+      SearchRequest.current?.check();
       out.add(await _maybeProxySingleItem(item, site));
     }
     return out;

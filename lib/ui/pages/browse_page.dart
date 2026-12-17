@@ -353,8 +353,18 @@ class BrowsePageState extends State<BrowsePage> {
     return KeyEventResult.ignored;
   }
 
+  bool _visible = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final wasVisible = _visible;
+    _visible = TickerMode.valuesOf(context).enabled;
+    if (_visible && !wasVisible) _onManagerChanged();
+  }
+
   void _onManagerChanged() {
-    if (!mounted) return;
+    if (!mounted || !_visible) return;
     final activeKey = widget.sourceManager.activeSourceId;
     if (activeKey != _lastSourceId) {
       _syncSiteAndLoad();

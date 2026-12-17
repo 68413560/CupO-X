@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io' as io;
 import 'dart:typed_data';
@@ -8,6 +9,35 @@ import 'package:dio/io.dart';
 import 'doh_resolver.dart';
 import 'gbk_decoder.dart';
 import 'json_comment_stripper.dart';
+
+/// Scope one site's async calls without changing engine signatures or
+/// cancelling other consumers of the same HTTP client.
+class SearchRequest {
+  final _token = CancelToken();
+  static SearchRequest? get current =>
+      Zone.current[SearchRequest] as SearchRequest?;
+
+  void cancel() => _token.cancel();
+
+  void check() {
+    final error = _token.cancelError;
+    if (error != null) throw error;
+  }
+
+  Future<T> run<T>(Future<T> Function() load, {bool shared = false}) {
+    // JS module initialization may serve unrelated callers. Cancel just
+    // this consumer's wait, without binding its token to shared work.
+    final result =
+        shared ? load() : runZoned(load, zoneValues: {SearchRequest: this});
+    return Future.any([
+      result,
+      _token.whenCancel.then<T>((error) => throw error),
+    ]).timeout(const Duration(seconds: 10), onTimeout: () {
+      cancel();
+      throw TimeoutException('搜索超时');
+    });
+  }
+}
 
 /// Unified cross-platform HTTP client built on [Dio] with generous timeouts,
 /// redirect support, standard mobile/desktop User-Agents, lenient JSON
@@ -205,10 +235,12 @@ class HttpClient {
   Future<Response<T>> _request<T>(
     String url, {
     required Options options,
+    SearchRequest? directSearch,
     String method = 'GET',
     Map<String, dynamic>? queryParameters,
     Object? data,
   }) async {
+    final request = SearchRequest.current;
     final follow = options.followRedirects ?? _dio.options.followRedirects;
     final validate = options.validateStatus ?? _dio.options.validateStatus;
     final headers = options.headers!;
@@ -217,15 +249,25 @@ class HttpClient {
           follow &&
           (method != 'POST' || code == 303) &&
           const {301, 302, 303, 307, 308}.contains(code);
-      final response = await _dio.request<T>(
-        url,
-        data: data,
-        queryParameters: queryParameters,
-        options: options.copyWith(
-            method: method,
-            followRedirects: false,
-            validateStatus: (code) => redirect(code) || validate(code)),
+      request?.check();
+      final hop = options.copyWith(
+        method: method,
+        connectTimeout: request != null && directSearch == null
+            ? options.receiveTimeout
+            : null,
+        followRedirects: false,
+        validateStatus: (code) => redirect(code) || validate(code),
       );
+      final response = directSearch == null
+          ? await _dio.request<T>(
+              url,
+              cancelToken: request?._token,
+              data: data,
+              queryParameters: queryParameters,
+              options: hop,
+            )
+          : await _searchDirectHop<T>(directSearch, url, hop);
+      request?.check();
       final location = response.headers.value('location');
       if (!redirect(response.statusCode) || location == null) return response;
       if (hops >= _dio.options.maxRedirects) {
@@ -405,18 +447,24 @@ class HttpClient {
     Duration fallbackTimeout = const Duration(seconds: 5),
   }) async {
     try {
-      final text = await getText(
+      final primary = getText(
         url,
         headers: headers,
         mobileUa: mobileUa,
         receiveTimeout: primaryTimeout,
-      ).timeout(primaryTimeout);
+      );
+      // Dio owns the search timeout. A detached Future.timeout would leave
+      // the primary transfer running concurrently with its fallback.
+      final text = SearchRequest.current == null
+          ? await primary.timeout(primaryTimeout)
+          : await primary;
+      SearchRequest.current?.check();
       if (text.trim().isNotEmpty &&
           !DohResolver.isBlockedResponse(statusCode: 200, body: text)) {
         return text;
       }
     } catch (_) {
-      // Fall through to DoH + physical NIC direct bypass.
+      SearchRequest.current?.check();
     }
     return getTextWithDohBypass(
       url,
@@ -444,6 +492,7 @@ class HttpClient {
       primaryTimeout: primaryTimeout,
       fallbackTimeout: fallbackTimeout,
     );
+    SearchRequest.current?.check();
     return decodeLenientJson(text, allowComments: allowComments);
   }
 
@@ -462,12 +511,107 @@ class HttpClient {
       ...auth.authHeaders,
       ...?headers,
     };
+    final request = SearchRequest.current;
+    if (request != null) {
+      return _searchText(
+          request, auth.cleanUrl, mergedHeaders, receiveTimeout, forceBypass);
+    }
     return dohResolver.getTextWithBypass(
       auth.cleanUrl,
       headers: mergedHeaders.isEmpty ? null : mergedHeaders,
       receiveTimeout: receiveTimeout,
       forceBypass: forceBypass,
     );
+  }
+
+  // The shared resolver has no per-consumer cancellation API. Keep DNS
+  // shared, and bind each actual transfer (including redirects) to the site.
+  Future<String> _searchText(SearchRequest request, String url,
+      Map<String, String> headers, Duration? timeout, bool forceBypass) async {
+    request.check();
+    if (!headers.keys.any((key) => key.toLowerCase() == 'user-agent')) {
+      headers['User-Agent'] = DohResolver.compatUserAgent;
+    }
+    if (!forceBypass) {
+      try {
+        final text =
+            await getText(url, headers: headers, receiveTimeout: timeout);
+        request.check();
+        if (!DohResolver.isBlockedResponse(statusCode: 200, body: text)) {
+          return text;
+        }
+      } on DioException catch (e) {
+        request.check();
+        final code = e.response?.statusCode;
+        if (code == 404 ||
+            code == 410 ||
+            io.InternetAddress.tryParse(Uri.parse(url).host) != null) {
+          rethrow;
+        }
+      }
+    }
+    final response = await _request<String>(
+      url,
+      directSearch: request,
+      options: Options(
+        headers: headers,
+        responseType: ResponseType.plain,
+        receiveTimeout: timeout,
+        followRedirects: true,
+      ),
+    );
+    return response.data ?? '';
+  }
+
+  // Pin one hop only. _request handles the redirect limit and removes
+  // sensitive headers before resolving the next origin.
+  Future<Response<T>> _searchDirectHop<T>(
+      SearchRequest request, String url, Options hop) async {
+    final host = Uri.parse(url).host;
+    final useDns =
+        host != 'localhost' && io.InternetAddress.tryParse(host) == null;
+    final ips = useDns ? await dohResolver.resolveA(host) : [host];
+    request.check();
+    late final physical = dohResolver.pickPreferredPhysicalIpv4();
+    DioException? lastError;
+    for (final ip in ips) {
+      final canBind =
+          useDns && io.InternetAddress.tryParse(ip)?.isLoopback != true;
+      final source = canBind ? await physical : null;
+      for (final address in [?source, null]) {
+        request.check();
+        final direct = DohResolver.createSniIpDio(
+            host: host, ip: ip, sourceAddress: address);
+        try {
+          final response = await direct.request<T>(
+            url,
+            cancelToken: request._token,
+            options: hop,
+          );
+          request.check();
+          final body = response.data;
+          if (body is String &&
+              DohResolver.isBlockedResponse(
+                  statusCode: response.statusCode, body: body)) {
+            throw DioException(
+                requestOptions: response.requestOptions,
+                response: response,
+                message: '站点拒绝访问');
+          }
+          return response;
+        } on DioException catch (e) {
+          request.check();
+          final code = e.response?.statusCode;
+          if (code == 404 || code == 410) rethrow;
+          lastError = e;
+        } finally {
+          direct.close(force: true);
+        }
+      }
+    }
+    throw lastError ??
+        DioException(
+            requestOptions: RequestOptions(path: url), message: 'DNS 无结果');
   }
 
   Future<dynamic> getJson(
