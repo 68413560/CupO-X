@@ -9,6 +9,7 @@ import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
 import '../widgets/lan_push_qr_dialog.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 
@@ -97,6 +98,15 @@ class _HomePageState extends State<HomePage> {
       }).catchError((_) {});
     }
     if (notify && mounted) setState(() {});
+  }
+
+  Future<void> _showMultiRepoSwitcher() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted || msg == null || msg.isEmpty) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _showLanPushQrDialog() async {
@@ -331,13 +341,36 @@ class _HomePageState extends State<HomePage> {
                   ),
                   const SizedBox(width: 10),
                   if (manager.activeSite != null)
-                    Text(
-                      manager.activeSite!.name,
-                      style: const TextStyle(
-                        color: CupoColors.textSecondary,
-                        fontSize: 13,
+                    Flexible(
+                      child: Text(
+                        manager.activeSite!.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          color: CupoColors.textSecondary,
+                          fontSize: 13,
+                        ),
                       ),
                     ),
+                  if (manager.isMultiRepo) ...[
+                    const SizedBox(width: 10),
+                    CupoFocusPill(
+                      key: const ValueKey('home_quick_switch_repo_btn'),
+                      label: '换仓',
+                      selected: false,
+                      fontSize: 12,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 5,
+                      ),
+                      leading: const Icon(
+                        Icons.layers_rounded,
+                        size: 14,
+                        color: CupoColors.gold,
+                      ),
+                      onSelect: _showMultiRepoSwitcher,
+                    ),
+                  ],
                   const Spacer(),
                   if (manager.isLoadingHome)
                     const SizedBox(

@@ -372,6 +372,7 @@ class CupoFocusableBox extends StatefulWidget {
     this.onFocusChange,
     this.onHoverChange,
     this.onLongPress,
+    this.onKeyEvent,
   });
 
   final VoidCallback? onTap;
@@ -384,6 +385,7 @@ class CupoFocusableBox extends StatefulWidget {
   final bool ensureVisibleOnFocus;
   final ValueChanged<bool>? onFocusChange;
   final ValueChanged<bool>? onHoverChange;
+  final KeyEventResult Function(FocusNode node, KeyEvent event)? onKeyEvent;
 
   @override
   State<CupoFocusableBox> createState() => _CupoFocusableBoxState();
@@ -422,8 +424,12 @@ class _CupoFocusableBoxState extends State<CupoFocusableBox> {
         }
         widget.onFocusChange?.call(focused);
       },
-      onKeyEvent: (_, event) {
+      onKeyEvent: (node, event) {
         CupoFocusNavigationTracker.recordKeyEvent(event);
+        final customResult = widget.onKeyEvent?.call(node, event);
+        if (customResult == KeyEventResult.handled) {
+          return KeyEventResult.handled;
+        }
         if (event is KeyDownEvent &&
             widget.onTap != null &&
             isTvActivateKey(event.logicalKey)) {

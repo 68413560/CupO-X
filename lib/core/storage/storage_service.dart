@@ -27,6 +27,7 @@ class StorageService {
   static const String localLiveUrlPrefix = 'local://pushed_lives/';
 
   static const String _kSubscriptionUrl = 'cupox.subscription_url';
+  static const String _kMultiRepoConfigJson = 'cupox.multi_repo_config_json';
   static const String _kSitesJson = 'cupox.sites_json';
   static const String _kActiveSiteKey = 'cupox.active_site_key';
   static const String _kLiveSourcesJson = 'cupox.live_sources_json';
@@ -87,6 +88,31 @@ class StorageService {
 
   Future<void> setSubscriptionUrl(String url) async {
     await _requirePrefs.setString(_kSubscriptionUrl, url.trim());
+  }
+
+  MultiRepoConfig? getMultiRepoConfig() {
+    final raw = _requirePrefs.getString(_kMultiRepoConfigJson);
+    if (raw == null || raw.isEmpty) return null;
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) return null;
+      final config =
+          MultiRepoConfig.fromJson(Map<String, dynamic>.from(decoded));
+      return config.isMultiRepo ? config : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<void> saveMultiRepoConfig(MultiRepoConfig? config) async {
+    if (config == null || !config.isMultiRepo) {
+      await _requirePrefs.remove(_kMultiRepoConfigJson);
+      return;
+    }
+    await _requirePrefs.setString(
+      _kMultiRepoConfigJson,
+      jsonEncode(config.toJson()),
+    );
   }
 
   List<SiteConfig> getSites() {

@@ -18,6 +18,7 @@ import '../pages/player_page.dart';
 import '../pages/search_page.dart';
 import '../pages/settings_page.dart';
 import '../theme/cupo_theme.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/tv_focusable.dart';
 
 class _NavDestination {
@@ -96,6 +97,8 @@ class _CupoShellState extends State<CupoShell> {
     _destinations.length,
     (i) => FocusNode(debugLabel: 'CupoRailTab_$i'),
   );
+  final FocusNode _repoSwitchNode =
+      FocusNode(debugLabel: 'CupoRailRepoSwitch');
   final FocusNode _siteSwitchNode =
       FocusNode(debugLabel: 'CupoRailSiteSwitch');
 
@@ -124,6 +127,7 @@ class _CupoShellState extends State<CupoShell> {
 
   List<FocusNode> get _railOrderNodes => [
         ..._railItemNodes,
+        if (widget.sourceManager.isMultiRepo) _repoSwitchNode,
         _siteSwitchNode,
       ];
 
@@ -149,6 +153,10 @@ class _CupoShellState extends State<CupoShell> {
       n.canRequestFocus = enabled;
       n.skipTraversal = !enabled;
     }
+    if (!widget.sourceManager.isMultiRepo) {
+      _repoSwitchNode.canRequestFocus = false;
+      _repoSwitchNode.skipTraversal = true;
+    }
   }
 
   @override
@@ -160,6 +168,7 @@ class _CupoShellState extends State<CupoShell> {
     for (final node in _railItemNodes) {
       node.dispose();
     }
+    _repoSwitchNode.dispose();
     _siteSwitchNode.dispose();
     _railScopeNode.dispose();
     _contentScopeNode.dispose();
@@ -419,6 +428,18 @@ class _CupoShellState extends State<CupoShell> {
 
     if (isTvActivateKey(key)) {
       final primary = FocusManager.instance.primaryFocus;
+      if (widget.sourceManager.isMultiRepo &&
+          (primary == _repoSwitchNode || _repoSwitchNode.hasFocus)) {
+        _tabFocusTimer?.cancel();
+        if (_railFocused) {
+          setState(() {
+            _railFocused = false;
+            _syncRailFocusLock();
+          });
+        }
+        _showMultiRepoSwitcherDialog();
+        return KeyEventResult.handled;
+      }
       if (primary == _siteSwitchNode || _siteSwitchNode.hasFocus) {
         _tabFocusTimer?.cancel();
         if (_railFocused) {
@@ -668,9 +689,25 @@ class _CupoShellState extends State<CupoShell> {
     await _playItemDirect(stub);
   }
 
+  Future<void> _showMultiRepoSwitcherDialog() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted) return;
+    if (msg != null && msg.isNotEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    }
+    setState(() => _railFocused = false);
+    _focusContentFirst();
+  }
+
   Future<void> _showSiteSwitcherDialog() async {
     final sites = widget.sourceManager.allBrowsableSites;
     final activeKey = widget.sourceManager.activeSite?.key ?? '';
+    final isMultiRepo = widget.sourceManager.isMultiRepo;
+    final activeRepoLabel = widget.sourceManager.activeRepoDisplayName;
+    var openRepoSwitcherAfterClose = false;
 
     await showDialog<void>(
       context: context,
@@ -770,6 +807,18 @@ class _CupoShellState extends State<CupoShell> {
           ),
         ),
         actions: [
+          if (isMultiRepo)
+            TextButton.icon(
+              key: const ValueKey('site_dialog_switch_repo_btn'),
+              onPressed: () {
+                openRepoSwitcherAfterClose = true;
+                Navigator.of(ctx).pop();
+              },
+              icon: const Icon(Icons.layers_rounded, size: 16),
+              label: Text(
+                activeRepoLabel.isNotEmpty ? '换仓 · $activeRepoLabel' : '切换仓库',
+              ),
+            ),
           TextButton(
             onPressed: () {
               Navigator.of(ctx).pop();
@@ -785,6 +834,10 @@ class _CupoShellState extends State<CupoShell> {
       ),
     );
     if (mounted) {
+      if (openRepoSwitcherAfterClose) {
+        await _showMultiRepoSwitcherDialog();
+        return;
+      }
       setState(() => _railFocused = false);
       _focusContentFirst();
     }
@@ -1022,6 +1075,36 @@ class _CupoShellState extends State<CupoShell> {
                               ),
                             ),
 
+                            // Bottom quick multi-repo switcher (only in multi-repo mode)
+                            if (widget.sourceManager.isMultiRepo)
+                              Padding(
+                                padding:
+                                    const EdgeInsets.fromLTRB(10, 6, 10, 2),
+                                child: _RailNavTile(
+                                  key: const ValueKey('rail_quick_switch_repo_btn'),
+                                  focusNode: _repoSwitchNode,
+                                  canRequestFocus: _railFocusable,
+                                  skipTraversal: !_railFocusable,
+                                  icon: Icons.layers_rounded,
+                                  label:
+                                      '换仓 · ${widget.sourceManager.activeRepoDisplayName}',
+                                  selected: false,
+                                  expanded: _railExpanded,
+                                  accentIconColor: CupoColors.gold,
+                                  onFocusGained: () => _tabFocusTimer?.cancel(),
+                                  onTap: () {
+                                    _tabFocusTimer?.cancel();
+                                    if (_railFocused) {
+                                      setState(() {
+                                        _railFocused = false;
+                                        _syncRailFocusLock();
+                                      });
+                                    }
+                                    _showMultiRepoSwitcherDialog();
+                                  },
+                                ),
+                              ),
+
                             // Bottom quick site switcher (confirm-only, never
                             // auto-opens dialog when merely focused)
                             Padding(
@@ -1079,6 +1162,46 @@ class _CupoShellState extends State<CupoShell> {
                   children: [
                     const CupoBrandMark(logoSize: 28, fontSize: 17),
                     const Spacer(),
+                    if (widget.sourceManager.isMultiRepo) ...[
+                      InkWell(
+                        key: const ValueKey('mobile_quick_switch_repo_btn'),
+                        onTap: _showMultiRepoSwitcherDialog,
+                        borderRadius: BorderRadius.circular(20),
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 6,
+                          ),
+                          decoration: BoxDecoration(
+                            color: CupoColors.gold.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: CupoColors.gold.withValues(alpha: 0.5),
+                            ),
+                          ),
+                          child: const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.layers_rounded,
+                                size: 14,
+                                color: CupoColors.gold,
+                              ),
+                              SizedBox(width: 4),
+                              Text(
+                                '换仓',
+                                style: TextStyle(
+                                  color: CupoColors.gold,
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
                     InkWell(
                       onTap: _showSiteSwitcherDialog,
                       borderRadius: BorderRadius.circular(20),
@@ -1171,6 +1294,7 @@ class _CupoShellState extends State<CupoShell> {
 
 class _RailNavTile extends StatefulWidget {
   const _RailNavTile({
+    super.key,
     required this.focusNode,
     required this.canRequestFocus,
     required this.skipTraversal,

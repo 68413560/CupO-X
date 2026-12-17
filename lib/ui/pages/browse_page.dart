@@ -10,6 +10,7 @@ import '../../core/sources/source_manager.dart';
 import '../../core/utils/title_cleaner.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/cinema_backdrop.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/poster_card.dart';
 import '../widgets/tv_focusable.dart';
 
@@ -579,6 +580,15 @@ class BrowsePageState extends State<BrowsePage> {
     }
   }
 
+  Future<void> _showMultiRepoSwitcher() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted || msg == null || msg.isEmpty) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
   void _onScroll() {
     if (!_scrollController.hasClients) return;
     final pos = _scrollController.position;
@@ -760,6 +770,27 @@ class BrowsePageState extends State<BrowsePage> {
                         },
                       ),
                     ),
+                    if (widget.sourceManager.isMultiRepo)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: CupoFocusPill(
+                          key: const ValueKey('browse_quick_switch_repo_btn'),
+                          label: '换仓',
+                          selected: false,
+                          autoSelectOnFocus: false,
+                          onKeyEvent: _handleTopBarKeyEvent,
+                          leading: const Icon(
+                            Icons.layers_rounded,
+                            size: 14,
+                            color: CupoColors.gold,
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 11,
+                            vertical: 8,
+                          ),
+                          onSelect: _showMultiRepoSwitcher,
+                        ),
+                      ),
                     Padding(
                       padding: EdgeInsets.only(right: rightPad),
                       child: CupoFocusPill(

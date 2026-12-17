@@ -19,6 +19,7 @@ import '../../core/update/update_service.dart';
 import '../../core/utils/http_client.dart';
 import '../theme/cupo_theme.dart';
 import '../widgets/lan_push_qr_dialog.dart';
+import '../widgets/multi_repo_switcher_dialog.dart';
 import '../widgets/tv_focusable.dart';
 
 /// Complete Cinema Settings Page:
@@ -66,6 +67,7 @@ class _SettingsPageState extends State<SettingsPage> {
 
   String _persistedSubscriptionUrl = '';
   bool _isImporting = false;
+  bool _isRefreshingRepo = false;
   CloudAccountInfo? _quarkAccount;
   CloudAccountInfo? _ucAccount;
   CloudAccountInfo? _baiduAccount;
@@ -208,10 +210,30 @@ class _SettingsPageState extends State<SettingsPage> {
             ? widget.sourceManager.storage.subscriptionUrl
             : url,
       );
-      final msg =
-          '导入 ${res.sites.length} 个跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源'
-          '${res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : ''}';
-      _toast(msg);
+      final multi = res.multiRepo;
+      if (multi != null && multi.isMultiRepo) {
+        if (res.sites.isEmpty && res.lives.isEmpty) {
+          final hint = res.isAndroidJarOnly
+              ? SubscriptionLoader.kAndroidJarOnlyMessage
+              : '默认线路暂不可用，请点击「切换线路 / 仓库」选择其他线路';
+          _toast('已保存多仓列表（共 ${multi.totalOptionCount} 条线路），$hint');
+        } else {
+          final skipText =
+              res.skippedJarCount > 0 ? '，跳过 ${res.skippedJarCount} 个安卓 .jar 源' : '';
+          final liveText =
+              res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : '';
+          _toast(
+            '已加载多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），导入 ${res.sites.length} 个站源$skipText$liveText',
+          );
+        }
+      } else if (res.isAndroidJarOnly) {
+        _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
+      } else {
+        final msg =
+            '导入 ${res.sites.length} 个跨平台站源，已跳过 ${res.skippedJarCount} 个安卓 .jar 站源'
+            '${res.lives.isNotEmpty ? '，同步 ${res.lives.length} 个直播源' : ''}';
+        _toast(msg);
+      }
       if (res.sites.isNotEmpty) {
         unawaited(widget.sourceManager.loadHome(forceRefresh: true));
       }
@@ -309,6 +331,44 @@ class _SettingsPageState extends State<SettingsPage> {
     );
   }
 
+  Future<void> _openMultiRepoSwitcher() async {
+    final msg = await showMultiRepoSwitcherDialog(
+      context,
+      sourceManager: widget.sourceManager,
+    );
+    if (!mounted) return;
+    if (msg != null && msg.isNotEmpty) {
+      _toast(msg);
+    }
+  }
+
+  Future<void> _refreshMultiRepoSubscription() async {
+    if (_isRefreshingRepo || _isImporting) return;
+    setState(() => _isRefreshingRepo = true);
+    try {
+      final res = await widget.sourceManager.refreshSubscription();
+      if (!mounted) return;
+      if (res == null) {
+        _toast('当前未保存外层多仓地址，无法远程刷新');
+      } else if (res.isAndroidJarOnly) {
+        _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
+      } else {
+        final label = res.multiRepo?.displayLabel ?? '';
+        final prefix = label.isNotEmpty ? '多仓「$label」已刷新，' : '订阅已刷新，';
+        _toast('$prefix当前加载 ${res.sites.length} 个跨平台站源');
+        if (res.sites.isNotEmpty) {
+          unawaited(widget.sourceManager.loadHome(forceRefresh: true));
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        _toast('刷新多仓失败：${HttpClient.redactCredentialsInText('$e')}');
+      }
+    } finally {
+      if (mounted) setState(() => _isRefreshingRepo = false);
+    }
+  }
+
   Future<void> _showPasteJsonImportDialog() async {
     final rawJson = await showDialog<String>(
       context: context,
@@ -316,26 +376,42 @@ class _SettingsPageState extends State<SettingsPage> {
     );
     if (!mounted || rawJson == null || rawJson.trim().isEmpty) return;
 
+    setState(() => _isImporting = true);
     try {
-      final res = widget.sourceManager.subscriptionLoader
-          .parseSubscriptionText(rawJson.trim());
+      final res =
+          await widget.sourceManager.importSubscriptionText(rawJson.trim());
+      if (!mounted) return;
+      final multi = res.multiRepo;
       if (res.sites.isEmpty && res.lives.isEmpty) {
-        _toast('导入失败：JSON 中未识别到有效站源或直播源');
+        if (multi != null && multi.isMultiRepo) {
+          final hint = res.isAndroidJarOnly
+              ? SubscriptionLoader.kAndroidJarOnlyMessage
+              : '默认线路暂不可用，请点击「切换线路 / 仓库」选择其他线路';
+          _toast('已保存多仓列表（共 ${multi.totalOptionCount} 条线路），$hint');
+        } else if (res.isAndroidJarOnly) {
+          _toast(SubscriptionLoader.kAndroidJarOnlyMessage);
+        } else {
+          _toast('导入失败：JSON 中未识别到有效站源或直播源');
+        }
         return;
       }
-      await widget.sourceManager.applySubscriptionResult(
-        res,
-        activateFirstSite: true,
-      );
-      if (!mounted) return;
       if (res.sites.isNotEmpty) {
         unawaited(widget.sourceManager.loadHome(forceRefresh: true));
       }
-      final skipNote =
-          res.skippedJarCount > 0 ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）' : '';
-      _toast('已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源$skipNote');
+      final skipNote = res.skippedJarCount > 0
+          ? '（已跳过 ${res.skippedJarCount} 个安卓 .jar 站源）'
+          : '';
+      if (multi != null && multi.isMultiRepo) {
+        _toast(
+          '已导入多仓「${multi.displayLabel}」（共 ${multi.totalOptionCount} 条线路），${res.sites.length} 个站源、${res.lives.length} 个直播源$skipNote',
+        );
+      } else {
+        _toast('已导入 ${res.sites.length} 个站源、${res.lives.length} 个直播源$skipNote');
+      }
     } catch (e) {
       if (mounted) _toast('JSON 导入失败：$e');
+    } finally {
+      if (mounted) setState(() => _isImporting = false);
     }
   }
 
@@ -585,7 +661,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 _SettingsSection(
                   title: '站源与订阅',
                   subtitle:
-                      '支持 CatVodOpen 猫源 (.js)、TVBox JSON 订阅、网盘目录站 (panHtml) 与苹果 CMS JSON/XML',
+                      '支持 TVBox 单/多仓 JSON (urls / storeHouse)、CatVodOpen 猫源 (.js)、网盘目录站与苹果 CMS',
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -648,6 +724,13 @@ class _SettingsPageState extends State<SettingsPage> {
                         ),
                       ],
                     ),
+                    if (widget.sourceManager.isMultiRepo &&
+                        widget.sourceManager.multiRepoConfig != null) ...[
+                      const SizedBox(height: 14),
+                      _buildMultiRepoBanner(
+                        widget.sourceManager.multiRepoConfig!,
+                      ),
+                    ],
                     if (sites.isNotEmpty) ...[
                       const SizedBox(height: 16),
                       Text(
@@ -1155,6 +1238,128 @@ class _SettingsPageState extends State<SettingsPage> {
       return '已授权，立即安装';
     }
     return isAndroid ? '立即更新' : '前往下载新版';
+  }
+
+  Widget _buildMultiRepoBanner(MultiRepoConfig multiRepo) {
+    final countSummary = multiRepo.hasStoreHouses
+        ? (multiRepo.routes.isNotEmpty
+            ? '${multiRepo.storeHouses.length} 个仓库 · ${multiRepo.routes.length} 条线路'
+            : '共 ${multiRepo.storeHouses.length} 个仓库')
+        : '共 ${multiRepo.routes.length} 条线路';
+    final maskedRoot = multiRepo.rootUrl.trim().isNotEmpty
+        ? HttpClient.maskUserInfoForDisplay(multiRepo.rootUrl)
+        : '';
+
+    return Container(
+      key: const ValueKey('settings_multi_repo_card'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            CupoColors.gold.withValues(alpha: 0.14),
+            CupoColors.surfaceElevated,
+          ],
+        ),
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color: CupoColors.gold.withValues(alpha: 0.45),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              const Icon(
+                Icons.layers_rounded,
+                size: 19,
+                color: CupoColors.gold,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  '当前多仓线路：${multiRepo.displayLabel}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: CupoColors.textPrimary,
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 8,
+                  vertical: 2.5,
+                ),
+                decoration: BoxDecoration(
+                  color: CupoColors.gold.withValues(alpha: 0.2),
+                  borderRadius: BorderRadius.circular(7),
+                ),
+                child: Text(
+                  countSummary,
+                  style: const TextStyle(
+                    color: CupoColors.gold,
+                    fontSize: 11,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          if (maskedRoot.isNotEmpty) ...[
+            const SizedBox(height: 5),
+            Text(
+              '多仓主地址：$maskedRoot',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: CupoColors.textMuted,
+                fontSize: 11.5,
+              ),
+            ),
+          ],
+          const SizedBox(height: 11),
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              CupoTvActionButton(
+                key: const ValueKey('settings_switch_repo_btn'),
+                variant: CupoTvActionButtonVariant.primary,
+                icon: Icons.swap_horiz_rounded,
+                label: '切换线路 / 仓库',
+                ensureVisibleOnFocus: true,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 9,
+                ),
+                onPressed: _openMultiRepoSwitcher,
+              ),
+              if (multiRepo.rootUrl.trim().isNotEmpty)
+                CupoTvActionButton(
+                  key: const ValueKey('settings_refresh_repo_btn'),
+                  variant: CupoTvActionButtonVariant.secondary,
+                  icon: Icons.refresh_rounded,
+                  label: _isRefreshingRepo ? '正在刷新...' : '刷新订阅',
+                  ensureVisibleOnFocus: true,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 9,
+                  ),
+                  onPressed:
+                      _isRefreshingRepo ? null : _refreshMultiRepoSubscription,
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   Widget _buildTopUpdateBanner() {

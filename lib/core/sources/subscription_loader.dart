@@ -9,7 +9,27 @@ import '../utils/json_comment_stripper.dart';
 import '../utils/title_cleaner.dart';
 import 'catpaw_bundle_host.dart';
 
-/// Parses user-supplied TVBox JSON subscriptions, CatVodNode / CatPawOpen
+/// Result of inspecting a single `storeHouse` warehouse entry before committing
+/// a route switch: either it expands into selectable `routes` (`urls`), or it
+/// points directly to a single-repo subscription (`directResult`).
+class StoreHouseInspectionResult {
+  const StoreHouseInspectionResult({
+    required this.storeHouse,
+    this.routes = const [],
+    this.directResult,
+    this.warnings = const [],
+  });
+
+  final StoreHouseItem storeHouse;
+  final List<RepoRouteItem> routes;
+  final SubscriptionImportResult? directResult;
+  final List<String> warnings;
+
+  bool get hasRoutes => routes.isNotEmpty;
+}
+
+/// Parses user-supplied TVBox JSON subscriptions (single-repo, 1-level `urls`
+/// multi-repo, and 2-level `storeHouse` multi-repo), CatVodNode / CatPawOpen
 /// `*.js.md5` & `index.js` aggregate server bundles, single `.js` spiders,
 /// single Apple CMS API URLs, or custom pan-directory HTML sites.
 /// Automatically filters and counts unsupported Android `.jar` (`type: 3` +
@@ -24,6 +44,11 @@ class SubscriptionLoader {
         _isMobilePlatform =
             isMobilePlatform ?? (Platform.isIOS || Platform.isAndroid);
 
+  /// Friendly cross-platform hint shown whenever a selected route contains
+  /// exclusively Android-only `.jar` spiders and zero cross-platform sites.
+  static const String kAndroidJarOnlyMessage =
+      '当前线路仅含安卓 .jar 源，跨平台暂不支持，可切换其他线路或使用原生安卓版 CupO';
+
   /// Threshold above which an unknown `*.js.md5` / `index.js` target on a
   /// mobile device without local Node runtime is assumed to be a multi-MB
   /// CatVodNode aggregate bundle rather than a single-site spider.
@@ -37,6 +62,10 @@ class SubscriptionLoader {
     String rawUrl, {
     int depth = 0,
     Set<String>? visited,
+    String? preferredStoreHouseUrl,
+    String? preferredStoreHouseName,
+    String? preferredRouteUrl,
+    String? preferredRouteName,
   }) async {
     final url = rawUrl.trim();
     if (url.isEmpty) {
@@ -142,54 +171,516 @@ class SubscriptionLoader {
       return SubscriptionImportResult(sites: [site]);
     }
 
-    // Otherwise parse as JSON subscription (or multi-warehouse index).
+    // Otherwise parse as JSON subscription (single-repo, 1-level `urls`,
+    // or 2-level `storeHouse` multi-warehouse index).
     final decodedText = JsonCommentStripper.decodeSubscriptionPayload(rawText);
     final decoded = HttpClient.decodeLenientJson(decodedText);
 
-    // Handle TVBox multi-warehouse index (`{"urls": [{"url": "...", "name": "..."}]}`).
-    final hasVideoSites = decoded is Map &&
-        decoded['video'] is Map &&
-        (decoded['video'] as Map)['sites'] is List;
-    if (decoded is Map &&
-        decoded['urls'] is List &&
-        decoded['sites'] == null &&
-        !hasVideoSites) {
-      final urls = decoded['urls'] as List;
-      final failedWarnings = <String>[];
-      for (final entry in urls) {
-        if (entry is Map && entry['url'] != null) {
-          final subUrl = _resolveRelativeUrl(url, entry['url'].toString());
-          if (subUrl.startsWith('http://') || subUrl.startsWith('https://')) {
-            try {
-              final nested = await loadFromUrl(
-                subUrl,
-                depth: depth + 1,
-                visited: seen,
-              );
-              return SubscriptionImportResult(
-                sites: nested.sites,
-                lives: nested.lives,
-                skippedJarCount: nested.skippedJarCount,
-                warnings: [
-                  '检测到多仓订阅，已自动加载线路：${entry['name'] ?? HttpClient.maskUserInfoForDisplay(subUrl)}',
-                  ...failedWarnings,
-                  ...nested.warnings,
-                ],
-              );
-            } catch (e) {
-              failedWarnings.add(
-                '备选仓「${entry['name'] ?? HttpClient.maskUserInfoForDisplay(subUrl)}」加载失败：${HttpClient.redactCredentialsInText('$e')}',
-              );
-            }
-          }
+    if (decoded is Map) {
+      final hasVideoSites = decoded['video'] is Map &&
+          (decoded['video'] as Map)['sites'] is List;
+      final hasRootSites = decoded['sites'] is List || hasVideoSites;
+      if (!hasRootSites) {
+        final rawStoreHouses = decoded['storeHouse'] ?? decoded['storehouse'];
+        if (rawStoreHouses is List) {
+          return _loadStoreHouseManifest(
+            decoded,
+            rootUrl: url,
+            depth: depth,
+            visited: seen,
+            preferredStoreHouseUrl: preferredStoreHouseUrl,
+            preferredStoreHouseName: preferredStoreHouseName,
+            preferredRouteUrl: preferredRouteUrl,
+            preferredRouteName: preferredRouteName,
+          );
         }
-      }
-      if (failedWarnings.isNotEmpty) {
-        return SubscriptionImportResult(warnings: failedWarnings);
+        if (decoded['urls'] is List) {
+          return _loadUrlsManifest(
+            decoded,
+            rootUrl: url,
+            depth: depth,
+            visited: seen,
+            preferredRouteUrl: preferredRouteUrl,
+            preferredRouteName: preferredRouteName,
+          );
+        }
       }
     }
 
     return parseSubscriptionText(rawText, baseUrl: url);
+  }
+
+  /// Loads subscription content from pasted/pushed raw text. Automatically
+  /// handles both single-repo JSON and multi-repo `urls`/`storeHouse` JSON!
+  Future<SubscriptionImportResult> loadFromText(
+    String rawText, {
+    String? baseUrl,
+    String? preferredStoreHouseUrl,
+    String? preferredStoreHouseName,
+    String? preferredRouteUrl,
+    String? preferredRouteName,
+  }) async {
+    final decodedText = JsonCommentStripper.decodeSubscriptionPayload(rawText);
+    if (decodedText.isEmpty) {
+      return const SubscriptionImportResult(warnings: ['订阅内容为空']);
+    }
+    final decoded = HttpClient.decodeLenientJson(decodedText);
+    if (decoded is Map) {
+      final hasVideoSites = decoded['video'] is Map &&
+          (decoded['video'] as Map)['sites'] is List;
+      final hasRootSites = decoded['sites'] is List || hasVideoSites;
+      if (!hasRootSites) {
+        final rootUrl = (baseUrl ?? '').trim();
+        final seen = <String>{if (rootUrl.isNotEmpty) rootUrl};
+        final rawStoreHouses = decoded['storeHouse'] ?? decoded['storehouse'];
+        if (rawStoreHouses is List) {
+          return _loadStoreHouseManifest(
+            decoded,
+            rootUrl: rootUrl,
+            depth: 0,
+            visited: seen,
+            preferredStoreHouseUrl: preferredStoreHouseUrl,
+            preferredStoreHouseName: preferredStoreHouseName,
+            preferredRouteUrl: preferredRouteUrl,
+            preferredRouteName: preferredRouteName,
+          );
+        }
+        if (decoded['urls'] is List) {
+          return _loadUrlsManifest(
+            decoded,
+            rootUrl: rootUrl,
+            depth: 0,
+            visited: seen,
+            preferredRouteUrl: preferredRouteUrl,
+            preferredRouteName: preferredRouteName,
+          );
+        }
+      }
+    }
+    return parseSubscriptionText(rawText, baseUrl: baseUrl);
+  }
+
+  /// Pure offline helper that detects a 1-level `urls` or 2-level `storeHouse`
+  /// manifest from raw JSON text without performing any network calls.
+  static MultiRepoConfig? tryParseMultiRepoManifest(
+    String rawText, {
+    String? baseUrl,
+  }) {
+    final cleaned = JsonCommentStripper.decodeSubscriptionPayload(rawText);
+    if (cleaned.isEmpty) return null;
+    final dynamic decoded = HttpClient.decodeLenientJson(cleaned);
+    if (decoded is! Map) return null;
+    final hasVideoSites = decoded['video'] is Map &&
+        (decoded['video'] as Map)['sites'] is List;
+    if (decoded['sites'] is List || hasVideoSites) return null;
+
+    final storeHouses = parseStoreHouses(decoded, baseUrl: baseUrl);
+    if (storeHouses.isNotEmpty) {
+      return MultiRepoConfig(
+        rootUrl: (baseUrl ?? '').trim(),
+        storeHouses: storeHouses,
+      );
+    }
+    final routes = parseRepoRoutes(decoded, baseUrl: baseUrl);
+    if (routes.isNotEmpty) {
+      return MultiRepoConfig(
+        rootUrl: (baseUrl ?? '').trim(),
+        routes: routes,
+      );
+    }
+    return null;
+  }
+
+  /// Extracts and deduplicates 2-level `storeHouse` warehouse entries, resolving
+  /// relative URLs against [baseUrl] and masking Basic Auth in fallback names.
+  static List<StoreHouseItem> parseStoreHouses(
+    Map<dynamic, dynamic> decoded, {
+    String? baseUrl,
+  }) {
+    final rawList = decoded['storeHouse'] ?? decoded['storehouse'];
+    if (rawList is! List) return const [];
+    final out = <StoreHouseItem>[];
+    final seenUrls = <String>{};
+    for (final entry in rawList) {
+      if (entry is! Map) continue;
+      final rawUrl = (entry['sourceUrl'] ?? entry['url'] ?? '').toString().trim();
+      if (rawUrl.isEmpty) continue;
+      final resolved = _resolveRelativeUrl(baseUrl, rawUrl);
+      if (!(resolved.startsWith('http://') ||
+          resolved.startsWith('https://'))) {
+        continue;
+      }
+      if (!seenUrls.add(resolved)) continue;
+      final rawName =
+          (entry['sourceName'] ?? entry['name'] ?? '').toString().trim();
+      final name = rawName.isNotEmpty
+          ? rawName
+          : HttpClient.maskUserInfoForDisplay(resolved);
+      out.add(StoreHouseItem(name: name, url: resolved));
+    }
+    return out;
+  }
+
+  /// Extracts and deduplicates 1-level `urls` route entries, resolving relative
+  /// URLs against [baseUrl] and masking Basic Auth in fallback names.
+  static List<RepoRouteItem> parseRepoRoutes(
+    Map<dynamic, dynamic> decoded, {
+    String? baseUrl,
+    String storeHouseName = '',
+  }) {
+    final rawList = decoded['urls'];
+    if (rawList is! List) return const [];
+    final out = <RepoRouteItem>[];
+    final seenUrls = <String>{};
+    for (final entry in rawList) {
+      if (entry is! Map) continue;
+      final rawUrl = (entry['url'] ?? entry['sourceUrl'] ?? '').toString().trim();
+      if (rawUrl.isEmpty) continue;
+      final resolved = _resolveRelativeUrl(baseUrl, rawUrl);
+      if (!(resolved.startsWith('http://') ||
+          resolved.startsWith('https://'))) {
+        continue;
+      }
+      if (!seenUrls.add(resolved)) continue;
+      final rawName =
+          (entry['name'] ?? entry['sourceName'] ?? '').toString().trim();
+      final name = rawName.isNotEmpty
+          ? rawName
+          : HttpClient.maskUserInfoForDisplay(resolved);
+      out.add(
+        RepoRouteItem(
+          name: name,
+          url: resolved,
+          storeHouseName: storeHouseName,
+        ),
+      );
+    }
+    return out;
+  }
+
+  /// Inspects a single [StoreHouseItem]: fetches its URL and either returns its
+  /// expanded `urls` route list (for 2-level selection in the UI) or a direct
+  /// [SubscriptionImportResult] when the warehouse points directly to a
+  /// single-repo subscription.
+  Future<StoreHouseInspectionResult> inspectStoreHouse(
+    StoreHouseItem storeHouse,
+  ) async {
+    final url = storeHouse.url.trim();
+    if (url.isEmpty) {
+      throw ArgumentError('仓库地址不能为空');
+    }
+    final uri = Uri.tryParse(url);
+    if (uri == null || !(uri.scheme == 'http' || uri.scheme == 'https')) {
+      throw FormatException(
+        '无效的仓库地址: ${HttpClient.maskUserInfoForDisplay(url)}',
+      );
+    }
+
+    if (CatPawBundleHost.isJsMd5Url(url) ||
+        _isJsPath(url) ||
+        url.toLowerCase().contains('/provide/vod')) {
+      final direct = await loadFromUrl(url);
+      return StoreHouseInspectionResult(
+        storeHouse: storeHouse,
+        directResult: direct,
+        warnings: direct.warnings,
+      );
+    }
+
+    final String rawText;
+    try {
+      rawText = await _http.getText(url);
+    } on DioException catch (e) {
+      if (e.response?.statusCode == 401) {
+        throw const FormatException('订阅认证失败（HTTP 401），请检查链接中的用户名与密码');
+      }
+      rethrow;
+    }
+
+    final trimmed = rawText.trimLeft();
+    if (trimmed.startsWith('<?xml') ||
+        trimmed.startsWith('<rss') ||
+        trimmed.toLowerCase().startsWith('<!doctype html') ||
+        trimmed.toLowerCase().startsWith('<html')) {
+      final direct = await loadFromUrl(url);
+      return StoreHouseInspectionResult(
+        storeHouse: storeHouse,
+        directResult: direct,
+        warnings: direct.warnings,
+      );
+    }
+
+    final decodedText = JsonCommentStripper.decodeSubscriptionPayload(rawText);
+    final decoded = HttpClient.decodeLenientJson(decodedText);
+    if (decoded is Map) {
+      final hasVideoSites = decoded['video'] is Map &&
+          (decoded['video'] as Map)['sites'] is List;
+      final hasRootSites = decoded['sites'] is List || hasVideoSites;
+      if (!hasRootSites && decoded['urls'] is List) {
+        final routes = parseRepoRoutes(
+          decoded,
+          baseUrl: url,
+          storeHouseName: storeHouse.name,
+        );
+        return StoreHouseInspectionResult(
+          storeHouse: storeHouse,
+          routes: routes,
+          warnings: routes.isEmpty ? const ['该仓库未包含有效线路'] : const [],
+        );
+      }
+    }
+
+    final parsed = parseSubscriptionText(rawText, baseUrl: url);
+    return StoreHouseInspectionResult(
+      storeHouse: storeHouse,
+      directResult: parsed,
+      warnings: parsed.warnings,
+    );
+  }
+
+  static int? _matchStoreHouseIndex(
+    List<StoreHouseItem> storeHouses, {
+    String? preferredUrl,
+    String? preferredName,
+  }) {
+    final targetUrl = (preferredUrl ?? '').trim();
+    if (targetUrl.isNotEmpty) {
+      final idx = storeHouses.indexWhere((e) => e.url == targetUrl);
+      if (idx >= 0) return idx;
+    }
+    final targetName = (preferredName ?? '').trim();
+    if (targetName.isNotEmpty) {
+      final idx = storeHouses.indexWhere((e) => e.name.trim() == targetName);
+      if (idx >= 0) return idx;
+    }
+    return null;
+  }
+
+  static int? _matchRouteIndex(
+    List<RepoRouteItem> routes, {
+    String? preferredUrl,
+    String? preferredName,
+  }) {
+    final targetUrl = (preferredUrl ?? '').trim();
+    if (targetUrl.isNotEmpty) {
+      final idx = routes.indexWhere((e) => e.url == targetUrl);
+      if (idx >= 0) return idx;
+    }
+    final targetName = (preferredName ?? '').trim();
+    if (targetName.isNotEmpty) {
+      final idx = routes.indexWhere((e) => e.name.trim() == targetName);
+      if (idx >= 0) return idx;
+    }
+    return null;
+  }
+
+  Future<SubscriptionImportResult> _loadStoreHouseManifest(
+    Map<dynamic, dynamic> decoded, {
+    required String rootUrl,
+    required int depth,
+    required Set<String> visited,
+    String? preferredStoreHouseUrl,
+    String? preferredStoreHouseName,
+    String? preferredRouteUrl,
+    String? preferredRouteName,
+  }) async {
+    final storeHouses = parseStoreHouses(decoded, baseUrl: rootUrl);
+    if (storeHouses.isEmpty) {
+      return const SubscriptionImportResult(
+        warnings: ['多仓仓库列表 (storeHouse) 为空或无有效地址'],
+      );
+    }
+
+    final matchedIdx = _matchStoreHouseIndex(
+      storeHouses,
+      preferredUrl: preferredStoreHouseUrl,
+      preferredName: preferredStoreHouseName,
+    );
+    final candidateIndices = matchedIdx != null
+        ? <int>[matchedIdx]
+        : List<int>.generate(storeHouses.length, (i) => i);
+
+    final failedWarnings = <String>[];
+    int fallbackIdx = candidateIndices.first;
+    int fallbackSkippedJar = 0;
+    MultiRepoConfig? fallbackNestedRepo;
+
+    for (final idx in candidateIndices) {
+      final sh = storeHouses[idx];
+      try {
+        final nested = await loadFromUrl(
+          sh.url,
+          depth: depth + 1,
+          visited: Set<String>.from(visited),
+          preferredRouteUrl: idx == matchedIdx ? preferredRouteUrl : null,
+          preferredRouteName: idx == matchedIdx ? preferredRouteName : null,
+        );
+        final nestedRoutes = nested.multiRepo?.routes
+                .map((r) => r.copyWith(storeHouseName: sh.name))
+                .toList() ??
+            const <RepoRouteItem>[];
+        final mergedMulti = MultiRepoConfig(
+          rootUrl: rootUrl,
+          storeHouses: storeHouses,
+          activeStoreHouseIndex: idx,
+          activeStoreHouseName: sh.name,
+          activeStoreHouseUrl: sh.url,
+          routes: nestedRoutes,
+          activeRouteIndex: nested.multiRepo?.activeRouteIndex ?? -1,
+          activeRouteName: nested.multiRepo?.activeRouteName ?? '',
+          activeRouteUrl: nested.multiRepo?.activeRouteUrl ?? '',
+        );
+
+        if (nested.sites.isNotEmpty || nested.lives.isNotEmpty) {
+          final label = mergedMulti.displayLabel;
+          return SubscriptionImportResult(
+            sites: nested.sites,
+            lives: nested.lives,
+            skippedJarCount: nested.skippedJarCount,
+            multiRepo: mergedMulti,
+            warnings: [
+              '检测到多仓订阅，已加载：$label',
+              ...failedWarnings,
+              ...nested.warnings,
+            ],
+          );
+        }
+
+        if (fallbackNestedRepo == null ||
+            (fallbackNestedRepo.routes.isEmpty && mergedMulti.routes.isNotEmpty)) {
+          fallbackNestedRepo = mergedMulti;
+          fallbackIdx = idx;
+          fallbackSkippedJar = nested.skippedJarCount;
+        }
+        if (nested.skippedJarCount > 0) {
+          failedWarnings.add(
+            '仓库「${sh.name}」仅含 ${nested.skippedJarCount} 个安卓 .jar 源',
+          );
+        } else if (nested.warnings.isNotEmpty) {
+          failedWarnings.addAll(nested.warnings);
+        } else {
+          failedWarnings.add('仓库「${sh.name}」未包含可用的跨平台站源');
+        }
+      } catch (e) {
+        failedWarnings.add(
+          '仓库「${sh.name}」加载失败：${HttpClient.redactCredentialsInText('$e')}',
+        );
+      }
+    }
+
+    final fallbackSh = storeHouses[fallbackIdx];
+    final preservedMulti = fallbackNestedRepo ??
+        MultiRepoConfig(
+          rootUrl: rootUrl,
+          storeHouses: storeHouses,
+          activeStoreHouseIndex: fallbackIdx,
+          activeStoreHouseName: fallbackSh.name,
+          activeStoreHouseUrl: fallbackSh.url,
+        );
+    return SubscriptionImportResult(
+      skippedJarCount: fallbackSkippedJar,
+      multiRepo: preservedMulti,
+      warnings: [
+        if (fallbackSkippedJar > 0) kAndroidJarOnlyMessage,
+        ...failedWarnings,
+      ],
+    );
+  }
+
+  Future<SubscriptionImportResult> _loadUrlsManifest(
+    Map<dynamic, dynamic> decoded, {
+    required String rootUrl,
+    required int depth,
+    required Set<String> visited,
+    String? preferredRouteUrl,
+    String? preferredRouteName,
+  }) async {
+    final routes = parseRepoRoutes(decoded, baseUrl: rootUrl);
+    if (routes.isEmpty) {
+      return const SubscriptionImportResult(
+        warnings: ['多仓线路列表 (urls) 为空或无有效地址'],
+      );
+    }
+
+    final matchedIdx = _matchRouteIndex(
+      routes,
+      preferredUrl: preferredRouteUrl,
+      preferredName: preferredRouteName,
+    );
+    final candidateIndices = matchedIdx != null
+        ? <int>[matchedIdx]
+        : List<int>.generate(routes.length, (i) => i);
+
+    final failedWarnings = <String>[];
+    int fallbackIdx = candidateIndices.first;
+    int fallbackSkippedJar = 0;
+    var hasRecordedJarFallback = false;
+
+    for (final idx in candidateIndices) {
+      final route = routes[idx];
+      try {
+        final nested = await loadFromUrl(
+          route.url,
+          depth: depth + 1,
+          visited: Set<String>.from(visited),
+        );
+        final multi = MultiRepoConfig(
+          rootUrl: rootUrl,
+          routes: routes,
+          activeRouteIndex: idx,
+          activeRouteName: route.name,
+          activeRouteUrl: route.url,
+        );
+        if (nested.sites.isNotEmpty || nested.lives.isNotEmpty) {
+          return SubscriptionImportResult(
+            sites: nested.sites,
+            lives: nested.lives,
+            skippedJarCount: nested.skippedJarCount,
+            multiRepo: multi,
+            warnings: [
+              '检测到多仓订阅，已自动加载线路：${route.name}',
+              ...failedWarnings,
+              ...nested.warnings,
+            ],
+          );
+        }
+
+        if (nested.skippedJarCount > 0) {
+          if (!hasRecordedJarFallback) {
+            hasRecordedJarFallback = true;
+            fallbackIdx = idx;
+            fallbackSkippedJar = nested.skippedJarCount;
+          }
+          failedWarnings.add(
+            '线路「${route.name}」仅含 ${nested.skippedJarCount} 个安卓 .jar 源',
+          );
+        } else {
+          failedWarnings.add('线路「${route.name}」未包含可用的跨平台站源');
+        }
+      } catch (e) {
+        failedWarnings.add(
+          '备选仓「${route.name}」加载失败：${HttpClient.redactCredentialsInText('$e')}',
+        );
+      }
+    }
+
+    // Never drop the multi-repo route list even if the default/all routes fail
+    // or are Android `.jar`-only — preserve full `routes` so the user can switch.
+    final fallbackRoute = routes[fallbackIdx];
+    return SubscriptionImportResult(
+      skippedJarCount: fallbackSkippedJar,
+      multiRepo: MultiRepoConfig(
+        rootUrl: rootUrl,
+        routes: routes,
+        activeRouteIndex: fallbackIdx,
+        activeRouteName: fallbackRoute.name,
+        activeRouteUrl: fallbackRoute.url,
+      ),
+      warnings: [
+        if (fallbackSkippedJar > 0) kAndroidJarOnlyMessage,
+        ...failedWarnings,
+      ],
+    );
   }
 
   Future<void> _guardMobileLargeBundleBeforeDownload(
@@ -483,9 +974,13 @@ class SubscriptionLoader {
     }
 
     if (skippedJarCount > 0) {
-      warnings.add(
-        '已自动跳过 $skippedJarCount 个仅限安卓端的 .jar (csp_*) 站源，保留 ${sites.length} 个全平台原生兼容站源。',
-      );
+      if (sites.isEmpty) {
+        warnings.add(kAndroidJarOnlyMessage);
+      } else {
+        warnings.add(
+          '已自动跳过 $skippedJarCount 个仅限安卓端的 .jar (csp_*) 站源，保留 ${sites.length} 个全平台原生兼容站源。',
+        );
+      }
     }
 
     return SubscriptionImportResult(

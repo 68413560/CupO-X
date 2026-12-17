@@ -82,6 +82,8 @@ class SourceManager extends ChangeNotifier {
 
   List<SiteConfig> _sites = const [];
   List<LiveSourceConfig> _liveSources = const [];
+  MultiRepoConfig? _multiRepoConfig;
+  bool _isSwitchingRepo = false;
   int _liveSourcesRevision = 0;
   String _lastImportedLiveUrl = '';
   String _activeSiteKey = '';
@@ -108,6 +110,14 @@ class SourceManager extends ChangeNotifier {
 
   List<LiveSourceConfig> get liveSources =>
       List<LiveSourceConfig>.unmodifiable(_liveSources);
+  MultiRepoConfig? get multiRepoConfig => _multiRepoConfig;
+  bool get isMultiRepo => _multiRepoConfig?.isMultiRepo ?? false;
+  bool get isSwitchingRepo => _isSwitchingRepo;
+  List<StoreHouseItem> get storeHouses =>
+      List<StoreHouseItem>.unmodifiable(_multiRepoConfig?.storeHouses ?? const []);
+  List<RepoRouteItem> get repoRoutes =>
+      List<RepoRouteItem>.unmodifiable(_multiRepoConfig?.routes ?? const []);
+  String get activeRepoDisplayName => _multiRepoConfig?.displayLabel ?? '';
   int get liveSourcesRevision => _liveSourcesRevision;
   String get lastImportedLiveUrl => _lastImportedLiveUrl;
   String get activeSiteKey => _activeSiteKey;
@@ -179,6 +189,7 @@ class SourceManager extends ChangeNotifier {
           .toList(),
     );
     _liveSources = storage.getLiveSources();
+    _multiRepoConfig = storage.getMultiRepoConfig();
     _activeSiteKey = storage.activeSiteKey;
     if (_activeSiteKey.isEmpty) {
       _activeSiteKey = DoubanDiscoveryEngine.siteKey;
@@ -196,38 +207,308 @@ class SourceManager extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// Imports a remote subscription / CatVodNode `*.js.md5` / single `.js` /
-  /// CMS / Pan HTML URL, persists sites and live sources, and activates the
-  /// first playable imported site immediately.
+  /// Imports a remote subscription / TVBox multi-repo (`urls` / `storeHouse`) /
+  /// CatVodNode `*.js.md5` / single `.js` / CMS / Pan HTML URL, persists sites,
+  /// live sources, and multi-repo metadata, and activates the first playable
+  /// imported site immediately.
   Future<SubscriptionImportResult> importSubscription(String url) async {
     final result = await _subscriptionLoader.loadFromUrl(url);
     await _applyImportResult(
       result,
       subscriptionUrl: url,
       activateFirstSite: true,
+      updateMultiRepo: true,
     );
     return result;
   }
 
   /// Re-fetches the currently persisted subscription URL (e.g. on manual refresh).
+  /// For multi-repo subscriptions, re-fetches the outer manifest while preserving
+  /// the currently selected warehouse & route (matched by URL or name).
   Future<SubscriptionImportResult?> refreshSubscription() async {
-    final url = storage.subscriptionUrl.trim();
+    final currentMulti = _multiRepoConfig;
+    final url = (currentMulti != null && currentMulti.rootUrl.trim().isNotEmpty)
+        ? currentMulti.rootUrl.trim()
+        : storage.subscriptionUrl.trim();
     if (url.isEmpty) return null;
-    return importSubscription(url);
+
+    final result = await _subscriptionLoader.loadFromUrl(
+      url,
+      preferredStoreHouseUrl: currentMulti?.activeStoreHouseUrl,
+      preferredStoreHouseName: currentMulti?.activeStoreHouseName,
+      preferredRouteUrl: currentMulti?.activeRouteUrl,
+      preferredRouteName: currentMulti?.activeRouteName,
+    );
+    final keepCurrentSite = _activeSiteKey.isNotEmpty &&
+        !DoubanDiscoveryEngine.isDoubanSiteKey(_activeSiteKey) &&
+        result.sites.any((s) => s.key == _activeSiteKey);
+    await _applyImportResult(
+      result,
+      subscriptionUrl: url,
+      activateFirstSite: !keepCurrentSite,
+      updateMultiRepo: true,
+    );
+    return result;
   }
 
-  /// Imports from raw JSON subscription text directly and activates the first
-  /// imported site.
+  /// Inspects a warehouse entry in a 2-level `storeHouse` multi-repo so the UI
+  /// can expand and display its `urls` route list before switching.
+  Future<StoreHouseInspectionResult> inspectStoreHouse(
+    int storeHouseIndex,
+  ) async {
+    final current = _multiRepoConfig;
+    if (current == null ||
+        storeHouseIndex < 0 ||
+        storeHouseIndex >= current.storeHouses.length) {
+      throw RangeError('无效的仓库索引: $storeHouseIndex');
+    }
+    return _subscriptionLoader.inspectStoreHouse(
+      current.storeHouses[storeHouseIndex],
+    );
+  }
+
+  /// Switches the active warehouse in a 2-level `storeHouse` multi-repo.
+  /// Expands the warehouse's `urls` (if present) and loads the first playable
+  /// route (or [preferredRouteIndex]), safely cleaning up stale
+  /// `CatPawBundleHost` processes and never losing the multi-repo list on failure.
+  Future<SubscriptionImportResult> switchStoreHouse(
+    int storeHouseIndex, {
+    int? preferredRouteIndex,
+  }) async {
+    final current = _multiRepoConfig;
+    if (current == null ||
+        storeHouseIndex < 0 ||
+        storeHouseIndex >= current.storeHouses.length) {
+      throw RangeError('无效的仓库索引: $storeHouseIndex');
+    }
+
+    _isSwitchingRepo = true;
+    notifyListeners();
+    try {
+      final sh = current.storeHouses[storeHouseIndex];
+      final inspected = await _subscriptionLoader.inspectStoreHouse(sh);
+
+      if (inspected.hasRoutes) {
+        final routes = inspected.routes;
+        final candidateIndices = (preferredRouteIndex != null &&
+                preferredRouteIndex >= 0 &&
+                preferredRouteIndex < routes.length)
+            ? <int>[preferredRouteIndex]
+            : List<int>.generate(routes.length, (i) => i);
+
+        final warnings = <String>[];
+        var fallbackIdx = candidateIndices.first;
+        var fallbackSkippedJar = 0;
+
+        for (final idx in candidateIndices) {
+          final route = routes[idx];
+          try {
+            final loaded = await _subscriptionLoader.loadFromUrl(route.url);
+            if (loaded.sites.isNotEmpty || loaded.lives.isNotEmpty) {
+              final nextMulti = current.copyWith(
+                activeStoreHouseIndex: storeHouseIndex,
+                activeStoreHouseName: sh.name,
+                activeStoreHouseUrl: sh.url,
+                routes: routes,
+                activeRouteIndex: idx,
+                activeRouteName: route.name,
+                activeRouteUrl: route.url,
+              );
+              final applied = SubscriptionImportResult(
+                sites: loaded.sites,
+                lives: loaded.lives,
+                skippedJarCount: loaded.skippedJarCount,
+                warnings: [...warnings, ...loaded.warnings],
+                multiRepo: nextMulti,
+              );
+              await _applyImportResult(
+                applied,
+                activateFirstSite: true,
+                updateMultiRepo: true,
+              );
+              return applied;
+            }
+            if (loaded.skippedJarCount > 0) {
+              fallbackIdx = idx;
+              fallbackSkippedJar = loaded.skippedJarCount;
+              warnings.add(
+                '线路「${route.name}」仅含 ${loaded.skippedJarCount} 个安卓 .jar 源',
+              );
+            } else {
+              warnings.add('线路「${route.name}」未包含可用的跨平台站源');
+            }
+          } catch (e) {
+            warnings.add(
+              '线路「${route.name}」加载失败：${HttpClient.redactCredentialsInText('$e')}',
+            );
+          }
+        }
+
+        // Preserve warehouse & expanded routes so user can pick another line.
+        final preserved = current.copyWith(
+          activeStoreHouseIndex: storeHouseIndex,
+          activeStoreHouseName: sh.name,
+          activeStoreHouseUrl: sh.url,
+          routes: routes,
+          activeRouteIndex: fallbackIdx,
+          activeRouteName: routes[fallbackIdx].name,
+          activeRouteUrl: routes[fallbackIdx].url,
+        );
+        _multiRepoConfig = preserved;
+        await storage.saveMultiRepoConfig(preserved);
+        notifyListeners();
+        return SubscriptionImportResult(
+          skippedJarCount: fallbackSkippedJar,
+          multiRepo: preserved,
+          warnings: [
+            if (fallbackSkippedJar > 0) SubscriptionLoader.kAndroidJarOnlyMessage,
+            ...warnings,
+          ],
+        );
+      }
+
+      final direct = inspected.directResult ??
+          const SubscriptionImportResult(warnings: ['该仓库未包含有效站源']);
+      final nextMulti = current.copyWith(
+        activeStoreHouseIndex: storeHouseIndex,
+        activeStoreHouseName: sh.name,
+        activeStoreHouseUrl: sh.url,
+        routes: const [],
+        activeRouteIndex: -1,
+        activeRouteName: '',
+        activeRouteUrl: '',
+      );
+      if (direct.sites.isNotEmpty || direct.lives.isNotEmpty) {
+        final applied = SubscriptionImportResult(
+          sites: direct.sites,
+          lives: direct.lives,
+          skippedJarCount: direct.skippedJarCount,
+          warnings: direct.warnings,
+          multiRepo: nextMulti,
+        );
+        await _applyImportResult(
+          applied,
+          activateFirstSite: true,
+          updateMultiRepo: true,
+        );
+        return applied;
+      }
+
+      final jarWarnings = <String>[
+        if (direct.isAndroidJarOnly &&
+            !direct.warnings.contains(SubscriptionLoader.kAndroidJarOnlyMessage))
+          SubscriptionLoader.kAndroidJarOnlyMessage,
+        ...direct.warnings,
+      ];
+      return SubscriptionImportResult(
+        skippedJarCount: direct.skippedJarCount,
+        multiRepo: _multiRepoConfig,
+        warnings: jarWarnings,
+      );
+    } finally {
+      _isSwitchingRepo = false;
+      notifyListeners();
+    }
+  }
+
+  /// Switches to a specific [RepoRouteItem] within the active multi-repo
+  /// subscription. Runs the full subscription pipeline (`sites` JSON, `.js`
+  /// spiders, `index.js.md5` bundles, `lives`, pan sites), cleanly disposes
+  /// unused `CatPawBundleHost` processes, and keeps the multi-repo list intact
+  /// with a clear Chinese hint when the selected route is Android `.jar`-only.
+  Future<SubscriptionImportResult> switchRepoRoute(
+    RepoRouteItem route, {
+    int? routeIndex,
+    StoreHouseItem? storeHouse,
+    int? storeHouseIndex,
+    List<RepoRouteItem>? routesOverride,
+  }) async {
+    final current = _multiRepoConfig;
+    if (current == null) {
+      throw StateError('当前不是多仓订阅，无法切换线路');
+    }
+
+    _isSwitchingRepo = true;
+    notifyListeners();
+    try {
+      final loaded = await _subscriptionLoader.loadFromUrl(route.url);
+      final targetRoutes = routesOverride ?? current.routes;
+      final resolvedRouteIdx = (routeIndex != null &&
+              routeIndex >= 0 &&
+              routeIndex < targetRoutes.length)
+          ? routeIndex
+          : targetRoutes.indexWhere((r) => r.url == route.url);
+
+      final resolvedStoreHouseIdx = storeHouseIndex ??
+          (storeHouse != null
+              ? current.storeHouses.indexWhere((s) => s.url == storeHouse.url)
+              : current.activeStoreHouseIndex);
+      final resolvedStoreHouseName = storeHouse?.name ??
+          (route.storeHouseName.isNotEmpty
+              ? route.storeHouseName
+              : current.activeStoreHouseName);
+      final resolvedStoreHouseUrl =
+          storeHouse?.url ?? current.activeStoreHouseUrl;
+
+      if (loaded.sites.isEmpty && loaded.lives.isEmpty) {
+        final warnings = <String>[
+          if (loaded.isAndroidJarOnly &&
+              !loaded.warnings.contains(SubscriptionLoader.kAndroidJarOnlyMessage))
+            SubscriptionLoader.kAndroidJarOnlyMessage,
+          ...loaded.warnings,
+        ];
+        if (warnings.isEmpty) {
+          warnings.add('线路「${route.name}」未包含可用的跨平台站源');
+        }
+        return SubscriptionImportResult(
+          skippedJarCount: loaded.skippedJarCount,
+          multiRepo: _multiRepoConfig,
+          warnings: warnings,
+        );
+      }
+
+      final nextMulti = current.copyWith(
+        storeHouses: current.storeHouses,
+        activeStoreHouseIndex: resolvedStoreHouseIdx,
+        activeStoreHouseName: resolvedStoreHouseName,
+        activeStoreHouseUrl: resolvedStoreHouseUrl,
+        routes: targetRoutes,
+        activeRouteIndex: resolvedRouteIdx,
+        activeRouteName: route.name,
+        activeRouteUrl: route.url,
+      );
+      final applied = SubscriptionImportResult(
+        sites: loaded.sites,
+        lives: loaded.lives,
+        skippedJarCount: loaded.skippedJarCount,
+        warnings: loaded.warnings,
+        multiRepo: nextMulti,
+      );
+      await _applyImportResult(
+        applied,
+        activateFirstSite: true,
+        updateMultiRepo: true,
+      );
+      return applied;
+    } finally {
+      _isSwitchingRepo = false;
+      notifyListeners();
+    }
+  }
+
+  /// Imports from raw JSON subscription text directly (supporting both single-repo
+  /// and `urls` / `storeHouse` multi-repo JSON) and activates the first imported site.
   Future<SubscriptionImportResult> importSubscriptionText(
     String rawText, {
     String? baseUrl,
   }) async {
     final result =
-        _subscriptionLoader.parseSubscriptionText(rawText, baseUrl: baseUrl);
+        await _subscriptionLoader.loadFromText(rawText, baseUrl: baseUrl);
     await _applyImportResult(
       result,
       subscriptionUrl: baseUrl,
       activateFirstSite: true,
+      updateMultiRepo: true,
     );
     return result;
   }
@@ -238,11 +519,13 @@ class SourceManager extends ChangeNotifier {
     SubscriptionImportResult result, {
     String? subscriptionUrl,
     bool activateFirstSite = false,
+    bool updateMultiRepo = false,
   }) =>
       _applyImportResult(
         result,
         subscriptionUrl: subscriptionUrl,
         activateFirstSite: activateFirstSite,
+        updateMultiRepo: updateMultiRepo,
       );
 
   /// Merges updated built-in sites/lives during app upgrades while preserving
@@ -1179,10 +1462,12 @@ class SourceManager extends ChangeNotifier {
 
   Future<void> clearSubscription() async {
     _sites = const [];
+    _multiRepoConfig = null;
     _activeSiteKey = DoubanDiscoveryEngine.siteKey;
     _homeData = const HomePageData();
     _homeError = '';
     await storage.setSubscriptionUrl('');
+    await storage.saveMultiRepoConfig(null);
     await storage.saveSites(_sites);
     await storage.setActiveSiteKey(_activeSiteKey);
     await _catvodJsEngine.clearCache();
@@ -1204,9 +1489,20 @@ class SourceManager extends ChangeNotifier {
     SubscriptionImportResult result, {
     String? subscriptionUrl,
     bool activateFirstSite = false,
+    bool updateMultiRepo = false,
   }) async {
     if (subscriptionUrl != null && subscriptionUrl.trim().isNotEmpty) {
       await storage.setSubscriptionUrl(subscriptionUrl.trim());
+    }
+    if (updateMultiRepo) {
+      final nextMulti = result.multiRepo;
+      if (nextMulti != null && nextMulti.isMultiRepo) {
+        _multiRepoConfig = nextMulti;
+        await storage.saveMultiRepoConfig(nextMulti);
+      } else {
+        _multiRepoConfig = null;
+        await storage.saveMultiRepoConfig(null);
+      }
     }
     if (result.sites.isNotEmpty) {
       final nextSites = _sortSitesByOrder(
